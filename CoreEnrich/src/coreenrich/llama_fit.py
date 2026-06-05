@@ -1,0 +1,491 @@
+"""Utilities to compute, parse and cache llama.cpp "fit" parameters."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import subprocess
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from sklearn.cluster import KMeans
+from coreenrich.lea_io import diag
+from coreenrich.lea_paths import get_model_fit_cache_path
+
+if sys.platform == "win32":
+    CREATE_NO_WINDOW = 0x08000000
+    _original_popen = subprocess.Popen
+
+    def _patched_popen(*args, **kwargs):
+        if "creationflags" not in kwargs:
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        else:
+            kwargs["creationflags"] |= CREATE_NO_WINDOW
+        return _original_popen(*args, **kwargs)
+
+    subprocess.Popen = _patched_popen
+
+# Heuristic defaults
+DEFAULT_MIN_CTX = 512
+DEFAULT_SAFETY_MARGIN = 0.06
+DEFAULT_OVERHEAD_FRAC = 0.05
+DEFAULT_FIXED_OVERHEAD = 100 * 1024 * 1024
+DEFAULT_KV_DTYPE_BYTES = 2
+CPU_OS_RESERVE_FRAC = 0.15
+CPU_MIN_OS_RESERVE = 1536 * 1024 * 1024
+CPU_RUNTIME_OVERHEAD_FRAC = 0.30
+CPU_MIN_RUNTIME_OVERHEAD = 512 * 1024 * 1024
+CPU_CTX_ALIGNMENT = 256
+
+_LAYER_IDX_PATTERN = re.compile(
+    r"(\.h\.|\.layers?\.|\.blocks?\.|\.L|layer_|/|\.)(?P<i>\d+)(_|\.|/)")
+
+_SESSION_FIT_CACHE: dict[str, Any] = {}
+
+
+def default_user_fit_cache_path() -> Path:
+    return get_model_fit_cache_path()
+
+
+def load_model_fit() -> dict[str, Any]:
+    p = default_user_fit_cache_path()
+    if not p.exists():
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_model_fit(cache: dict[str, Any]) -> None:
+    p = default_user_fit_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, indent=2)
+    except Exception as e:
+        diag(f"Failed to save model fit cache {p}: {e}")
+
+
+def get_cached_fit_for_model(key: str) -> dict[str, Any] | None:
+    return _SESSION_FIT_CACHE.get(key)
+
+
+def set_cached_fit_for_model(key: str, params: dict[str, Any]) -> None:
+    _SESSION_FIT_CACHE[key] = params
+    cache = load_model_fit()
+    cache[key] = {**params}
+    save_model_fit(cache)
+
+
+def _get_system_memory_bytes() -> Optional[int]:
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return getattr(vm, "available", getattr(vm, "total", None))
+    except ImportError:
+        return None
+
+
+def _estimate_cpu_n_ctx(
+    total_bytes: int, H: int, L: int, C_train: int, min_ctx: int,
+    safety_margin: float, overhead_frac: float, fixed_overhead: int, kv_bytes_per_elem: int
+) -> int:
+    mem_avail = _get_system_memory_bytes()
+    if not mem_avail or mem_avail <= 0:
+        return int(min(C_train, max(DEFAULT_MIN_CTX, min_ctx)))
+
+    overhead_cpu = max(int(mem_avail * overhead_frac), fixed_overhead)
+    os_reserve = max(int(mem_avail * CPU_OS_RESERVE_FRAC), CPU_MIN_OS_RESERVE)
+    runtime_overhead = max(
+        int(total_bytes * CPU_RUNTIME_OVERHEAD_FRAC), CPU_MIN_RUNTIME_OVERHEAD)
+
+    budget = int(mem_avail * (1.0 - safety_margin)) - \
+        overhead_cpu - os_reserve - runtime_overhead
+    if budget <= total_bytes:
+        return 0
+
+    kv_per_token_cpu = 2 * H * kv_bytes_per_elem * L
+    n_ctx = (budget - total_bytes) // kv_per_token_cpu if kv_per_token_cpu > 0 else min(
+        C_train, max(DEFAULT_MIN_CTX, min_ctx))
+
+    n_ctx = min(n_ctx, C_train)
+    if n_ctx > CPU_CTX_ALIGNMENT:
+        n_ctx = (n_ctx // CPU_CTX_ALIGNMENT) * CPU_CTX_ALIGNMENT
+    return max(0, n_ctx)
+
+
+def _get_system_vram_bytes() -> Optional[int]:
+    if sys.platform == "darwin":
+        heaps = _get_metal_device_heaps()
+    else:
+        heaps = _get_vulkan_device_heaps()
+    return max((d["size"] for d in heaps), default=None) if heaps else None
+
+
+def _parse_model_metadata(model_path: str) -> tuple[dict, list[dict]]:
+    try:
+        from gguf import GGUFReader
+        from gguf.constants import GGML_QUANT_SIZES
+    except ImportError as e:
+        raise RuntimeError("The 'gguf' package is required.") from e
+
+    reader = GGUFReader(model_path)
+
+    def _get_val(key: str, default: int = 0) -> int:
+        if key in reader.fields:
+            val = reader.fields[key].parts[-1]
+            try:
+                return int(val[0]) if hasattr(val, '__len__') and not isinstance(val, str) else int(val)
+            except (ValueError, TypeError):
+                pass
+        return default
+
+    def _find_val_by_suffix(suffix: str, default: int = 0) -> int:
+        for key in reader.fields:
+            if key.endswith(suffix):
+                return _get_val(key, default)
+        return default
+
+    def _get_metadata_val(v) -> str:
+        part = v.parts[-1]
+        try:
+            val_str = bytes(part).decode("utf8")
+            if "\x00" not in val_str:
+                return val_str
+        except Exception:
+            pass
+        if hasattr(part, '__len__') and not isinstance(part, str):
+            if len(part) > 0:
+                return str(part[0])
+            return ""
+        return str(part)
+
+    meta = {
+        "n_layers": _find_val_by_suffix(".block_count"),
+        "n_embd": _find_val_by_suffix(".embedding_length"),
+        "n_ctx_train": _find_val_by_suffix(".context_length"),
+        "metadata": {k: _get_metadata_val(v) for k, v in reader.fields.items()}
+    }
+
+    tensors, n_params, model_size = [], 0, 0
+    for tensor in reader.tensors:
+        elements = math.prod(int(d) for d in tensor.shape)
+        n_params += elements
+
+        dtype_enum = tensor.tensor_type
+        block_size, type_size = GGML_QUANT_SIZES.get(dtype_enum, (1, 0))
+        nbytes = math.ceil(elements / block_size) * type_size
+        model_size += nbytes
+
+        tensors.append({
+            "name": tensor.name,
+            "nbytes": nbytes,
+            "shape": list(tensor.shape),
+            "dtype": getattr(dtype_enum, "name", str(dtype_enum))
+        })
+
+    meta.update({"n_params": n_params, "model_size": model_size})
+    return meta, tensors
+
+
+@lru_cache(maxsize=1)
+def _get_vulkan_device_heaps() -> list[dict]:
+    try:
+        from vulkan import (
+            vkCreateInstance, vkDestroyInstance, vkEnumeratePhysicalDevices,
+            vkGetPhysicalDeviceMemoryProperties, vkGetPhysicalDeviceProperties,
+            VkApplicationInfo, VkInstanceCreateInfo, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT
+        )
+
+        app_info = VkApplicationInfo(
+            pApplicationName=b"coreenrich", applicationVersion=1)
+        instance = vkCreateInstance(
+            VkInstanceCreateInfo(pApplicationInfo=app_info), None)
+        devices = []
+
+        for idx, pd in enumerate(vkEnumeratePhysicalDevices(instance)):
+            prop = vkGetPhysicalDeviceProperties(pd)
+            mem = vkGetPhysicalDeviceMemoryProperties(pd)
+
+            heaps = [(int(mem.memoryHeaps[i].size), hasattr(mem.memoryHeaps[i], 'flags') and (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+                     for i in range(mem.memoryHeapCount)]
+
+            local_heaps = [s for s, is_local in heaps if is_local]
+            selected_size = max(local_heaps) if local_heaps else max(
+                s for s, _ in heaps)
+
+            devices.append({
+                "index": idx,
+                "size": selected_size,
+                "name": getattr(prop, 'deviceName', None),
+                "unified": not bool(local_heaps)
+            })
+
+        vkDestroyInstance(instance, None)
+        return devices
+    except Exception:
+        return []
+
+
+@lru_cache(maxsize=1)
+def _get_metal_device_heaps() -> list[dict]:
+    try:
+        import Metal
+        devs = getattr(Metal, "MTLCopyAllDevices", lambda: [
+                       Metal.MTLCreateSystemDefaultDevice()])()
+        if not devs or not devs[0]:
+            return []
+
+        return [{
+            "index": idx,
+            "size": int(d.recommendedMaxWorkingSetSize()),
+            "name": getattr(d, "name", getattr(d, "localizedName", "Metal Device")),
+            "unified": bool(getattr(d, "hasUnifiedMemory", lambda: False)())
+        } for idx, d in enumerate(devs) if hasattr(d, "recommendedMaxWorkingSetSize")]
+    except Exception:
+        return []
+
+
+def _extract_layer_index_from_name(name: str) -> Optional[int]:
+    if not name:
+        return None
+    match = _LAYER_IDX_PATTERN.search(name)
+    return int(match.group("i")) if match else None
+
+
+def _guess_kv_feature_size_from_tensors(tensors: list[dict], d_model: int) -> int:
+    from collections import Counter
+    kv_sizes = []
+
+    for t in tensors:
+        shape = t.get("shape", [])
+        if len(shape) < 2:
+            continue
+
+        name = t.get("name", "").lower()
+        is_kv = any(k in name for k in ("k_proj", "key", ".k.", "_k_",
+                    "_wk", "w_k", "v_proj", "value", ".v.", "_v_", "_wv", "w_v"))
+        is_qkv = "qkv" in name or "q_k_v" in name or (
+            "q" in name and "kv" in name)
+
+        if is_kv and d_model in shape:
+            kv_sizes.append(shape[0] if shape[1] == d_model else shape[1])
+        elif is_qkv and shape[1] == d_model and shape[0] % 3 == 0:
+            kv_sizes.append(shape[0] // 3)
+
+    return Counter(kv_sizes).most_common(1)[0][0] if kv_sizes else d_model
+
+
+def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes: int, kv_feature_size: int, kv_bytes_per_elem: int, overhead_frac: float, safety_margin: float, fixed_overhead_per_dev: int, system_mem: Optional[int]) -> dict:
+    metrics_list = []
+    for c in candidates:
+        if c["n_ctx"] <= 0:
+            continue
+        max_frac = 0.0
+        kv_sum = 0
+
+        for pd in c.get("per_device", []):
+            kv_sum += pd["kv_per_token"]
+            dev = next(
+                (d for d in devices if d["index"] == pd["index"]), devices[0])
+            available = max(1, int(dev["size"] * (1.0 - safety_margin)) - max(
+                int(dev["size"] * overhead_frac), fixed_overhead_per_dev))
+            frac = (pd["weights"] + pd["kv_per_token"]
+                    * c["n_ctx"]) / available
+            if frac > max_frac:
+                max_frac = frac
+
+        cpu_layers = max(0, len(c.get("per_device", [])) - c["n_gpu_layers"])
+        if cpu_layers > 0 and system_mem and system_mem > 0:
+            cpu_kv = 2 * kv_feature_size * kv_bytes_per_elem * cpu_layers
+            overhead_cpu = max(
+                int(system_mem * overhead_frac), DEFAULT_FIXED_OVERHEAD)
+            os_reserve = max(
+                int(system_mem * CPU_OS_RESERVE_FRAC), CPU_MIN_OS_RESERVE)
+            available_cpu = max(1, int(system_mem * (1.0 - safety_margin)) - overhead_cpu - os_reserve - max(
+                int(c["cpu_weights"] * CPU_RUNTIME_OVERHEAD_FRAC), CPU_MIN_RUNTIME_OVERHEAD))
+            frac_cpu = (c["cpu_weights"] + cpu_kv * c["n_ctx"]) / available_cpu
+            if frac_cpu > max_frac:
+                max_frac = frac_cpu
+
+        metrics_list.append({"candidate": c, "mem_frac": max_frac,
+                            "n_ctx": c["n_ctx"], "kv_sum": kv_sum, "n_gpu_layers": c["n_gpu_layers"]})
+
+    if not metrics_list:
+        return None
+
+    pts = np.array([[m["mem_frac"], m["n_ctx"], m["kv_sum"],
+                   m["n_gpu_layers"]] for m in metrics_list])
+    mins, maxs = pts.min(axis=0), pts.max(axis=0)
+    norm = (pts - mins) / np.where(maxs - mins == 0, 1.0, maxs - mins)
+
+    k = min(3, len(metrics_list))
+    km = KMeans(n_clusters=k, random_state=0, n_init=10)
+    labels = km.fit_predict(norm)
+
+    best_cluster, best_layers = None, -1
+    for cl in range(k):
+        m_idx = np.where(labels == cl)[0]
+        if len(m_idx) == 0:
+            continue
+        mem_avg = np.mean(pts[m_idx, 0])
+        layers_avg = np.mean(pts[m_idx, 3])
+        if mem_avg <= 1.0 and layers_avg > best_layers:
+            best_layers = layers_avg
+            best_cluster = cl
+
+    if best_cluster is None:
+        best_cluster = int(max(range(k), key=lambda cl: np.mean(
+            pts[np.where(labels == cl)[0], 3]) if len(np.where(labels == cl)[0]) > 0 else -1))
+
+    m_idx = np.where(labels == best_cluster)[0]
+    dists = np.sqrt(
+        ((norm[m_idx] - km.cluster_centers_[best_cluster][None, :]) ** 2).sum(axis=1))
+    return metrics_list[m_idx[dists.argmin()]]["candidate"]
+
+
+def estimate_fit_for_model(
+    model_path: str, vram_bytes: Optional[int] = None,
+    min_ctx: int = DEFAULT_MIN_CTX, safety_margin: float = DEFAULT_SAFETY_MARGIN,
+    overhead_frac: float = DEFAULT_OVERHEAD_FRAC, fixed_overhead: int = DEFAULT_FIXED_OVERHEAD,
+    kv_bytes_per_elem: int = DEFAULT_KV_DTYPE_BYTES
+) -> dict[str, Any]:
+
+    meta, tensors = _parse_model_metadata(model_path)
+    L, d_model = meta.get("n_layers", 0), meta.get("n_embd", 0)
+    C_train, total_bytes = meta.get(
+        "n_ctx_train", 0), meta.get("model_size", 0)
+
+    if not all([L, d_model, C_train, total_bytes]):
+        raise RuntimeError("Insufficient model metadata to estimate fit")
+
+    per_layer_bytes = [0] * L
+    for t in tensors:
+        idx = _extract_layer_index_from_name(t.get("name"))
+        if idx is not None and 0 <= idx < L:
+            per_layer_bytes[idx] += t["nbytes"]
+
+    kv_feature_size = _guess_kv_feature_size_from_tensors(tensors, d_model)
+    vram_bytes = vram_bytes or _get_system_vram_bytes()
+    if sys.platform == "darwin":
+        devices = _get_metal_device_heaps(
+        ) or [{"index": 0, "size": vram_bytes or 0, "name": None}]
+    else:
+        devices = _get_vulkan_device_heaps(
+        ) or [{"index": 0, "size": vram_bytes or 0, "name": None}]
+
+    if not vram_bytes or vram_bytes <= 0:
+        return {
+            "n_gpu_layers": 0,
+            "n_ctx": _estimate_cpu_n_ctx(total_bytes, kv_feature_size, L, C_train, min_ctx, safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem),
+            "candidates": [], "model_meta": meta
+        }
+
+    system_mem = _get_system_memory_bytes()
+    num_devs = max(1, len(devices))
+    fixed_overhead_per_dev = max(1, fixed_overhead // num_devs)
+    candidates = []
+
+    for g in range(L, -1, -1):
+        dev_state = [{"index": d["index"], "vram_eff": int(d["size"] * (1.0 - safety_margin)) - max(int(
+            d["size"] * overhead_frac), fixed_overhead_per_dev), "weights": 0, "layers_assigned": 0} for d in devices]
+
+        assign_ok = True
+        for li in range(L - 1, L - g - 1, -1):
+            best = max(dev_state, key=lambda s: s["vram_eff"] - s["weights"])
+            if best["vram_eff"] - best["weights"] < per_layer_bytes[li]:
+                assign_ok = False
+                break
+            best["weights"] += per_layer_bytes[li]
+            best["layers_assigned"] += 1
+
+        if not assign_ok:
+            candidates.append(
+                {"n_gpu_layers": g, "n_ctx": 0, "per_device": []})
+            continue
+
+        per_dev_limits = []
+        for s in dev_state:
+            kv_per_tok = 2 * kv_feature_size * \
+                kv_bytes_per_elem * s["layers_assigned"]
+            n_ctx_dev = (s["vram_eff"] - s["weights"]) // max(1,
+                                                              kv_per_tok) if s["layers_assigned"] > 0 else float('inf')
+            per_dev_limits.append(
+                {"index": s["index"], "weights": s["weights"], "kv_per_token": kv_per_tok, "n_ctx_limit": n_ctx_dev})
+
+        n_ctx_max = min([p["n_ctx_limit"] for p in per_dev_limits if p["n_ctx_limit"] != float(
+            'inf')], default=C_train)
+        n_ctx_clamped = max(min_ctx, min(n_ctx_max, C_train)
+                            ) if n_ctx_max > 0 else 0
+
+        cpu_weights = max(
+            0, total_bytes - sum(s["weights"] for s in dev_state))
+        if L - g > 0:
+            cpu_limit = _estimate_cpu_n_ctx(cpu_weights, kv_feature_size, L - g, C_train,
+                                            min_ctx, safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem)
+            n_ctx_clamped = min(
+                n_ctx_clamped, cpu_limit) if n_ctx_clamped > 0 else 0
+
+        candidates.append({"n_gpu_layers": g, "n_ctx": n_ctx_clamped,
+                          "per_device": per_dev_limits, "cpu_weights": cpu_weights})
+
+    choice = _cluster_candidates(candidates, devices, total_bytes, kv_feature_size,
+                                 kv_bytes_per_elem, overhead_frac, safety_margin, fixed_overhead_per_dev, system_mem)
+    if not choice:
+        viable = sorted([c for c in candidates if c["n_ctx"] >= min_ctx], key=lambda x: (
+            x["n_ctx"], x["n_gpu_layers"]), reverse=True)
+        choice = viable[0] if viable else {"n_gpu_layers": 0, "n_ctx": _estimate_cpu_n_ctx(
+            total_bytes, kv_feature_size, L, C_train, min_ctx, safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem)}
+
+    return {"n_gpu_layers": choice["n_gpu_layers"], "n_ctx": choice["n_ctx"], "model_meta": meta, "devices": devices, "candidates": candidates}
+
+
+class TemporaryNctxError(RuntimeError):
+    pass
+
+
+def select_fallback_candidate(candidates: list[dict], required_nctx: int, cur_layers: Optional[int] = None, raise_on_insufficient_cpu: bool = False) -> Optional[dict]:
+    suitable = [c for c in candidates if c.get("n_ctx", 0) >= required_nctx and (
+        cur_layers is None or c.get("n_gpu_layers", 0) < cur_layers)]
+    if suitable:
+        return max(suitable, key=lambda x: x.get("n_gpu_layers", 0))
+
+    cpu_candidates = [c for c in candidates if c.get("n_gpu_layers") == 0]
+    if cpu_candidates:
+        cpu_pick = max(cpu_candidates, key=lambda x: x.get("n_ctx", 0))
+        if cpu_pick.get("n_ctx", 0) < required_nctx and raise_on_insufficient_cpu:
+            raise TemporaryNctxError(
+                f"Required prompt size ({required_nctx}) exceeds CPU-only n_ctx")
+        return cpu_pick
+    return None
+
+
+def compute_and_log_fit_for_model(key: str, model_path: str) -> dict[str, Any]:
+    try:
+        res = estimate_fit_for_model(model_path)
+        try:
+            import llama_cpp
+            params = llama_cpp.llama_model_default_params()
+            params.n_gpu_layers = res["n_gpu_layers"]
+            params.n_ctx = res["n_ctx"]
+            model = llama_cpp.llama_model_load_from_file(
+                str(model_path).encode("utf-8"), params)
+            if model:
+                llama_cpp.llama_model_free(model)
+        except Exception as e:
+            diag(
+                f"Validation failed: {e}. Reverting to conservative parameters.")
+            res = estimate_fit_for_model(model_path)
+
+        set_cached_fit_for_model(key, res)
+        return res
+    except Exception as e:
+        diag(f"Failed to estimate fit for {model_path}: {e}")
+        raise

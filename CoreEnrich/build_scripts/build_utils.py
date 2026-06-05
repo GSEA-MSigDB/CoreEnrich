@@ -1,0 +1,387 @@
+"""Shared build helper functions for CoreEnrich.spec.
+
+These functions collect PyInstaller datas, binaries and hiddenimports.
+This module is intentionally defensive: if imported outside a PyInstaller-capable
+environment, the collection functions fall back to empty lists so the caller
+can still run (or print a helpful warning).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import List, Tuple
+
+try:
+    from PyInstaller.utils.hooks import (
+        collect_data_files,
+        collect_dynamic_libs,
+        collect_submodules,
+        copy_metadata,
+    )
+except Exception:
+    collect_data_files = None
+    collect_dynamic_libs = None
+    collect_submodules = None
+    copy_metadata = None
+
+
+def _skip_noise_submodules(name: str) -> bool:
+    n = name.lower()
+    if ".tests." in n or n.endswith(".tests"):
+        return False
+    if n.startswith("pyside6.scripts."):
+        return False
+    if "array_api_compat.torch" in n:
+        return False
+    if "array_api_compat.dask" in n or ".dask.array" in n:
+        return False
+    if "array_api_compat.cupy" in n:
+        return False
+    if "._numba" in n:
+        return False
+    return True
+
+
+def _collect_llama_cpp_without_importing() -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]:
+    if collect_data_files is None:
+        return [], [], []
+
+    datas = collect_data_files("llama_cpp", include_py_files=False)
+
+    raw_binaries = collect_dynamic_libs("llama_cpp")
+    binaries = []
+    for src, dest in raw_binaries:
+        if "llama_cpp" not in dest:
+            binaries.append((src, "llama_cpp"))
+        else:
+            binaries.append((src, dest))
+
+    import importlib.util
+    spec = importlib.util.find_spec("llama_cpp")
+    if spec and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            p = Path(loc)
+            for ext in ("*.dll", "*.pyd", "*.so", "*.dylib"):
+                for match in p.rglob(ext):
+                    rel_path = match.parent.relative_to(p)
+                    if str(rel_path) == ".":
+                        binaries.append((str(match), "llama_cpp"))
+                    else:
+                        binaries.append(
+                            (str(match), f"llama_cpp/{rel_path.as_posix()}"))
+
+    hiddenimports = [
+        "llama_cpp",
+        "llama_cpp.llama",
+        "llama_cpp.llama_cpp",
+        "llama_cpp.llama_chat_format",
+    ]
+    hiddenimports = sorted(set(hiddenimports))
+
+    for dist_name in ("llama-cpp-python", "llama_cpp_python"):
+        try:
+            datas += copy_metadata(dist_name)
+            break
+        except Exception:
+            continue
+
+    unique_bins = []
+    seen_bins = set()
+    for src, dest in binaries:
+        k = (os.path.normcase(src), dest)
+        if k not in seen_bins:
+            seen_bins.add(k)
+            unique_bins.append((src, dest))
+
+    return datas, unique_bins, hiddenimports
+
+
+def _bundle_vulkan_loader_and_runtime() -> List[Tuple[str, str]]:
+    if os.environ.get("LEA_BUNDLE_VULKAN", "").strip().lower() not in ("1", "true", "yes"):
+        return []
+    if sys.platform not in ("win32", "darwin"):
+        return []
+    out: List[Tuple[str, str]] = []
+    seen = set()
+
+    def _add_dll(path: str, dest: str = ".") -> None:
+        if not path or not os.path.isfile(path):
+            return
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append((path, dest))
+
+    if sys.platform == "win32":
+        roots = []
+        raw = (os.environ.get("VULKAN_SDK")
+               or "").strip().strip('"').strip("'")
+        if raw and os.path.isdir(raw):
+            roots.append(os.path.normpath(raw))
+        base = r"C:\VulkanSDK"
+        if os.path.isdir(base):
+            try:
+                subs = [
+                    os.path.join(base, d)
+                    for d in os.listdir(base)
+                    if os.path.isdir(os.path.join(base, d)) and d[0].isdigit()
+                ]
+            except OSError:
+                subs = []
+
+            def _sdk_ver_key(path: str):
+                name = os.path.basename(path)
+                parts = name.split(".")
+                nums = []
+                for p in parts:
+                    if p.isdigit():
+                        nums.append(int(p))
+                    else:
+                        break
+                return tuple(nums) if nums else (0,)
+
+            subs.sort(key=_sdk_ver_key, reverse=True)
+            roots.extend(subs[:3])
+
+        for root in roots:
+            for sub in ("Bin", "bin"):
+                b = os.path.join(root, sub)
+                loader = os.path.join(b, "vulkan-1.dll")
+                _add_dll(loader)
+
+        if not out:
+            windir = (os.environ.get("WINDIR") or r"C:\Windows").strip()
+            _add_dll(os.path.join(windir, "System32", "vulkan-1.dll"))
+
+        if out:
+            print(
+                f"Vulkan redist: bundling {len(out)} loader DLL(s) from SDK/System paths")
+        else:
+            print(
+                "LEA_BUNDLE_VULKAN: vulkan-1.dll not found under VULKAN_SDK, C:\\VulkanSDK, or %WINDIR%\\System32 "
+                "(install Vulkan SDK or copy vulkan-1.dll next to llama.dll before PyInstaller)."
+            )
+        return out
+
+    roots: List[Path] = []
+    raw = (os.environ.get("VULKAN_SDK") or "").strip().strip('"').strip("'")
+    if raw:
+        p = Path(raw).resolve()
+        if p.name == "macOS" and (p / "lib").is_dir():
+            roots.append(p.parent)
+        elif (p / "macOS" / "lib").is_dir():
+            roots.append(p)
+    for base in (Path("/usr/local/VulkanSDK"), Path.home() / "VulkanSDK"):
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir(), reverse=True):
+            try:
+                if child.is_dir() and (child / "macOS" / "lib").is_dir():
+                    roots.append(child)
+            except OSError:
+                continue
+
+    unique_roots: List[Path] = []
+    seen_roots = set()
+    for r in roots:
+        key = str(r).lower()
+        if key not in seen_roots:
+            seen_roots.add(key)
+            unique_roots.append(r)
+
+    for root in unique_roots:
+        lib_dir = root / "macOS" / "lib"
+        for name in ("libvulkan.1.dylib", "libMoltenVK.dylib"):
+            dylib = lib_dir / name
+            if dylib.is_file():
+                _add_dll(str(dylib), "Frameworks")
+
+    if out:
+        print(
+            f"Vulkan redist: bundling {len(out)} macOS Vulkan/MoltenVK dylib(s)")
+    else:
+        print(
+            "LEA_BUNDLE_VULKAN: macOS Vulkan SDK runtime libs not found under VULKAN_SDK or /usr/local/VulkanSDK."
+        )
+    return out
+
+
+def _bundle_macos_vulkan_icd_datas() -> List[Tuple[str, str]]:
+    if sys.platform != "darwin":
+        return []
+    if os.environ.get("LEA_BUNDLE_VULKAN", "").strip().lower() not in ("1", "true", "yes"):
+        return []
+    sdk_roots: List[Path] = []
+    raw = (os.environ.get("VULKAN_SDK") or "").strip().strip('"').strip("'")
+    if raw:
+        p = Path(raw).resolve()
+        if p.name == "macOS" and (p / "share" / "vulkan").is_dir():
+            sdk_roots.append(p.parent)
+        elif (p / "macOS" / "share" / "vulkan").is_dir():
+            sdk_roots.append(p)
+    for base in (Path("/usr/local/VulkanSDK"), Path.home() / "VulkanSDK"):
+        if not base.is_dir():
+            continue
+        for child in sorted(base.iterdir(), reverse=True):
+            try:
+                if child.is_dir() and (child / "macOS" / "share" / "vulkan").is_dir():
+                    sdk_roots.append(child)
+            except OSError:
+                continue
+
+    seen = set()
+    out: List[Tuple[str, str]] = []
+    generated_dir = Path(__file__).parent / ".generated"
+    try:
+        generated_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        generated_dir = None
+
+    for root in sdk_roots:
+        icd = root / "macOS" / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json"
+        if not icd.is_file():
+            continue
+        key = str(icd).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        payload_path = str(icd)
+        if generated_dir is not None:
+            generated = generated_dir / "MoltenVK_icd.json"
+            try:
+                with icd.open("r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict) and isinstance(raw.get("ICD"), dict):
+                    raw["ICD"]["library_path"] = "../../../Frameworks/libMoltenVK.dylib"
+                with generated.open("w", encoding="utf-8") as f:
+                    json.dump(raw, f, indent=2)
+                payload_path = str(generated)
+            except Exception:
+                payload_path = str(icd)
+        out.append((payload_path, "Resources/vulkan/icd.d"))
+    return out
+
+
+def _collect_package_runtime(
+    pkg: str,
+    *,
+    collect_submods: bool = True,
+    include_py_files: bool = False,
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]:
+    d = []
+    b = []
+    h = []
+    if collect_data_files is None:
+        return d, b, h
+    try:
+        d += collect_data_files(pkg, include_py_files=include_py_files)
+    except Exception:
+        pass
+    try:
+        b += collect_dynamic_libs(pkg)
+    except Exception:
+        pass
+    if collect_submods:
+        try:
+            h += collect_submodules(pkg, filter=_skip_noise_submodules)
+        except Exception:
+            pass
+    try:
+        d += copy_metadata(pkg)
+    except Exception:
+        pass
+    return d, b, h
+
+
+def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Path) -> Tuple[List, List, List]:
+    datas: List = []
+    binaries: List = []
+
+    _vulkan_rt = _bundle_vulkan_loader_and_runtime()
+    if _vulkan_rt:
+        binaries += _vulkan_rt
+    datas += _bundle_macos_vulkan_icd_datas()
+
+    hiddenimports = [
+        "coreenrich.lera_lm",
+        "coreenrich.lea_lm",
+        "coreenrich.lea_paths",
+        "coreenrich.lea_io",
+        "coreenrich.llama_env",
+        "matplotlib.backends.backend_agg",
+        "PySide6.QtCore",
+        "PySide6.QtGui",
+        "PySide6.QtWidgets",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "hf_xet",
+        "coreenrich.env_utils",
+        "coreenrich.gguf_utils",
+        "coreenrich.llama_utils",
+        "coreenrich.response_utils",
+        "coreenrich.llm_client",
+        "matplotlib",
+        "matplotlib.pyplot",
+        "matplotlib.colors",
+        "numpy",
+        "pandas",
+        "scipy",
+        "scipy.cluster",
+        "scipy.cluster.hierarchy",
+        "sklearn.cluster",
+        "sklearn.feature_extraction.text",
+        "sklearn.metrics",
+        "sklearn.metrics.pairwise",
+        "igraph",
+        "leidenalg",
+        "ctypes",
+        "_ctypes",
+    ]
+
+    for pkg, submods in (
+        ("PySide6", False),
+        ("huggingface_hub", False),
+        ("hf_xet", False),
+        ("openai", False),
+        ("PIL", False),
+    ):
+        d, b, h = _collect_package_runtime(
+            pkg, collect_submods=submods, include_py_files=False)
+        datas += d
+        binaries += b
+        hiddenimports += h
+
+    _ld, _lb, _lh = _collect_llama_cpp_without_importing()
+    datas += _ld
+    binaries += _lb
+    hiddenimports += _lh
+
+    hiddenimports = sorted(set(hiddenimports))
+
+    try:
+        exclude_basenames = {
+            "qsqlibase.dll",
+            "qsqlmimer.dll",
+            "qsqloci.dll",
+            "qsqlpsql.dll",
+            "qtquickshapesdesignhelpersplugin.dll",
+        }
+        filtered_bins = []
+        removed = []
+        for src, dest in binaries:
+            base = os.path.basename(src).lower()
+            if base in exclude_basenames:
+                removed.append((src, dest))
+                continue
+            filtered_bins.append((src, dest))
+        if removed:
+            print(
+                f"PyInstaller: excluding {len(removed)} optional PySide6 plugin binaries")
+            binaries = filtered_bins
+    except Exception:
+        pass
+
+    return datas, binaries, hiddenimports

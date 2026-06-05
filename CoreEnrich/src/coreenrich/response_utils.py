@@ -1,0 +1,251 @@
+"""Response parsing utilities extracted from runtime.py.
+
+Provides helpers to extract model-visible text and to split reasoning/response
+regions (including handling <think> and <redacted_thinking> tags and common
+untagged heuristics).
+"""
+
+from __future__ import annotations
+
+import html
+import re
+
+
+
+def _closed_reasoning_hits(s: str) -> list[tuple[int, int, str]]:
+    """(start, end, inner) for every well-formed redacted_thinking / think block, in order."""
+    p_any = re.compile(
+        r"<\s*(?:redacted_thinking|think)\b[^>]*>(.*?)</\s*(?:redacted_thinking|think)\s*>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    hits: list[tuple[int, int, str]] = []
+    for m in p_any.finditer(s):
+        hits.append((m.start(), m.end(), m.group(1)))
+    return hits
+
+
+def _heuristic_split_untagged_reasoning(
+    text: str, limit_pos: int | None = None
+) -> tuple[str, str]:
+    orig = text or ""
+    s = orig.strip()
+    if not s:
+        return "", ""
+
+    lower = s.lower()
+    planning_cues = (
+        "the user wants",
+        "i need to",
+        "i should",
+        "let me",
+        "here's a thinking process",
+        "thinking process",
+        "reasoning:",
+        "analysis plan",
+    )
+    has_cue = lower.startswith(planning_cues) or "thinking process" in lower
+    if not has_cue:
+        return "", orig.strip()
+
+    if limit_pos is not None and limit_pos > 0:
+        pre = orig[:limit_pos].strip()
+        if pre:
+            pre_lower = pre.lower()
+            if pre_lower.startswith(planning_cues) or "thinking process" in pre_lower:
+                return pre, orig[limit_pos:].strip()
+
+    split_markers = [
+        re.compile(r"(?im)^final(?:\s+answer)?\s*:\s*"),
+        re.compile(r"(?im)^answer\s*:\s*"),
+        re.compile(r"(?im)^response\s*:\s*"),
+        re.compile(r"(?im)^analysis\s*:\s*"),
+        re.compile(r"(?im)^#{1,3}\s*(?:final answer|answer|response|summary)\s*$"),
+        re.compile(r"(?im)^[A-Za-z0-9_.-]+\s+Summary:\s*$"),
+    ]
+
+    split_pos: int | None = None
+    split_match_end: int | None = None
+    for pat in split_markers:
+        m = pat.search(orig)
+        if not m:
+            continue
+        if limit_pos is not None and m.start() >= limit_pos:
+            continue
+        if split_pos is None or m.start() < split_pos:
+            split_pos = m.start()
+            split_match_end = m.end()
+
+    if split_pos is not None and split_match_end is not None:
+        reasoning = orig[:split_pos].strip()
+        marker_line = orig[split_pos:split_match_end]
+        if ":" in marker_line:
+            response = orig[split_match_end:].strip()
+        else:
+            response = orig[split_pos:].strip()
+        return reasoning, response
+
+    paras = s.split("\n\n", 1)
+    if len(paras) == 2:
+        first_lower = paras[0].strip().lower()
+        if first_lower.startswith(planning_cues) or "thinking process" in first_lower:
+            return paras[0].strip(), paras[1].strip()
+
+    return "", orig.strip()
+
+
+def process_model_response(raw_text: str) -> dict:
+    """Processes raw model output to extract reasoning and main response."""
+    if not raw_text:
+        return {"reasoning": "", "response": ""}
+
+    raw_text = html.unescape(str(raw_text))
+
+    red_open = re.compile(r"<\s*redacted_thinking\b[^>]*>", re.IGNORECASE)
+    red_close = re.compile(r"<\s*/\s*redacted_thinking\b[^>]*>", re.IGNORECASE)
+    t_open = re.compile(r"<\s*think\b[^>]*>", re.IGNORECASE)
+    t_close = re.compile(r"<\s*/\s*think\b[^>]*>", re.IGNORECASE)
+    red_ok = re.compile(
+        r"<\s*redacted_thinking\b[^>]*>.*?</\s*redacted_thinking\b[^>]*>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    think_ok = re.compile(
+        r"<\s*think\b[^>]*>.*?</\s*think\b[^>]*>", re.DOTALL | re.IGNORECASE
+    )
+    close_re = re.compile(r"</\s*(?:redacted_thinking|think)\b[^>]*>", re.IGNORECASE)
+    m_close = close_re.search(raw_text)
+    if m_close:
+        reasoning_prefix = raw_text[: m_close.start()]
+        reasoning_clean = re.sub(
+            r"<\s*/?\s*(?:redacted_thinking|think)\b[^>]*>",
+            "",
+            reasoning_prefix,
+            flags=re.IGNORECASE,
+        )
+        cleaned_response = raw_text[m_close.end() :].strip()
+        return {"reasoning": reasoning_clean.strip(), "response": cleaned_response}
+
+    hits = _closed_reasoning_hits(raw_text)
+    parts_with_pos: list[tuple[int, str]] = []
+    for start, end, inner in hits:
+        t = inner.strip()
+        if t:
+            parts_with_pos.append((start, t))
+
+    response_body = red_ok.sub("", raw_text)
+    response_body = think_ok.sub("", response_body)
+
+    unclosed: list[tuple[int, str]] = []
+    for o_re, c_re in ((red_open, red_close), (t_open, t_close)):
+        last = None
+        for m in o_re.finditer(raw_text):
+            last = m
+        if last is not None and not c_re.search(raw_text, last.end()):
+            t = raw_text[last.end() :].strip()
+            if t:
+                unclosed.append((last.start(), t))
+    if unclosed:
+        start, trail = max(unclosed, key=lambda p: p[0])
+        parts_with_pos.append((start, trail))
+        idx = response_body.find(trail)
+        if idx != -1:
+            response_body = response_body[:idx]
+
+    parts_with_pos.sort(key=lambda p: p[0])
+    reasoning = (
+        "\n\n".join([p for _, p in parts_with_pos]).strip() if parts_with_pos else ""
+    )
+    cleaned_response = response_body.strip()
+
+    earliest_tag_start = parts_with_pos[0][0] if parts_with_pos else None
+    guessed_reasoning, _ = _heuristic_split_untagged_reasoning(
+        raw_text, limit_pos=earliest_tag_start
+    )
+    if guessed_reasoning:
+        gr = guessed_reasoning.strip()
+        existing_blob = "\n\n".join([p for _, p in parts_with_pos])
+        if gr and gr not in existing_blob:
+            gidx = raw_text.find(gr)
+            if gidx == -1:
+                gidx = 0
+            if parts_with_pos and gidx < parts_with_pos[0][0]:
+                parts_with_pos.insert(0, (gidx, gr))
+            else:
+                parts_with_pos.append((gidx, gr))
+            if cleaned_response.startswith(gr):
+                cleaned_response = cleaned_response[len(gr) :].strip()
+            elif gr in cleaned_response:
+                cleaned_response = cleaned_response.replace(gr, "", 1).strip()
+            parts_with_pos.sort(key=lambda p: p[0])
+            reasoning = "\n\n".join([p for _, p in parts_with_pos]).strip()
+
+    return {
+        "reasoning": reasoning,
+        "response": cleaned_response,
+    }
+
+
+def _coerce_content_to_text(content_obj) -> str:
+    if content_obj is None:
+        return ""
+    if isinstance(content_obj, str):
+        return content_obj
+    if isinstance(content_obj, list):
+        chunks: list[str] = []
+        for item in content_obj:
+            if isinstance(item, str):
+                if item.strip():
+                    chunks.append(item)
+                continue
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("content") or ""
+                if txt:
+                    chunks.append(str(txt))
+                continue
+            txt = getattr(item, "text", None) or getattr(item, "content", None)
+            if txt:
+                chunks.append(str(txt))
+        return "\n".join(chunks).strip()
+    return str(content_obj)
+
+
+def _collect_reasoning_strings(msg_obj) -> list[str]:
+    out: list[str] = []
+    for attr in ("reasoning", "reasoning_content", "encrypted_reasoning_content"):
+        alt = getattr(msg_obj, attr, None)
+        if alt:
+            out.append(str(alt))
+
+    content_obj = getattr(msg_obj, "content", None)
+    if isinstance(content_obj, list):
+        for item in content_obj:
+            if isinstance(item, dict):
+                t = str(item.get("type", "")).lower()
+                if "reason" in t or "think" in t:
+                    txt = item.get("text") or item.get("content") or ""
+                    if txt:
+                        out.append(str(txt))
+                continue
+            t = str(getattr(item, "type", "")).lower()
+            if "reason" in t or "think" in t:
+                txt = getattr(item, "text", None) or getattr(item, "content", None)
+                if txt:
+                    out.append(str(txt))
+
+    return [x.strip() for x in out if str(x).strip()]
+
+
+def extract_response_text(response_obj: dict, is_llamacpp: bool) -> str:
+    """Extract raw response text from either llama.cpp or OpenAI response object."""
+    if is_llamacpp:
+        return response_obj["choices"][0]["message"]["content"] or ""
+
+    msg = response_obj.choices[0].message
+    text = _coerce_content_to_text(getattr(msg, "content", None))
+    reasoning_parts = _collect_reasoning_strings(msg)
+
+    if reasoning_parts:
+        reasoning_blob = "\n\n".join(reasoning_parts).strip()
+        if text:
+            return f"<think>{reasoning_blob}</think>\n{text}"
+        return f"<think>{reasoning_blob}</think>"
+    return text or ""

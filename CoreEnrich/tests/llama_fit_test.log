@@ -1,0 +1,16 @@
+
+
+=== llama_fit_test run: 2026-06-03T13:15:09.455923 ===
+Preferred Qwen path from embedded metadata not found: E:\Documents\GitHub\CoreEnrich\model_cache\models--unsloth--Qwen3.6-27B-GGUF\snapshots\82d411acf4a06cfb8d9b073a5211bf410bfc29bf\Qwen3.6-27B-UD-Q4_K_XL.gguf
+No model file found; falling back to embedded hardcoded metadata (no .gguf required).
+Model path: E:\\Documents\\GitHub\\CoreEnrich\\model_cache\\models--unsloth--Qwen3.6-27B-GGUF\\snapshots\\82d411acf4a06cfb8d9b073a5211bf410bfc29bf\\Qwen3.6-27B-UD-Q4_K_XL.gguf
+Vulkan devices:
+[]
+Metal devices:
+[]
+Detected system VRAM bytes: None
+Using embedded hardcoded metadata
+
+Running estimate_fit_for_model() with embedded metadata ...
+estimate_fit_for_model() failed: estimate_fit_for_model() got an unexpected keyword argument 'model_meta'
+Dry-run: not writing to model fit cache (use --write-cache to allow writing).
