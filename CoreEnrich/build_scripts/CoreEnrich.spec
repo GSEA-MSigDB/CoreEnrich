@@ -1,0 +1,94 @@
+# PyInstaller spec: onedir bundle next to CoreEnrich.exe (redistribute the whole dist/CoreEnrich folder).
+# -*- mode: python ; coding: utf-8 -*-
+#
+
+import glob
+import os
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
+
+block_cipher = None
+_specpath = globals().get("SPECPATH")
+if not _specpath:
+    raise RuntimeError("PyInstaller did not provide SPECPATH while executing CoreEnrich.spec")
+_SPEC_DIR = Path(_specpath).resolve()
+_PROJECT_ROOT = _SPEC_DIR.parent
+_INTERNALS_DIR = _PROJECT_ROOT / "src" / "coreenrich"
+sys.path.insert(0, str(_SPEC_DIR))
+try:
+    from build_utils import get_pyinstaller_assets
+
+    datas, binaries, hiddenimports = get_pyinstaller_assets(_SPEC_DIR, _PROJECT_ROOT, _INTERNALS_DIR)
+except Exception as e:
+    print(f"WARNING: build_utils import failed: {e}; falling back to empty assets")
+    datas = []
+    binaries = []
+    hiddenimports = []
+
+a = Analysis(
+    ["lea_launcher.py"],
+    pathex=[str(_SPEC_DIR), str(_PROJECT_ROOT), str(_INTERNALS_DIR)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "torch", "pytest", "dask", "numba", "cupy", "tkinter", "PyQt5", "PyQt6", "IPython", "wx",
+        "pyarrow", "boto3", "botocore", "h5py", "openpyxl", "notebook", "jupyter",
+        "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtNetwork",
+        "matplotlib.tests", "scipy.tests", "numpy.tests", "pandas.tests"
+    ],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+    optimize=1,
+)
+
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="CoreEnrich",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=True,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch="universal2" if sys.platform == "darwin" else None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=True,
+    upx=False,
+    upx_exclude=[],
+    name="CoreEnrich",
+)
+
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="CoreEnrich.app",
+        icon=None,
+        bundle_identifier="com.coreenrich.app",
+    )
