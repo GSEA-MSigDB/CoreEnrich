@@ -1118,8 +1118,7 @@ class CoreEnrichTab(QWidget):
         cli_args += ["--save_model_to_cache",
                      str(self.save_model_to_cache.isChecked())]
         cli_args += ["--seed", str(self.seed.value())]
-        if self.temp.value() != option_specs.TEMP_ARGUMENT_OMIT_SENTINEL:
-            cli_args += ["--temp", str(self.temp.value())]
+        cli_args += ["--temp", str(self.temp.value())]
         if self.pos_phen.text():
             cli_args += ["--pos_phen", self.pos_phen.text()]
         if self.neg_phen.text():
@@ -1365,8 +1364,7 @@ class AnnotateTab(QWidget):
             str(self.annotate_save_model_to_cache.isChecked()),
         ]
         cli_args += ["--seed", str(self.annotate_seed.value())]
-        if self.annotate_temp.value() != option_specs.TEMP_ARGUMENT_OMIT_SENTINEL:
-            cli_args += ["--temp", str(self.annotate_temp.value())]
+        cli_args += ["--temp", str(self.annotate_temp.value())]
         if self.annotate_key.text():
             cli_args += ["--key", self.annotate_key.text()]
         if self.annotate_hf_token.text():
@@ -1778,11 +1776,6 @@ class MainWindow(QMainWindow):
         self.coreenrich_tab._run_label = "Run LEA" if is_lea else "Run LERA"
         if not self._is_coreenrich_running():
             self._set_coreenrich_run_button(running=False)
-        self.coreenrich_tab.zip_path.setPlaceholderText(
-            option_specs.CORE_ZIP_PLACEHOLDER_BY_METHOD.get(
-                method, option_specs.CORE_ZIP_PICKER_PLACEHOLDER
-            )
-        )
 
     def _finalize_initial_ui_state(self) -> None:
         self._refresh_model_dropdowns()
@@ -3057,23 +3050,16 @@ class MainWindow(QMainWindow):
 
         model_name = self.annotate_tab.selected_model()
         self._append_app_log(f"\n=== Annotate: {model_name} ===\n")
-        self._begin_annotate(True)
-        return
 
-    def _begin_annotate(self, ok: bool):
-        if not ok:
-            return
         try:
             gmt_path = self._resolve_annotate_gmt_path()
         except ValueError as e:
             QMessageBox.critical(self, "Invalid Input", str(e))
-            self._set_annotate_run_button(running=False)
             return
         except Exception as e:
             QMessageBox.critical(
                 self, "Error", f"Failed to prepare gene set input: {e}"
             )
-            self._set_annotate_run_button(running=False)
             return
 
         cli_args = self.annotate_tab.build_cli_args(gmt_path)

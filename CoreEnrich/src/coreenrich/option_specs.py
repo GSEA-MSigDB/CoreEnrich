@@ -44,10 +44,10 @@ METHOD_SPEC = ChoiceOptionSpec(
 )
 
 CORE_METHOD_SPEC = ChoiceOptionSpec(
-    label="Method",
-    choices=("lea", "lera"),
-    parser_default="lea",
-    gui_default="lea",
+    label=METHOD_SPEC.label,
+    choices=tuple(c for c in METHOD_SPEC.choices if c != "annotate"),
+    parser_default=METHOD_SPEC.parser_default,
+    gui_default=METHOD_SPEC.gui_default,
     help=(
         "Method to use for analysis: lea (explain leading edge) or lera "
         "(explain unexplained genes)."
@@ -150,23 +150,18 @@ SEED_SPEC = NumericOptionSpec(
 
 TEMP_SPEC = NumericOptionSpec(
     label="Temperature",
-    parser_default=None,
+    parser_default=0.01,
     gui_default=0.01,
     minimum=0.0,
     maximum=1.0,
     step=0.01,
     decimals=2,
-    help=(
-        "Temperature for prompting. If omitted, the runtime uses model defaults."
-    ),
+    help="Temperature for model prompting (0.0–1.0).",
 )
-
-# Preserve the current GUI behavior: omit --temp only when the user selects 0.7.
-TEMP_ARGUMENT_OMIT_SENTINEL = 0.7
 
 SELF_ASSESS_SPEC = ToggleOptionSpec(
     label="Run self-assessment",
-    parser_default=True,
+    parser_default=False,
     gui_default=False,
     help=(
         "Run an additional self-assessment prompt after the analysis is complete "
@@ -252,11 +247,6 @@ CORE_ZIP_PICKER_PLACEHOLDER = (
 )
 
 CORE_GCT_PICKER_PLACEHOLDER = "Required only when Method is lera."
-
-CORE_ZIP_PLACEHOLDER_BY_METHOD = {
-    "lea": "Select GSEA results (.zip or extracted folder) for LEA.",
-    "lera": "Select GSEA results (.zip or extracted folder) for LERA.",
-}
 
 RESULTS_FILE_PLACEHOLDER = "Select a CoreEnrich .json or .html report."
 
