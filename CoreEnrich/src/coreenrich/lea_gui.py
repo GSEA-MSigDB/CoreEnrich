@@ -2700,37 +2700,10 @@ class MainWindow(QMainWindow):
             .lower()
             .strip()
         )
-        try:
-            d = str(lea_paths.get_output_dir(method))
-        except Exception:
-            d = str(lea_paths.get_output_dir(method))
-
-        if method == "lea":
-            h = str(Path(d) / "LEA_Cluster_Analysis.html")
-            j = str(Path(d) / "LEA_Cluster_Analysis.json")
-            if os.path.isfile(h):
-                return h
-            if os.path.isfile(j):
-                return j
-        elif method == "lera":
-            h = str(Path(d) / "LERA_Analysis.html")
-            j = str(Path(d) / "LERA_Analysis.json")
-            if os.path.isfile(h):
-                return h
-            if os.path.isfile(j):
-                return j
-        elif method == "annotate":
-            patterns = [
-                str(Path(d) / "*.annotate.*.html"),
-                str(Path(d) / "*.annotate.*.json"),
-            ]
-            cands: list[str] = []
-            for p in patterns:
-                cands.extend(glob.glob(p))
-            if not cands:
-                return None
-            return max(cands, key=os.path.getmtime)
-        return None
+        if method not in lea_paths.METHOD_REPORT_PATTERNS:
+            return None
+        latest = lea_paths.find_latest_report(method)
+        return str(latest) if latest is not None else None
 
     def _append_app_log(self, text: str):
         self._queue_text_append(self.app_log, _sanitize_backend_log_text(text))
@@ -2856,7 +2829,8 @@ class MainWindow(QMainWindow):
                 m = (
                     getattr(self, "_last_analysis_method", None) or ""
                 ).upper() or "RUN"
-                tab_title = f"{m} · {os.path.basename(report)}"
+                folder = os.path.basename(os.path.dirname(report))
+                tab_title = f"{m} · {folder} · {os.path.basename(report)}"
                 self.results_tab.results_viewer.add_result_tab(
                     report, title=tab_title, replace_if_placeholder=True
                 )
@@ -3212,25 +3186,14 @@ class MainWindow(QMainWindow):
         self.annotate_tab.stop_annotate_btn.setEnabled(False)
 
     def _load_latest_annotate_report_into_results_viewer(self):
-        try:
-            ar = str(lea_paths.get_output_dir("annotate"))
-        except Exception:
-            ar = str(lea_paths.get_output_dir("annotate"))
-
-        patterns = [
-            str(Path(ar) / "*.annotate.*.html"),
-            str(Path(ar) / "*.annotate.*.json"),
-        ]
-        candidates = []
-        for pattern in patterns:
-            candidates.extend(glob.glob(pattern))
-        if not candidates:
+        latest_report_path = lea_paths.find_latest_report("annotate")
+        if latest_report_path is None:
             self._append_app_log(
                 "No annotate report file found to load into Results Viewer.\n"
             )
             return
 
-        latest_report = max(candidates, key=os.path.getmtime)
+        latest_report = str(latest_report_path)
         self.results_tab.results_file.setText(latest_report)
         folder = os.path.basename(os.path.dirname(latest_report))
         tab_title = f"Annotate · {folder} · {os.path.basename(latest_report)}"

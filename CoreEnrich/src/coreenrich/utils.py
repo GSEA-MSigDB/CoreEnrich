@@ -146,7 +146,9 @@ def find_optimal_jaccard_clusters(scores, clusters_range, threshold_multiplier=1
     return clusters_range[tentative_index]
 
 
-def jaccard_clustering(leading_edge_df, max_clusters, group_tag="global"):
+def jaccard_clustering(
+    leading_edge_df, max_clusters, group_tag="global", output_dir: str | None = None
+):
     """
     Perform Jaccard-based hierarchical clustering on a given DataFrame.
 
@@ -223,9 +225,9 @@ def jaccard_clustering(leading_edge_df, max_clusters, group_tag="global"):
     plt.legend()
     plt.grid(True)
 
-    # Ensure lea_results directory exists
-    os.makedirs(_OUT_DIR, exist_ok=True)
-    plot_filename = f"{_OUT_DIR}/silhouette_scores_{group_tag}_{n_samples}_sets.png"
+    plot_dir = output_dir or _OUT_DIR
+    os.makedirs(plot_dir, exist_ok=True)
+    plot_filename = f"{plot_dir}/silhouette_scores_{group_tag}_{n_samples}_sets.png"
     plt.savefig(plot_filename)
     plt.close()
 
@@ -795,7 +797,10 @@ def generate_jaccard_cluster_data(
     df = leading_edge_df.copy()
 
     if cluster_labels is None:
-        cluster_labels, _ = jaccard_clustering(df, params.cluster_max, group_tag)
+        run_output_dir = getattr(params, "output_dir", None) or _OUT_DIR
+        cluster_labels, _ = jaccard_clustering(
+            df, params.cluster_max, group_tag, output_dir=run_output_dir
+        )
 
     # Convert unique_clusters to built-in ints for JSON compatibility.
     unique_clusters = [int(cid) for cid in np.unique(cluster_labels)]

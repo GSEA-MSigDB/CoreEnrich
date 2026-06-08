@@ -99,7 +99,8 @@ def main(params):
         )
         return
 
-    os.makedirs(_OUT_DIR, exist_ok=True)
+    out_dir = getattr(params, "output_dir", None) or _OUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
 
     tree = ET.parse(edb_file)
     root = tree.getroot()
@@ -247,7 +248,7 @@ def main(params):
         plt.title("kMeans Elbow Plot - Positive Genes")
         plt.axvline(x=elbow_point_pos, color="red", linestyle="--", label="Elbow Point")
         plt.legend()
-        plt.savefig(f"{_OUT_DIR}/positive_genes_cluster_elbow.png")
+        plt.savefig(f"{out_dir}/positive_genes_cluster_elbow.png")
         plt.close()
         diag(f"k-means elbow (positive): k={elbow_point_pos}")
 
@@ -278,7 +279,7 @@ def main(params):
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_title("K-Means Heatmap for Positive Genes with Cluster Information")
-        plt.savefig(f"{_OUT_DIR}/kmeans_positive_cluster_heatmap.png")
+        plt.savefig(f"{out_dir}/kmeans_positive_cluster_heatmap.png")
         plt.close()
 
     lera_genes_negative_filled = clean_and_prepare_data_kmeans(residual_negative_df)
@@ -308,7 +309,7 @@ def main(params):
         plt.title("kMeans Elbow Plot - Negative Genes")
         plt.axvline(x=elbow_point_neg, color="red", linestyle="--", label="Elbow Point")
         plt.legend()
-        plt.savefig(f"{_OUT_DIR}/negative_genes_cluster_elbow.png")
+        plt.savefig(f"{out_dir}/negative_genes_cluster_elbow.png")
         plt.close()
         diag(f"k-means elbow (negative): k={elbow_point_neg}")
 
@@ -341,7 +342,7 @@ def main(params):
         ax.set_xticks([])
         ax.set_yticks([])
         ax.set_title("K-Means Heatmap for Negative Genes with Cluster Information")
-        plt.savefig(f"{_OUT_DIR}/kmeans_negative_cluster_heatmap.png")
+        plt.savefig(f"{out_dir}/kmeans_negative_cluster_heatmap.png")
         plt.close()
 
     relevant_clusters_pos = []
@@ -385,7 +386,7 @@ def main(params):
         f"Gene summary filtration: {sentence_filtration_percentage:.1f}% of sentences removed"
     )
 
-    with open(f"{_OUT_DIR}/global_filtration_summary.log", "w") as log_file:
+    with open(f"{out_dir}/global_filtration_summary.log", "w") as log_file:
         log_file.write(f"Original Character Count: {original_char_count}\n")
         log_file.write(f"Filtered Character Count: {filtered_char_count}\n")
         log_file.write("\n")
@@ -399,9 +400,9 @@ def main(params):
             f"Sentence Filtration Percentage: {sentence_filtration_percentage:.2f}%\n"
         )
 
-    with open(f"{_OUT_DIR}/raw_gene_summaries.json", "w") as raw_file:
+    with open(f"{out_dir}/raw_gene_summaries.json", "w") as raw_file:
         json.dump(raw_summaries, raw_file, indent=4)
-    with open(f"{_OUT_DIR}/cleaned_gene_summaries.json", "w") as cleaned_file:
+    with open(f"{out_dir}/cleaned_gene_summaries.json", "w") as cleaned_file:
         json.dump(cleaned_summaries, cleaned_file, indent=4)
 
     for cluster_id in relevant_clusters_pos:
@@ -424,7 +425,7 @@ def main(params):
         else:
             cluster_data_pos[cluster_id]["core_genes"] = list(cluster_gene_sets_pos)
 
-    with open(f"{_OUT_DIR}/cluster_positive_genes.json", "w") as file:
+    with open(f"{out_dir}/cluster_positive_genes.json", "w") as file:
         json.dump(cluster_data_pos, file)
 
     for cluster_id in relevant_clusters_neg:
@@ -447,12 +448,12 @@ def main(params):
         else:
             cluster_data_neg[cluster_id]["core_genes"] = list(cluster_gene_sets_neg)
 
-    with open(f"{_OUT_DIR}/cluster_negative_genes.json", "w") as file:
+    with open(f"{out_dir}/cluster_negative_genes.json", "w") as file:
         json.dump(cluster_data_neg, file)
 
 
     # Write per-cluster gene lists to CSV
-    with open(f"{_OUT_DIR}/positive_clusters_genes.csv", "w", newline="") as csvfile:
+    with open(f"{out_dir}/positive_clusters_genes.csv", "w", newline="") as csvfile:
         writer = csv.writer(csvfile)
         writer.writerow(["Cluster_ID", "Gene"])
 
@@ -465,7 +466,7 @@ def main(params):
                     writer.writerow([cluster_id, gene])
 
 
-    with open(f"{_OUT_DIR}/negative_clusters_genes.csv", "w", newline="") as csvfile:
+    with open(f"{out_dir}/negative_clusters_genes.csv", "w", newline="") as csvfile:
         writer = csv.writer(csvfile)
         writer.writerow(["Cluster_ID", "Gene"])
 

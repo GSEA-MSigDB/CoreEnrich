@@ -117,6 +117,23 @@ def initialize_client(
                     kwargs["n_batch"] = int(n_batch)
 
                 diag(f"Recreating Llama backend: {kwargs}")
+                old_llm = self._llm
+                self._llm = None
+                try:
+                    close = getattr(old_llm, "close", None)
+                    if callable(close):
+                        close()
+                except Exception:
+                    pass
+                try:
+                    if old_llm is not None and hasattr(old_llm, "__del__"):
+                        old_llm.__del__()
+                except Exception:
+                    pass
+                del old_llm
+                import gc
+                gc.collect()
+
                 try:
                     new_llm = Llama(model_path=self.model_path, **kwargs)
                 except TypeError:
@@ -710,24 +727,29 @@ def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs, margin: int
     except Exception as e:
         diag(f"Temporary recreation error: {e}; trying CPU fallback.")
 
+    cpu_candidates = [
+        c for c in candidates
+        if c.get("n_gpu_layers") == 0 and c.get("n_ctx", 0) > 0
+    ]
+    if not cpu_candidates:
+        raise TemporaryNctxError(
+            "No suitable override candidate (including CPU-only) available; aborting to avoid OOM.")
+
+    cpu_pick = max(cpu_candidates, key=lambda x: x.get("n_ctx", 0))
+    cpu_nctx = int(cpu_pick.get("n_ctx", 0) or 0)
+    if cpu_nctx < required_nctx_margin:
+        raise TemporaryNctxError(
+            f"Required prompt size ({required_nctx_margin}) exceeds CPU-only n_ctx")
+
+    diag(f"Applying CPU-only override: layers=0, n_ctx={cpu_nctx} (required {required_nctx_margin})")
     try:
-        cpu_pick = select_fallback_candidate(candidates, required_nctx_margin, None, raise_on_insufficient_cpu=True)
-    except TemporaryNctxError:
-        raise
-
-    if cpu_pick:
-        cpu_nctx = int(cpu_pick.get("n_ctx", 0) or 0)
-        cpu_layers = int(cpu_pick.get("n_gpu_layers", 0) or 0)
-        try:
-            ok = client.recreate(n_gpu_layers=cpu_layers, n_ctx=cpu_nctx)
-            if ok:
-                diag("Temporary CPU-only recreation succeeded.")
-                return True
-            raise RuntimeError("Temporary recreation with CPU-only candidate failed")
-        except Exception as e:
-            raise RuntimeError(f"CPU-only recreation failed: {e}")
-
-    raise TemporaryNctxError("No suitable override candidate (including CPU-only) available; aborting to avoid OOM.")
+        ok = client.recreate(n_gpu_layers=0, n_ctx=cpu_nctx)
+        if ok:
+            diag("Temporary CPU-only recreation succeeded.")
+            return True
+        raise RuntimeError("Temporary recreation with CPU-only candidate failed")
+    except Exception as e:
+        raise RuntimeError(f"CPU-only recreation failed: {e}")
     
 
 def handle_empty_cluster(cluster_key: str, is_annotation: bool = False) -> dict:
@@ -753,19 +775,24 @@ def handle_empty_cluster(cluster_key: str, is_annotation: bool = False) -> dict:
     return result
 
 
-def setup_output_directory(method: str) -> str:
+def setup_output_directory(method: str, input_path: str | None = None) -> str:
     """
-    Create output directory and return its path.
-    Delegates to lea_paths.get_output_dir().
+    Create a per-run output subfolder and return its path.
 
     Args:
         method (str): 'lea', 'lera', or 'annotate'
+        input_path (str | None): Input dataset path used to name the run subfolder.
 
     Returns:
-        str: Path to output directory
+        str: Path to the run output directory
     """
-    from coreenrich.lea_paths import get_output_dir
-    return str(get_output_dir(method))
+    from coreenrich.lea_paths import create_run_output_dir
+
+    if not input_path:
+        raise ValueError(
+            f"input_path is required to create a run output directory for method '{method}'."
+        )
+    return str(create_run_output_dir(method, input_path))
 
 
 def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
@@ -1261,9 +1288,8 @@ def main() -> None:
             subcluster_genes,
         )
 
-        output_dir = setup_output_directory("annotate")
-        # One timestamp per annotate invocation (all sets in this run share it; safe + sortable).
-        annotate_run_ts = int(time.time())
+        output_dir = setup_output_directory("annotate", params.zip)
+        diag(f"Annotate output directory: {output_dir}")
 
         # Build lea_results from the GMT file
         lea_results = {}
@@ -1322,7 +1348,7 @@ def main() -> None:
                 diag(f"Performing subclustering for {cluster_key}...")
                 # Build a safe filename prefix that matches the annotation output naming
                 safe_set_name = _safe_filename(cluster_key)
-                subcluster_prefix = f"{safe_set_name}.annotate.{annotate_run_ts}"
+                subcluster_prefix = f"{safe_set_name}.annotate"
                 subclusters = subcluster_genes(
                     cluster_id=cluster_key,
                     core_genes=current_cluster_data["core_genes"],
@@ -1504,7 +1530,7 @@ def main() -> None:
             }
 
             safe_set_name = _safe_filename(cluster_key)
-            outfile = f"{safe_set_name}.annotate.{annotate_run_ts}"
+            outfile = f"{safe_set_name}.annotate"
             save_analysis_results(output_dir, outfile, combined_results)
             diag(f"Saved annotation report for {cluster_key} -> {outfile}.json / .html")
 
@@ -1518,7 +1544,9 @@ def main() -> None:
     elif params.method == "lea":
         from coreenrich import lea_lm
 
-        output_dir = setup_output_directory("lea")
+        output_dir = setup_output_directory("lea", params.zip)
+        diag(f"LEA output directory: {output_dir}")
+        params.output_dir = output_dir
         outfile = "LEA_Cluster_Analysis"
         lea_results = lea_lm.main(params)
 
@@ -1671,7 +1699,9 @@ def main() -> None:
 
         from coreenrich import lera_lm
 
-        output_dir = setup_output_directory("lera")
+        output_dir = setup_output_directory("lera", params.zip)
+        diag(f"LERA output directory: {output_dir}")
+        params.output_dir = output_dir
         outfile = "LERA_Analysis"
 
         log_file_path = str(Path(output_dir) / "timestamps.log")

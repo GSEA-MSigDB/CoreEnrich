@@ -98,7 +98,8 @@ def main(params):
         )
         return {}
 
-    os.makedirs(_OUT_DIR, exist_ok=True)
+    out_dir = getattr(params, "output_dir", None) or _OUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
 
     tree = ET.parse(edb_file)
     root = tree.getroot()
@@ -188,7 +189,7 @@ def main(params):
                 data_rnk.iloc[index]["Rank"]
             )
 
-    leading_edge_df.to_csv(f"{_OUT_DIR}/leading_edge_output.tsv", sep="\t")
+    leading_edge_df.to_csv(f"{out_dir}/leading_edge_output.tsv", sep="\t")
 
     if params.cluster_method == "kmeans":
         # NaN → 0 fill: the rnk metric for leading-edge genes, 0 otherwise
@@ -221,7 +222,7 @@ def main(params):
             else "gsea"
         )
         elbow_filename = os.path.join(
-            _OUT_DIR, f"{safe_prefix}_cluster_elbow.png"
+            out_dir, f"{safe_prefix}_cluster_elbow.png"
         )
         plt.savefig(elbow_filename)
         diag(f"k-means elbow: k={elbow_point} (plot saved to {elbow_filename})")
@@ -269,11 +270,11 @@ def main(params):
     elif params.cluster_method == "jaccard":
         leading_edge_df_filled = clean_and_prepare_data_jaccard(leading_edge_df)
         leading_edge_df_filled.to_csv(
-            f"{_OUT_DIR}/leading_edge_output_binarized.tsv", sep="\t"
+            f"{out_dir}/leading_edge_output_binarized.tsv", sep="\t"
         )
 
         cluster_labels, optimal_clusters = jaccard_clustering(
-            leading_edge_df_filled, params.cluster_max
+            leading_edge_df_filled, params.cluster_max, output_dir=out_dir
         )
         cluster_data = generate_jaccard_cluster_data(
             leading_edge_df_filled, params, cluster_labels=cluster_labels
@@ -309,7 +310,7 @@ def main(params):
     elif params.cluster_method == "network":
         leading_edge_df_filled = clean_and_prepare_data_jaccard(leading_edge_df)
         leading_edge_df_filled.to_csv(
-            f"{_OUT_DIR}/leading_edge_output_binarized.tsv", sep="\t"
+            f"{out_dir}/leading_edge_output_binarized.tsv", sep="\t"
         )
 
         combined_genes = leading_edge_df_filled.index[
@@ -358,6 +359,7 @@ def main(params):
             humannet_graph=humannet_graph,
             max_subclusters=5,
             allow_semantic_fallback=(params.geneinfo == "full"),
+            subcluster_graph_dir=out_dir,
             subcluster_graph_prefix=f"{safe_prefix}_Network",
         )
 
