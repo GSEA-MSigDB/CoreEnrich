@@ -43,6 +43,17 @@ METHOD_SPEC = ChoiceOptionSpec(
     ),
 )
 
+CORE_METHOD_SPEC = ChoiceOptionSpec(
+    label="Method",
+    choices=("lea", "lera"),
+    parser_default="lea",
+    gui_default="lea",
+    help=(
+        "Method to use for analysis: lea (explain leading edge) or lera "
+        "(explain unexplained genes)."
+    ),
+)
+
 GENEINFO_SPEC = ChoiceOptionSpec(
     label="Gene info",
     choices=("full", "short", "none"),
@@ -237,7 +248,7 @@ NEG_PHEN_HELP = (
 )
 
 CORE_ZIP_PICKER_PLACEHOLDER = (
-    "Select GSEA results (.zip or folder) or a .gmt file for annotate."
+    "Select GSEA results (.zip or extracted folder)."
 )
 
 CORE_GCT_PICKER_PLACEHOLDER = "Required only when Method is lera."
@@ -245,7 +256,6 @@ CORE_GCT_PICKER_PLACEHOLDER = "Required only when Method is lera."
 CORE_ZIP_PLACEHOLDER_BY_METHOD = {
     "lea": "Select GSEA results (.zip or extracted folder) for LEA.",
     "lera": "Select GSEA results (.zip or extracted folder) for LERA.",
-    "annotate": "Select a .gmt file for annotate.",
 }
 
 RESULTS_FILE_PLACEHOLDER = "Select a CoreEnrich .json or .html report."

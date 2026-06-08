@@ -859,7 +859,7 @@ class CoreEnrichTab(QWidget):
         self.zip_path = QLineEdit(self)
         self._zip_picker_row = MainWindow._make_picker_row(
             self.zip_path,
-            "Browse .zip / folder / .gmt",
+            "Browse .zip / folder",
             controller.browse_zip,
             placeholder=option_specs.CORE_ZIP_PICKER_PLACEHOLDER,
         )
@@ -890,14 +890,14 @@ class CoreEnrichTab(QWidget):
         )
         self.method = QComboBox(self)
         MainWindow._configure_choice_widget(
-            self.method, option_specs.METHOD_SPEC)
+            self.method, option_specs.CORE_METHOD_SPEC)
         self.method.currentTextChanged.connect(
             controller._update_coreenrich_method_state)
         MainWindow._add_labeled_row(
             self._core_analysis_form,
-            option_specs.METHOD_SPEC.label,
+            option_specs.CORE_METHOD_SPEC.label,
             self.method,
-            option_specs.METHOD_SPEC.help,
+            option_specs.CORE_METHOD_SPEC.help,
         )
 
         self.geneinfo = QComboBox(self)
@@ -1085,8 +1085,9 @@ class CoreEnrichTab(QWidget):
 
         action_row = QHBoxLayout()
         action_row.addStretch(1)
-        self.run_btn = QPushButton("Run LEA", self)
-        self.run_btn.clicked.connect(controller.run_analysis)
+        self._run_label = "Run LEA"
+        self.run_btn = QPushButton(self._run_label, self)
+        self.run_btn.clicked.connect(controller.toggle_coreenrich_run)
         action_row.addWidget(self.run_btn)
         param_layout.addLayout(action_row)
         param_layout.addStretch(1)
@@ -1335,13 +1336,10 @@ class AnnotateTab(QWidget):
 
         annotate_btn_row = QHBoxLayout()
         annotate_btn_row.addStretch(1)
-        self.run_annotate_btn = QPushButton("Annotate Set", self)
-        self.run_annotate_btn.clicked.connect(controller.run_annotate_live)
-        self.stop_annotate_btn = QPushButton("Stop", self)
-        self.stop_annotate_btn.clicked.connect(controller.stop_annotate_live)
-        self.stop_annotate_btn.setEnabled(False)
-        annotate_btn_row.addWidget(self.run_annotate_btn)
-        annotate_btn_row.addWidget(self.stop_annotate_btn)
+        self._run_label = "Annotate Set"
+        self.run_btn = QPushButton(self._run_label, self)
+        self.run_btn.clicked.connect(controller.toggle_annotate_run)
+        annotate_btn_row.addWidget(self.run_btn)
         annotate_layout.addLayout(annotate_btn_row)
         annotate_layout.addStretch(1)
 
@@ -1753,7 +1751,6 @@ class MainWindow(QMainWindow):
 
         is_lea = method == "lea"
         is_lera = method == "lera"
-        is_annotate = method == "annotate"
 
         self._set_form_field_enabled(
             self.coreenrich_tab._core_files_form,
@@ -1762,17 +1759,8 @@ class MainWindow(QMainWindow):
             disabled_reason="Only LERA consumes a GCT input file.",
         )
 
-        annotate_reason = "Annotate reads a GMT directly and skips GSEA thresholding and clustering controls."
         cluster_reason = "Only LEA chooses a clustering strategy for leading-edge clusters."
         lea_core_reason = "LEA Core only applies to LEA runs using jaccard clustering."
-
-        for field in (self.coreenrich_tab.nes, self.coreenrich_tab.pval, self.coreenrich_tab.fdr, self.coreenrich_tab.cluster_max):
-            self._set_form_field_enabled(
-                self.coreenrich_tab._core_analysis_form,
-                field,
-                not is_annotate,
-                disabled_reason=annotate_reason,
-            )
 
         self._set_form_field_enabled(
             self.coreenrich_tab._core_analysis_form,
@@ -1787,12 +1775,9 @@ class MainWindow(QMainWindow):
             disabled_reason=lea_core_reason,
         )
 
-        if is_lea:
-            self.coreenrich_tab.run_btn.setText("Run LEA")
-        elif is_lera:
-            self.coreenrich_tab.run_btn.setText("Run LERA")
-        else:
-            self.coreenrich_tab.run_btn.setText("Annotate GMT")
+        self.coreenrich_tab._run_label = "Run LEA" if is_lea else "Run LERA"
+        if not self._is_coreenrich_running():
+            self._set_coreenrich_run_button(running=False)
         self.coreenrich_tab.zip_path.setPlaceholderText(
             option_specs.CORE_ZIP_PLACEHOLDER_BY_METHOD.get(
                 method, option_specs.CORE_ZIP_PICKER_PLACEHOLDER
@@ -2651,9 +2636,9 @@ class MainWindow(QMainWindow):
     def browse_zip(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select GSEA results (.zip or .gmt), or cancel to pick a folder",
+            "Select GSEA results (.zip), or cancel to pick a folder",
             "",
-            "GSEA Results (*.zip *.gmt)",
+            "GSEA Results (*.zip)",
         )
         if file_path:
             self.coreenrich_tab.zip_path.setText(file_path)
@@ -2818,9 +2803,54 @@ class MainWindow(QMainWindow):
         if data:
             self._append_app_log(data)
 
+    @staticmethod
+    def _apply_run_stop_button(
+        button: QPushButton, run_label: str, *, running: bool
+    ) -> None:
+        button.setText("Stop" if running else run_label)
+        button.setEnabled(True)
+
+    def _is_coreenrich_running(self) -> bool:
+        return (
+            self.analysis_process is not None
+            and self.analysis_process.state() != QProcess.NotRunning
+        )
+
+    def _is_annotate_running(self) -> bool:
+        return (
+            self.annotate_process is not None
+            and self.annotate_process.state() != QProcess.NotRunning
+        )
+
+    def _set_coreenrich_run_button(self, *, running: bool) -> None:
+        self._apply_run_stop_button(
+            self.coreenrich_tab.run_btn,
+            self.coreenrich_tab._run_label,
+            running=running,
+        )
+
+    def _set_annotate_run_button(self, *, running: bool) -> None:
+        self._apply_run_stop_button(
+            self.annotate_tab.run_btn,
+            self.annotate_tab._run_label,
+            running=running,
+        )
+
+    def toggle_coreenrich_run(self) -> None:
+        if self._is_coreenrich_running():
+            self.stop_analysis()
+        else:
+            self.run_analysis()
+
+    def toggle_annotate_run(self) -> None:
+        if self._is_annotate_running():
+            self.stop_annotate_live()
+        else:
+            self.run_annotate_live()
+
     def _on_analysis_finished(self, exit_code, exit_status):
         self._drain_analysis_process_buffers()
-        self.coreenrich_tab.run_btn.setEnabled(True)
+        self._set_coreenrich_run_button(running=False)
         ok = exit_code == 0 and exit_status == QProcess.NormalExit
         if ok:
             report = self._resolve_default_report_path_for_last_analysis()
@@ -2875,11 +2905,13 @@ class MainWindow(QMainWindow):
         if err:
             self._append_app_log(err)
 
+    def stop_analysis(self) -> None:
+        if self._is_coreenrich_running():
+            self.analysis_process.kill()
+            self._append_app_log("\nAnalysis run stopped by user.\n")
+
     def run_analysis(self):
-        if (
-            self.analysis_process
-            and self.analysis_process.state() != QProcess.NotRunning
-        ):
+        if self._is_coreenrich_running():
             QMessageBox.warning(
                 self, "Busy", "An analysis run is already in progress.")
             return
@@ -2919,7 +2951,7 @@ class MainWindow(QMainWindow):
             self._on_analysis_stderr)
         self.analysis_process.finished.connect(self._on_analysis_finished)
 
-        self.coreenrich_tab.run_btn.setEnabled(False)
+        self._set_coreenrich_run_button(running=True)
         self.analysis_process.start()
 
     def _create_temp_gmt_from_input(self):
@@ -3011,10 +3043,7 @@ class MainWindow(QMainWindow):
         self.annotate_temp_gmt_path = None
 
     def run_annotate_live(self):
-        if (
-            self.annotate_process
-            and self.annotate_process.state() != QProcess.NotRunning
-        ):
+        if self._is_annotate_running():
             QMessageBox.warning(
                 self, "Annotate Running", "An annotate run is already in progress."
             )
@@ -3038,15 +3067,13 @@ class MainWindow(QMainWindow):
             gmt_path = self._resolve_annotate_gmt_path()
         except ValueError as e:
             QMessageBox.critical(self, "Invalid Input", str(e))
-            self.annotate_tab.run_annotate_btn.setEnabled(True)
-            self.annotate_tab.stop_annotate_btn.setEnabled(False)
+            self._set_annotate_run_button(running=False)
             return
         except Exception as e:
             QMessageBox.critical(
                 self, "Error", f"Failed to prepare gene set input: {e}"
             )
-            self.annotate_tab.run_annotate_btn.setEnabled(True)
-            self.annotate_tab.stop_annotate_btn.setEnabled(False)
+            self._set_annotate_run_button(running=False)
             return
 
         cli_args = self.annotate_tab.build_cli_args(gmt_path)
@@ -3085,8 +3112,7 @@ class MainWindow(QMainWindow):
         self.annotate_process.errorOccurred.connect(
             self.on_annotate_process_error)
 
-        self.annotate_tab.run_annotate_btn.setEnabled(False)
-        self.annotate_tab.stop_annotate_btn.setEnabled(True)
+        self._set_annotate_run_button(running=True)
         self.annotate_process.start()
 
     def _on_annotate_stdout(self):
@@ -3108,17 +3134,13 @@ class MainWindow(QMainWindow):
             self._append_annotate_stderr_chunk(data)
 
     def stop_annotate_live(self):
-        if (
-            self.annotate_process
-            and self.annotate_process.state() != QProcess.NotRunning
-        ):
+        if self._is_annotate_running():
             self.annotate_process.kill()
             self._append_app_log("\nAnnotate run stopped by user.\n")
 
     def on_annotate_finished(self, exit_code, exit_status):
         self._drain_annotate_process_buffers()
-        self.annotate_tab.run_annotate_btn.setEnabled(True)
-        self.annotate_tab.stop_annotate_btn.setEnabled(False)
+        self._set_annotate_run_button(running=False)
         status_label = "normal" if exit_status == QProcess.NormalExit else "crashed"
         if exit_code == 0:
             self._append_app_log("\nAnnotate run completed successfully.\n")
@@ -3182,8 +3204,7 @@ class MainWindow(QMainWindow):
     def on_annotate_process_error(self, process_error):
         self._drain_annotate_process_buffers()
         self._append_app_log(f"\nAnnotate process error: {process_error}\n")
-        self.annotate_tab.run_annotate_btn.setEnabled(True)
-        self.annotate_tab.stop_annotate_btn.setEnabled(False)
+        self._set_annotate_run_button(running=False)
 
     def _load_latest_annotate_report_into_results_viewer(self):
         latest_report_path = lea_paths.find_latest_report("annotate")
