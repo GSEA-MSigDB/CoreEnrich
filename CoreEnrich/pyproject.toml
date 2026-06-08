@@ -9,10 +9,11 @@ description = "CoreEnrich Project"
 authors = [
     {name = "ACastanza"}
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 dependencies = [
     # Data Science & ML Core
-    "pandas>=2.0.0",
+    "numpy>=1.26.4,<2",
+    "pandas>=2.0.0,<3",
     "scikit-learn>=1.3.0",
     "matplotlib>=3.8.0",
     
@@ -25,6 +26,7 @@ dependencies = [
     "openai>=2.0.0",
     "huggingface-hub>=1.8.0",
     "llama-cpp-python>=0.3.23",
+    "diskcache>=5.6.1",
     "tiktoken>=0.4.0",
     "gguf>=0.19.0",
     "hf_xet>=1.0.0",
@@ -42,7 +44,7 @@ dependencies = [
     
     # Optional Pandas Accelerators (Keep only if explicitly needed)
     "numexpr>=2.8.0",
-    "bottleneck>=1.3.0"
+    "bottleneck>=1.4.2"
 ]
 
 [project.optional-dependencies]

@@ -2918,7 +2918,7 @@ class MainWindow(QMainWindow):
         self._last_analysis_method = self.coreenrich_tab.current_method()
         self.analysis_output.clear()
         self._append_app_log(
-            "Starting analysis (non-blocking); model text → Live run output, diagnostics → this log…\n"
+            "Starting analysis; model text → Live run output, diagnostics → this log…\n"
         )
         self._append_analysis_output(
             "Starting analysis (model output will appear below)…\n"

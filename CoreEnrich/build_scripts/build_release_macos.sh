@@ -1,239 +1,361 @@
 #!/usr/bin/env bash
-# macOS release prep for build.py: creates a native universal2 python framework,
-# resolves/merges x86_64 and arm64 pip dependencies into fat wheels,
-# and builds llama-cpp-python native universal2 with Vulkan (MoltenVK) enabled.
+# macOS release: universal2 Python 3.11, pyproject wheels, llama (arm Metal + x86 build), PyInstaller.
 set -euo pipefail
 
-SKIP_PYINSTALLER=0
-REFRESH_DEPS=0
-REBUILD_LLAMA=0
-NO_CLEAN_PYINSTALLER=0
-VENV_PATH=""
+# python-build-standalone: https://github.com/astral-sh/python-build-standalone/releases
+PBS_RELEASE="20260602"
+PBS_VERSION="3.11.15"
+PYTHON_MM="3.11"
 
-usage() {
-  cat <<'HELP'
-Usage:
-  ./build_scripts/build_release_macos.sh [--refresh-deps] [--rebuild-llama] [--skip-pyinstaller] [--no-clean-pyinstaller] [--venv PATH]
-HELP
-}
+# Metal wheels: arm64 only (https://abetlen.github.io/llama-cpp-python/whl/metal/llama-cpp-python/)
+LLAMA_METAL_INDEX="https://abetlen.github.io/llama-cpp-python/whl/metal"
+PLATFORMS_X86="macosx_10_9_x86_64 macosx_10_10_x86_64 macosx_11_0_x86_64"
+PLATFORMS_ARM="macosx_11_0_arm64 macosx_12_0_arm64"
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --refresh-deps) REFRESH_DEPS=1; shift ;;
-    --rebuild-llama) REBUILD_LLAMA=1; shift ;;
-    --skip-pyinstaller) SKIP_PYINSTALLER=1; shift ;;
-    --no-clean-pyinstaller) NO_CLEAN_PYINSTALLER=1; shift ;;
-    --venv) VENV_PATH="${2:-}"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "Unknown arg: $1"; usage; exit 2 ;;
-  esac
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="${SCRIPT_DIR}"
+while [[ "${ROOT}" != "/" && ! -f "${ROOT}/pyproject.toml" ]]; do
+  ROOT="$(dirname "${ROOT}")"
 done
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+[[ -f "${ROOT}/pyproject.toml" ]] || {
+  echo "Could not find pyproject.toml (searched upward from ${SCRIPT_DIR})" >&2
+  exit 1
+}
 cd "${ROOT}"
-if [[ -z "${VENV_PATH}" ]]; then
-  VENV_PATH="${ROOT}/.venv-release"
-fi
 
-download_dir="${ROOT}/.build-tools/downloads"
-bootstrap_root="${LEA_BOOTSTRAP_ROOT:-${ROOT}/.build-tools/macos-python-universal}"
-bootstrap_python="${bootstrap_root}/bin/python3"
+VENV="${ROOT}/.venv-release"
+DOWNLOADS="${ROOT}/.build-tools/downloads"
+SPEC="${SCRIPT_DIR}/CoreEnrich.spec"
+PY_X86="${DOWNLOADS}/py_x86/python/bin/python3"
 
-ensure_bootstrap_python_macos() {
-  if [[ -x "${bootstrap_python}" ]]; then
-    printf '%s\n' "${bootstrap_python}"
-    return 0
-  fi
-  mkdir -p "${download_dir}" "${bootstrap_root}"
-  
-  local x86_url="https://github.com/astral-sh/python-build-standalone/releases/download/20240224/cpython-3.10.13+20240224-x86_64-apple-darwin-install_only.tar.gz"
-  local arm_url="https://github.com/astral-sh/python-build-standalone/releases/download/20240224/cpython-3.10.13+20240224-aarch64-apple-darwin-install_only.tar.gz"
-  
-  if ! command -v curl >/dev/null 2>&1; then echo "curl is required"; return 1; fi
+install_universal2_python() {
+  local base="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_RELEASE}"
+  local x86_asset="cpython-${PBS_VERSION}+${PBS_RELEASE}-x86_64-apple-darwin-install_only.tar.gz"
+  local arm_asset="cpython-${PBS_VERSION}+${PBS_RELEASE}-aarch64-apple-darwin-install_only.tar.gz"
+  local x86_tgz="${DOWNLOADS}/${x86_asset}"
+  local arm_tgz="${DOWNLOADS}/${arm_asset}"
 
-  echo "Downloading Python x86_64 standalone..." >&2
-  [[ -s "${download_dir}/px86.tar.gz" ]] || curl -fL -o "${download_dir}/px86.tar.gz" "${x86_url}"
-  echo "Downloading Python arm64 standalone..." >&2
-  [[ -s "${download_dir}/parm.tar.gz" ]] || curl -fL -o "${download_dir}/parm.tar.gz" "${arm_url}"
+  mkdir -p "${DOWNLOADS}"
+  rm -rf "${VENV}"
+  mkdir -p "${VENV}"
 
-  rm -rf "${download_dir}/py_x86" "${download_dir}/py_arm"
-  mkdir -p "${download_dir}/py_x86" "${download_dir}/py_arm"
-  
-  echo "Extracting Python runtimes..." >&2
-  tar -xf "${download_dir}/px86.tar.gz" -C "${download_dir}/py_x86"
-  tar -xf "${download_dir}/parm.tar.gz" -C "${download_dir}/py_arm"
+  command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 1; }
 
-  echo "Merging x86_64 and arm64 slices into universal2 using lipo..." >&2
-  cp -a "${download_dir}/py_x86/python/"* "${bootstrap_root}/"
-  
-  "${download_dir}/py_x86/python/bin/python3" - <<PYEOF
-import os, subprocess, stat
+  echo "Downloading standalone Python ${PBS_VERSION} (${PBS_RELEASE})..." >&2
+  [[ -s "${x86_tgz}" ]] || curl -fL -o "${x86_tgz}" "${base}/${x86_asset}"
+  [[ -s "${arm_tgz}" ]] || curl -fL -o "${arm_tgz}" "${base}/${arm_asset}"
+
+  rm -rf "${DOWNLOADS}/py_x86" "${DOWNLOADS}/py_arm"
+  mkdir -p "${DOWNLOADS}/py_x86" "${DOWNLOADS}/py_arm"
+  tar -xf "${x86_tgz}" -C "${DOWNLOADS}/py_x86"
+  tar -xf "${arm_tgz}" -C "${DOWNLOADS}/py_arm"
+
+  echo "Installing universal2 Python into ${VENV}..." >&2
+  cp -a "${DOWNLOADS}/py_x86/python/"* "${VENV}/"
+
+  "${PY_X86}" - <<PYEOF
+import os, stat, subprocess, sys
 from pathlib import Path
-def is_macho(p):
-    if not p.is_file() or p.is_symlink() or p.name.endswith(".a"): return False
-    try:
-        with open(p, 'rb') as f: return f.read(4) in (b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
-    except: return False
-base_x = Path('${download_dir}/py_x86/python')
-base_a = Path('${download_dir}/py_arm/python')
-base_ut = Path('${bootstrap_root}')
-for root, _, files in os.walk(base_x):
-    for f in files:
-        px = Path(root) / f
-        if is_macho(px):
-            rel = px.relative_to(base_x)
-            pa = base_a / rel
-            put = base_ut / rel
-            if pa.exists() and is_macho(pa):
-                st = put.stat()
-                put.chmod(st.st_mode | stat.S_IWUSR)
-                try: subprocess.run(['lipo', '-create', str(px), str(pa), '-output', str(put)], check=True)
-                except Exception as e: print(f"lipo fail {rel} {e}")
-PYEOF
 
-  printf '%s\n' "${bootstrap_python}"
+def is_macho(path):
+    if not path.is_file() or path.is_symlink() or path.name.endswith(".a"):
+        return False
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) in (b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+    except OSError:
+        return False
+
+def lipo_info(path):
+    proc = subprocess.run(["lipo", "-info", str(path)], capture_output=True, text=True)
+    return proc.stdout if proc.returncode == 0 else ""
+
+base_x = Path("${DOWNLOADS}/py_x86/python")
+base_a = Path("${DOWNLOADS}/py_arm/python")
+merged = Path("${VENV}")
+failures = []
+
+for root, _, files in os.walk(base_x):
+    for name in files:
+        px = Path(root) / name
+        if not is_macho(px):
+            continue
+        rel = px.relative_to(base_x)
+        pa = base_a / rel
+        out = merged / rel
+        if not (pa.exists() and is_macho(pa)):
+            failures.append(f"missing arm64 slice for {rel}")
+            continue
+        out.chmod(out.stat().st_mode | stat.S_IWUSR)
+        subprocess.run(["lipo", "-create", str(px), str(pa), "-output", str(out)], check=True)
+        info = lipo_info(out)
+        if "x86_64" not in info or "arm64" not in info:
+            failures.append(f"not universal2 after merge: {rel}")
+
+for rel in ("bin/python${PYTHON_MM}", "lib/libpython${PYTHON_MM}.dylib"):
+    path = merged / rel
+    if not path.exists():
+        failures.append(f"missing critical binary: {rel}")
+        continue
+    info = lipo_info(path)
+    if "x86_64" not in info or "arm64" not in info:
+        failures.append(f"critical binary is not universal2: {rel}")
+
+if failures:
+    print("Universal2 Python install failed:", file=sys.stderr)
+    for msg in failures:
+        print(f"  - {msg}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
 }
 
-PYTHON_BOOTSTRAP="$(ensure_bootstrap_python_macos)" || exit 1
-echo "Using macOS universal python bootstrap: ${PYTHON_BOOTSTRAP}"
-
-if [[ "${REFRESH_DEPS}" -eq 1 || ! -x "${VENV_PATH}/bin/python" ]]; then
-  echo "Re-creating virtual environment: ${VENV_PATH}"
-  rm -rf "${VENV_PATH}"
-  "${PYTHON_BOOTSTRAP}" -m venv "${VENV_PATH}"
-fi
-
-source "${VENV_PATH}/bin/activate"
-PYTHON_BIN="${VENV_PATH}/bin/python"
-
-"${PYTHON_BIN}" -m pip install -U pip setuptools wheel delocate
-
-echo "Resolving dependencies and fusing universal wheels..."
-"${PYTHON_BIN}" - <<PYEOF
-import subprocess, sys, shutil, json, os, urllib.request
+install_universal2_wheels() {
+  local py="${1}"
+  "${py}" - <<PYEOF
+import os, re, shutil, subprocess, sys
 from pathlib import Path
 
-root = Path('${ROOT}')
-downloads = Path('${download_dir}')
-venvp = Path('${PYTHON_BIN}')
+root = Path("${ROOT}")
+downloads = Path("${DOWNLOADS}")
+venvp = Path("${py}")
 w_x86 = downloads / "w_x86"
 w_arm = downloads / "w_arm"
 w_fat = downloads / "w_fat"
+metal_index = "${LLAMA_METAL_INDEX}"
+platforms_x86 = "${PLATFORMS_X86}".split()
+platforms_arm = "${PLATFORMS_ARM}".split()
 
-for d in [w_x86, w_arm, w_fat]:
-    if d.exists():
-        shutil.rmtree(d)
-    d.mkdir(parents=True, exist_ok=True)
+for d in (w_x86, w_arm, w_fat):
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
 
-import re
-deps = []
-with open(root / "pyproject.toml", "r") as f:
-    in_deps = False
-    for line in f:
-        line = line.strip()
-        if line.startswith("dependencies = ["): in_deps = True
-        elif in_deps and line.startswith("]"): break
-        elif in_deps and line and not line.startswith("#"):
-            match = re.search(r'"([^"]+)"', line)
-            if match:
-                pkg = match.group(1)
-                if not pkg.startswith("llama-cpp-python") and not pkg.startswith("hf_xet"):
-                    deps.append(pkg)
-reqs = downloads / "req.txt"
-reqs.write_text("\n".join(deps))
+wheel_deps = []
+llama_spec = None
+bottleneck_spec = None
+in_deps = False
+with (root / "pyproject.toml").open(encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if line.startswith("dependencies = ["):
+            in_deps = True
+            continue
+        if not in_deps:
+            continue
+        if line.startswith("]"):
+            break
+        if not line or line.startswith("#"):
+            continue
+        line = line.split("#", 1)[0].strip().rstrip(",")
+        match = re.search(r'"([^"]+)"', line)
+        if not match:
+            continue
+        spec = match.group(1)
+        base = spec.split("[")[0].strip().lower()
+        if base.startswith("llama-cpp-python"):
+            llama_spec = spec
+            continue
+        if base.startswith("bottleneck"):
+            bottleneck_spec = spec
+            continue
+        wheel_deps.append(spec)
 
-print("Fetching x86_64 wheels...")
-px = ["--platform", "macosx_10_9_x86_64", "--platform", "macosx_10_10_x86_64", "--platform", "macosx_11_0_x86_64"]
-subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs), "--only-binary=:all:", "-d", str(w_x86)] + px, check=False)
+reqs = downloads / "wheel_requirements.txt"
+reqs_binary = downloads / "wheel_requirements_binary.txt"
+all_specs = wheel_deps + ([bottleneck_spec] if bottleneck_spec else [])
+reqs.write_text("\n".join(all_specs) + "\n")
+reqs_binary.write_text("\n".join(wheel_deps) + "\n")
 
-print("Fetching arm64 wheels...")
-pa = ["--platform", "macosx_11_0_arm64", "--platform", "macosx_12_0_arm64"]
-subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs), "--only-binary=:all:", "-d", str(w_arm)] + pa, check=False)
+common = ["--only-binary=:all:", "--no-cache-dir", "--constraint", str(reqs)]
+px = [arg for p in platforms_x86 for arg in ("--platform", p)]
+pa = [arg for p in platforms_arm for arg in ("--platform", p)]
 
-print("Merging to universal2 via delocate...")
+subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs_binary)] + common + ["-d", str(w_x86)] + px, check=True)
+subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs_binary)] + common + ["-d", str(w_arm)] + pa, check=True)
+
+if not llama_spec:
+    print("ERROR: llama-cpp-python dependency not found in pyproject.toml", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Downloading llama-cpp-python arm64 Metal wheel ({llama_spec})...")
+llama_arm_cmd = (
+    [str(venvp), "-m", "pip", "download", "--no-deps"]
+    + common
+    + ["--extra-index-url", metal_index, "-d", str(w_arm)]
+    + pa
+    + [llama_spec]
+)
+if subprocess.run(llama_arm_cmd).returncode:
+    print("ERROR: No arm64 Metal wheel for llama-cpp-python.", file=sys.stderr)
+    print(f"  Spec: {llama_spec}", file=sys.stderr)
+    print(f"  Index: {metal_index}", file=sys.stderr)
+    sys.exit(1)
+
+py_x86 = Path("${PY_X86}")
+sdkroot = "${SDKROOT}"
+if not py_x86.exists():
+    print(f"ERROR: x86_64 Python not found at {py_x86}", file=sys.stderr)
+    sys.exit(1)
+if subprocess.run([str(py_x86), "-c", "pass"]).returncode:
+    print("ERROR: Cannot run x86_64 Python (required to build llama-cpp-python for Intel Macs).", file=sys.stderr)
+    print("  Run this build on an Intel Mac or install Rosetta on Apple Silicon.", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Building llama-cpp-python x86_64 wheel from source ({llama_spec})...")
+llama_build_env = os.environ.copy()
+llama_build_env["FORCE_CMAKE"] = "1"
+llama_build_env["CMAKE_ARGS"] = f"-DCMAKE_OSX_SYSROOT={sdkroot} -DGGML_METAL=ON -DGGML_NATIVE=OFF"
+subprocess.run(
+    [
+        str(py_x86), "-m", "pip", "wheel",
+        "--no-deps", "--no-cache-dir", "--no-binary", "llama-cpp-python",
+        "-w", str(w_x86), llama_spec,
+    ],
+    env=llama_build_env,
+    check=True,
+)
+
+def find_wheels(directory, pkg_name):
+    target = pkg_name.lower().replace("_", "-")
+    return sorted(
+        whl for whl in directory.glob("*.whl")
+        if whl.name.split("-")[0].lower().replace("_", "-") == target
+    )
+
+if bottleneck_spec:
+    print(f"Downloading bottleneck arm64 wheel ({bottleneck_spec})...")
+    subprocess.run(
+        [str(venvp), "-m", "pip", "download", "--no-deps"]
+        + common
+        + ["-d", str(w_arm)]
+        + pa
+        + [bottleneck_spec],
+        check=True,
+    )
+    arm_bn = find_wheels(w_arm, "bottleneck")
+    if not arm_bn:
+        print("ERROR: bottleneck arm64 wheel missing.", file=sys.stderr)
+        sys.exit(1)
+    bn_ver = arm_bn[-1].name.split("-")[1]
+    print(f"Building bottleneck {bn_ver} x86_64 wheel from source...")
+    subprocess.run(
+        [
+            str(py_x86), "-m", "pip", "wheel",
+            "--no-deps", "--no-cache-dir", "--no-binary", "bottleneck",
+            "-w", str(w_x86), f"bottleneck=={bn_ver}",
+        ],
+        check=True,
+    )
+
+def merge_wheel_pair(xw, aw):
+    pkg, ver = xw.name.split("-")[:2]
+    if aw.name.split("-")[:2] != [pkg, ver]:
+        raise SystemExit(f"Version mismatch: {xw.name} vs {aw.name}")
+    if "universal2" in xw.name or "universal2" in aw.name or xw.name == aw.name:
+        shutil.copy(aw if "universal2" in aw.name else xw, w_fat)
+        return
+    subprocess.run(
+        [str(venvp), "-m", "delocate.cmd.delocate_merge", str(xw), str(aw), "-w", str(w_fat)],
+        check=True,
+    )
+
 for xw in w_x86.glob("*.whl"):
+    if xw.name.startswith("llama_cpp_python-"):
+        continue
     if "none-any.whl" in xw.name or "universal2" in xw.name:
         shutil.copy(xw, w_fat)
         continue
     pkg, ver = xw.name.split("-")[:2]
-    am = list(w_arm.glob(f"{pkg}-{ver}-*.whl"))
-    if am:
-        aw = am[0]
-        if "universal2" in aw.name:
-            shutil.copy(aw, w_fat)
-        elif aw.name == xw.name:
-            shutil.copy(xw, w_fat)
-        else:
-            subprocess.run([str(venvp), "-m", "delocate.cmd.delocate_merge", str(xw), str(aw), "-w", str(w_fat)], check=False)
-    else:
-        shutil.copy(xw, w_fat)
+    pkg_key = pkg.lower().replace("_", "-")
+    arm_matches = [
+        aw for aw in w_arm.glob("*.whl")
+        if aw.name.split("-")[0].lower().replace("_", "-") == pkg_key
+        and aw.name.split("-")[1] == ver
+    ]
+    if not arm_matches:
+        print(
+            f"ERROR: No matching arm64 wheel for {xw.name}; "
+            "refusing to install a single-arch dependency into the universal build.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    merge_wheel_pair(xw, arm_matches[0])
 
-whls = list(w_fat.glob("*.whl"))
-if whls:
-    cmd = [str(venvp), "-m", "pip", "install", "--no-deps", "--force-reinstall"] + [str(w) for w in whls]
-    subprocess.run(cmd, check=True)
+llama_x86 = sorted(w for w in w_x86.glob("llama_cpp_python-*.whl") if "none-any" not in w.name)
+llama_arm = sorted(w for w in w_arm.glob("llama_cpp_python-*.whl") if "none-any" not in w.name)
+if not llama_x86 or not llama_arm:
+    print("ERROR: llama-cpp-python x86_64/arm64 wheels missing.", file=sys.stderr)
+    sys.exit(1)
+print(f"Merging llama-cpp-python: {llama_x86[0].name} + {llama_arm[0].name}")
+merge_wheel_pair(llama_x86[0], llama_arm[0])
+
+def wheel_pkg(name):
+    return name.split("-")[0].lower().replace("_", "-")
+
+by_pkg = {}
+for whl in sorted(w_fat.glob("*.whl"), key=lambda p: p.name):
+    pkg = wheel_pkg(whl.name)
+    ver = whl.name.split("-")[1]
+    prev = by_pkg.get(pkg)
+    if prev and prev[1] != ver:
+        print(
+            f"ERROR: Conflicting wheels for {pkg}: {prev[0].name} vs {whl.name}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    by_pkg[pkg] = (whl, ver)
+
+whls = [entry[0] for entry in by_pkg.values()]
+if not whls:
+    print("ERROR: No wheels to install.", file=sys.stderr)
+    sys.exit(1)
+
+subprocess.run(
+    [str(venvp), "-m", "pip", "install", "--no-deps", "--force-reinstall", *[str(w) for w in whls]],
+    check=True,
+)
 PYEOF
+}
 
-"${PYTHON_BIN}" -m pip install -U ".[build]"
+# --- main ---
 
-if [[ "${REBUILD_LLAMA}" -eq 1 ]]; then
-  echo "Uninstalling llama-cpp-python for a clean rebuild..."
-  "${PYTHON_BIN}" -m pip uninstall -y llama-cpp-python || true
-fi
+echo "Project root: ${ROOT}"
 
-llama_status="$("${PYTHON_BIN}" -c "import importlib.util; print('OK' if importlib.util.find_spec('llama_cpp') else 'MISSING')" 2>/dev/null || true)"
+install_universal2_python
 
-if [[ "${llama_status}" == "MISSING" || "${REBUILD_LLAMA}" -eq 1 ]]; then
-  echo "Building independent architecture wheels for llama-cpp-python..."
-  
-  # 1. Erase Homebrew from the compiler's implicit search paths
-  unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
-  unset LIBRARY_PATH LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
-  unset PKG_CONFIG_PATH PKG_CONFIG_LIBDIR
-  export LDFLAGS="" CPPFLAGS="" CFLAGS="" CXXFLAGS=""
-  
-  # 2. Lock to Xcode Sysroot
-  export SDKROOT="$(xcrun --show-sdk-path)"
-  export CMAKE_OSX_SYSROOT="${SDKROOT}"
-  export FORCE_CMAKE=1
+PY="${VENV}/bin/python3"
+[[ -x "${PY}" ]] || PY="${VENV}/bin/python"
+"${PY}" -c "import sys; v=sys.version_info; assert v.major==3 and v.minor==11, f'expected Python 3.11, got {sys.version}'"
+echo "Using release Python: ${PY} ($("${PY}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")'))"
 
-  # 3. Strip Homebrew from PATH purely for the wheel builds
-  SAFE_PATH="$(echo "$PATH" | tr ':' '\n' | grep -v -E '^/usr/local|^/opt/homebrew' | paste -sd : -)"
+"${PY}" -m pip install -U pip setuptools wheel delocate
+export SDKROOT="$(xcrun --show-sdk-path)"
+"${PY_X86}" -m pip install -q -U pip wheel scikit-build-core cmake ninja
+install_universal2_wheels "${PY}"
+"${PY}" -m pip install -U --no-cache-dir pyinstaller packaging setuptools wheel
+"${PY}" -m pip install -U --no-deps .
 
-  llama_tmp="${download_dir}/llama_wheels"
-  rm -rf "${llama_tmp}"
-  mkdir -p "${llama_tmp}/x86" "${llama_tmp}/arm" "${llama_tmp}/fat"
+DIST="${ROOT}/dist"
+WORK="${ROOT}/build"
+rm -rf "${WORK}" "${DIST}"
 
-  # 4. Build x86_64 wheel
-  echo "--> Compiling x86_64 slice..."
-  export ARCHFLAGS="-arch x86_64"
-  export CMAKE_ARGS="-DCMAKE_OSX_ARCHITECTURES=x86_64 -DLLAMA_SERVER_SSL=OFF -DLLAMA_CURL=OFF -DGGML_METAL=ON"
-  PATH="${SAFE_PATH}" "${PYTHON_BIN}" -m pip wheel --no-deps --no-cache-dir --wheel-dir "${llama_tmp}/x86" llama-cpp-python
+echo "Running PyInstaller (dist=${DIST})..."
+"${PY}" -m PyInstaller --noconfirm --clean \
+  --distpath "${DIST}" \
+  --workpath "${WORK}" \
+  "${SPEC}"
 
-  # 5. Build arm64 wheel
-  echo "--> Compiling arm64 slice..."
-  export ARCHFLAGS="-arch arm64"
-  export CMAKE_ARGS="-DCMAKE_OSX_ARCHITECTURES=arm64 -DLLAMA_SERVER_SSL=OFF -DLLAMA_CURL=OFF -DGGML_METAL=ON"
-  PATH="${SAFE_PATH}" "${PYTHON_BIN}" -m pip wheel --no-deps --no-cache-dir --wheel-dir "${llama_tmp}/arm" llama-cpp-python
-
-  # 6. Fuse wheels via delocate
-  echo "--> Fusing wheels into universal2..."
-  "${PYTHON_BIN}" -m delocate.cmd.delocate_merge "${llama_tmp}/x86"/*.whl "${llama_tmp}/arm"/*.whl -w "${llama_tmp}/fat"
-
-  # 7. Install the fused wheel
-  echo "--> Installing fused universal wheel..."
-  "${PYTHON_BIN}" -m pip install -U --force-reinstall --no-deps "${llama_tmp}/fat"/*.whl
-fi
-
-if [[ "${SKIP_PYINSTALLER}" -eq 1 ]]; then
-  echo "Skipping PyInstaller packaging (--skip-pyinstaller)."
+APP="${DIST}/CoreEnrich.app"
+ONEDIR="${DIST}/CoreEnrich"
+if [[ -d "${APP}" ]]; then
+  echo "macOS release build complete."
+  echo "  App bundle: ${APP}"
+elif [[ -e "${ONEDIR}/CoreEnrich" || -e "${ONEDIR}/CoreEnrich.exe" ]]; then
+  echo "ERROR: PyInstaller created onedir at ${ONEDIR} but not ${APP}" >&2
+  echo "Check CoreEnrich.spec BUNDLE configuration." >&2
+  exit 1
 else
-  SPEC_PATH="${ROOT}/build_scripts/CoreEnrich.spec"
-  if [[ "${NO_CLEAN_PYINSTALLER}" -eq 1 ]]; then
-    "${PYTHON_BIN}" -m PyInstaller --noconfirm "${SPEC_PATH}"
-  else
-    "${PYTHON_BIN}" -m PyInstaller --noconfirm --clean "${SPEC_PATH}"
-  fi
+  echo "ERROR: PyInstaller produced no bundle under ${DIST}" >&2
+  ls -la "${DIST}" 2>/dev/null || true
+  exit 1
 fi
-
-echo "macOS release build complete. venv=${VENV_PATH}"
+echo "  venv: ${VENV}"

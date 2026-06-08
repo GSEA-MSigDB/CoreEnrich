@@ -19,8 +19,17 @@ _specpath = globals().get("SPECPATH")
 if not _specpath:
     raise RuntimeError("PyInstaller did not provide SPECPATH while executing CoreEnrich.spec")
 _SPEC_DIR = Path(_specpath).resolve()
-_PROJECT_ROOT = _SPEC_DIR.parent
+_PROJECT_ROOT = _SPEC_DIR
+while _PROJECT_ROOT != _PROJECT_ROOT.parent:
+    if (_PROJECT_ROOT / "pyproject.toml").is_file():
+        break
+    _PROJECT_ROOT = _PROJECT_ROOT.parent
+else:
+    raise RuntimeError(f"Could not find pyproject.toml above {_SPEC_DIR}")
 _INTERNALS_DIR = _PROJECT_ROOT / "src" / "coreenrich"
+if not _INTERNALS_DIR.is_dir():
+    raise RuntimeError(f"Expected package directory missing: {_INTERNALS_DIR}")
+_DARWIN = sys.platform == "darwin"
 sys.path.insert(0, str(_SPEC_DIR))
 try:
     from build_utils import get_pyinstaller_assets
@@ -64,12 +73,12 @@ exe = EXE(
     name="CoreEnrich",
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    strip=not _DARWIN,
     upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
-    target_arch="universal2" if sys.platform == "darwin" else None,
+    target_arch="universal2" if _DARWIN else None,
     codesign_identity=None,
     entitlements_file=None,
 )
@@ -79,13 +88,13 @@ coll = COLLECT(
     a.binaries,
     a.zipfiles,
     a.datas,
-    strip=True,
+    strip=not _DARWIN,
     upx=False,
     upx_exclude=[],
     name="CoreEnrich",
 )
 
-if sys.platform == "darwin":
+if _DARWIN:
     app = BUNDLE(
         coll,
         name="CoreEnrich.app",
