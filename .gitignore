@@ -65,3 +65,4 @@ model_cache/
 # OS files
 .DS_Store
 Thumbs.db
+/CoreEnrich/.build-tools
