@@ -137,7 +137,7 @@ class LlamaCLI:
 
 
     def recreate(self, n_gpu_layers: Optional[int] = None, n_ctx: Optional[int] = None) -> bool:
-        """Update stored fit parameters. Always returns True (best-effort)."""
+        """Update stored fit parameters."""
         try:
             if n_gpu_layers is not None:
                 self.n_gpu_layers = int(n_gpu_layers)

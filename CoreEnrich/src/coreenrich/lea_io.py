@@ -56,15 +56,20 @@ def _format_stream_text(
     return sep.join(str(v) for v in values) + end
 
 
-def _append_run_log(text: str) -> None:
-    if _run_log_path is None:
-        return
+def append_run_log_at(log_path: str | Path, text: str) -> None:
+    """Append to a run.log file (best-effort). GUI uses this to mirror backend-log UI text."""
     try:
-        with open(_run_log_path, "a", encoding="utf-8") as log_file:
+        with open(log_path, "a", encoding="utf-8") as log_file:
             log_file.write(text)
             log_file.flush()
     except Exception:
         pass
+
+
+def _append_run_log(text: str) -> None:
+    if _run_log_path is None:
+        return
+    append_run_log_at(_run_log_path, text)
 
 
 def begin_run_log(output_dir: str | Path) -> Path:

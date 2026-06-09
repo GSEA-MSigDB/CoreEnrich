@@ -165,7 +165,7 @@ def _save_model_path_map(cache: Dict[str, str]) -> None:
 
 
 def save_downloaded_model_path(repo_id: str, path: str) -> None:
-    """Persist a mapping from `repo_id` -> downloaded model path (best-effort)."""
+    """Persist a mapping from `repo_id` -> downloaded model path."""
     try:
         if not repo_id or not path:
             return
@@ -191,7 +191,7 @@ def get_downloaded_model_path(repo_id: str) -> str | None:
 
 
 def remove_downloaded_model_path(repo_id: str) -> None:
-    """Drop a persisted repo_id -> path mapping (best-effort)."""
+    """Drop a persisted repo_id -> path mapping."""
     try:
         if not repo_id:
             return

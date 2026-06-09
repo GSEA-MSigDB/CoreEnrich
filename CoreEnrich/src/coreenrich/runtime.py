@@ -289,7 +289,7 @@ def _ensure_clean_llama_client(client):
         except Exception as e:
             diag(f"KV cache clear failed: {e}")
 
-    # Zero counters and clear input buffer if present (best-effort)
+    # Zero counters and clear input buffer if present
     try:
         if hasattr(llama, "n_tokens"):
             setattr(llama, "n_tokens", 0)
@@ -305,7 +305,7 @@ def _ensure_clean_llama_client(client):
 
 
 def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_to_transcript: bool = True) -> dict:
-    """Call `create_chat_completion` on a llama.cpp client with best-effort
+    """Call `create_chat_completion` on a llama.cpp client with
     streaming support.
 
     Behaviour:

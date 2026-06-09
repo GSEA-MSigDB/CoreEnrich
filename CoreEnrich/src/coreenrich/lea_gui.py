@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import coreenrich.lea_paths as lea_paths
+import coreenrich.lea_io as lea_io
 import coreenrich.model_catalog as model_catalog
 import coreenrich.option_specs as option_specs
 from coreenrich.gguf_utils import (
@@ -19,6 +20,7 @@ from coreenrich.gguf_utils import (
     remove_cached_model_artifacts,
 )
 from PySide6.QtCore import (
+    QByteArray,
     QProcess,
     QProcessEnvironment,
     QSettings,
@@ -30,7 +32,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -55,10 +57,10 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStyle,
     QSystemTrayIcon,
     QTabWidget,
     QTextBrowser,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -68,21 +70,6 @@ from coreenrich.version import __version__ as COREENRICH_VERSION
 # QTextBrowser-only results viewer (no QtWebEngine/Chromium in release builds).
 _QWEB_RESULT_VIEW: type | None = None
 _ReportQWebPage = None
-
-
-class PlainTextTextEdit(QTextEdit):
-    """QTextEdit that forces pasted content to plain text (drops formatting)."""
-
-    def insertFromMimeData(self, source):
-        try:
-            if source and source.hasText():
-                self.insertPlainText(source.text())
-            else:
-                super().insertFromMimeData(source)
-        except Exception:
-            super().insertFromMimeData(source)
-
-
 
 def maybe_reexec_under_project_venv():
     """Re-exec under LEA_VENV or ./.venv if the current interpreter is not that venv (same rules as run_gui.sh)."""
@@ -301,6 +288,23 @@ class ModelDownloadThread(QThread):
             self.finished_ok.emit(self._canonical, str(local_path))
         except Exception as exc:
             self.finished_err.emit(self._canonical, str(exc))
+
+
+class HfListRepoFilesThread(QThread):
+    finished_ok = Signal(list)
+    finished_err = Signal(str)
+
+    def __init__(self, repo_id: str):
+        super().__init__()
+        self._repo_id = repo_id
+
+    def run(self):
+        try:
+            from huggingface_hub import HfApi
+
+            self.finished_ok.emit(HfApi().list_repo_files(self._repo_id))
+        except Exception as exc:
+            self.finished_err.emit(str(exc))
 
 
 _REPORT_VIEWER_STYLES = """
@@ -1145,11 +1149,7 @@ class AnnotateTab(QWidget):
             option_specs.ANNOTATE_GMT_HELP,
         )
 
-        self.annotate_genes = PlainTextTextEdit(self)
-        try:
-            self.annotate_genes.setAcceptRichText(False)
-        except Exception:
-            pass
+        self.annotate_genes = QPlainTextEdit(self)
         self.annotate_genes.setPlaceholderText(
             option_specs.ANNOTATE_GENES_PLACEHOLDER)
         self.annotate_genes.setMinimumHeight(160)
@@ -1338,12 +1338,12 @@ class MainWindow(QMainWindow):
 
     def _restore_window_geometry(self) -> bool:
         settings = QSettings("MSigDB", "CoreEnrich")
-        geometry = settings.value("mainWindow/geometry")
-        state = settings.value("mainWindow/state")
+        geometry = settings.value("mainWindow/geometry", QByteArray())
+        state = settings.value("mainWindow/state", QByteArray())
         restored = False
-        if geometry is not None:
-            restored = bool(self.restoreGeometry(geometry))
-        if state is not None:
+        if isinstance(geometry, QByteArray) and not geometry.isEmpty():
+            restored = self.restoreGeometry(geometry)
+        if isinstance(state, QByteArray) and not state.isEmpty():
             self.restoreState(state)
         return restored
 
@@ -1516,19 +1516,43 @@ class MainWindow(QMainWindow):
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         main_layout.addWidget(self.tabs)
 
-        self.analysis_process = None
-        self.annotate_process = None
+        self.analysis_process = QProcess(self)
+        self.analysis_process.readyReadStandardOutput.connect(
+            self._on_analysis_stdout)
+        self.analysis_process.readyReadStandardError.connect(
+            self._on_analysis_stderr)
+        self.analysis_process.finished.connect(self._on_analysis_finished)
+        self.analysis_process.errorOccurred.connect(
+            self._on_analysis_process_error)
+
+        self.annotate_process = QProcess(self)
+        self.annotate_process.readyReadStandardOutput.connect(
+            self._on_annotate_stdout)
+        self.annotate_process.readyReadStandardError.connect(
+            self._on_annotate_stderr)
+        self.annotate_process.finished.connect(self.on_annotate_finished)
+        self.annotate_process.errorOccurred.connect(
+            self.on_annotate_process_error)
+
         self.annotate_temp_gmt_path = None
+        self._active_run_log_path: Path | None = None
+        self._pending_run_log_mirror: list[str] = []
 
         self._model_cache_index: dict[str, list[Path]] | None = None
-        self._ui_append_pending: dict[QTextEdit |
-                                      QPlainTextEdit, list[str]] = {}
+        self._ui_append_pending: dict[QPlainTextEdit, list[str]] = {}
         self._ui_append_timer = QTimer(self)
         self._ui_append_timer.setSingleShot(True)
         self._ui_append_timer.timeout.connect(self._flush_ui_append_buffers)
         self._ui_append_chunk_chars = 32768
         self.token_cache_path = lea_paths.get_token_cache_path()
         self._tray_icon = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_icon = QSystemTrayIcon(self)
+            self._tray_icon.setIcon(
+                self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+            )
+            self._tray_icon.setToolTip("MSigDB CoreEnrich")
+            self._tray_icon.show()
 
     def _setup_menus(self) -> None:
         self._view_menu = self.menuBar().addMenu("&View")
@@ -1594,9 +1618,6 @@ class MainWindow(QMainWindow):
             Qt.DockWidgetArea.AllDockWidgetAreas)
         self.addDockWidget(Qt.BottomDockWidgetArea, self._dock_analysis_output)
         self._dock_analysis_output.setMinimumHeight(100)
-        self._dock_analysis_output.visibilityChanged.connect(
-            self._on_analysis_output_visibility_changed
-        )
         self._dock_analysis_output.topLevelChanged.connect(
             self._on_analysis_output_floating_changed
         )
@@ -1641,27 +1662,20 @@ class MainWindow(QMainWindow):
             Qt.Orientation.Vertical,
         )
         self._dock_backend_log.setMinimumHeight(100)
-        self._dock_backend_log.visibilityChanged.connect(
-            self._on_backend_log_visibility_changed
-        )
         self._dock_backend_log.topLevelChanged.connect(
             self._on_backend_log_floating_changed
         )
 
         self._view_menu.addSeparator()
-        self._act_analysis_output = self._view_menu.addAction(
-            "Live run &output")
-        self._act_analysis_output.setCheckable(True)
-        self._act_analysis_output.setChecked(
-            self._dock_analysis_output.isVisible())
-        self._act_analysis_output.triggered.connect(
-            self._dock_analysis_output.setVisible
-        )
-        self._act_backend_log = self._view_menu.addAction("Backend &log")
-        self._act_backend_log.setCheckable(True)
-        self._act_backend_log.setChecked(self._dock_backend_log.isVisible())
-        self._act_backend_log.triggered.connect(
-            self._dock_backend_log.setVisible)
+        # toggleViewAction() mirrors Qt's dock close button (show/close), unlike
+        # a manual QAction wired to setVisible via triggered.
+        self._act_analysis_output = (
+            self._dock_analysis_output.toggleViewAction())
+        self._act_analysis_output.setText("Live run &output")
+        self._view_menu.addAction(self._act_analysis_output)
+        self._act_backend_log = self._dock_backend_log.toggleViewAction()
+        self._act_backend_log.setText("Backend &log")
+        self._view_menu.addAction(self._act_backend_log)
 
         self._view_menu.addSeparator()
         self._act_about = self._view_menu.addAction("&About")
@@ -1682,9 +1696,8 @@ class MainWindow(QMainWindow):
                     self.coreenrich_tab.hf_token.setText(hf)
                     self.coreenrich_tab.save_model_to_cache.setChecked(
                         save_cache)
-                    self.coreenrich_tab.remember_tokens.blockSignals(True)
-                    self.coreenrich_tab.remember_tokens.setChecked(remember)
-                    self.coreenrich_tab.remember_tokens.blockSignals(False)
+                    with QSignalBlocker(self.coreenrich_tab.remember_tokens):
+                        self.coreenrich_tab.remember_tokens.setChecked(remember)
                     self._sync_token_fields_from_main()
         except Exception as e:
             try:
@@ -1744,6 +1757,9 @@ class MainWindow(QMainWindow):
         self._finalize_initial_ui_state()
 
     def closeEvent(self, event):
+        self._cleanup_annotate_temp_file()
+        if self._ui_append_timer.isActive():
+            self._flush_ui_append_buffers()
         settings = QSettings("MSigDB", "CoreEnrich")
         settings.setValue("mainWindow/geometry", self.saveGeometry())
         settings.setValue("mainWindow/state", self.saveState())
@@ -1823,10 +1839,9 @@ class MainWindow(QMainWindow):
         self.annotate_tab.annotate_save_model_to_cache.setChecked(
             self.coreenrich_tab.save_model_to_cache.isChecked()
         )
-        self.annotate_tab.annotate_self_assess.blockSignals(True)
-        self.annotate_tab.annotate_self_assess.setChecked(
-            self.coreenrich_tab.self_assess.isChecked())
-        self.annotate_tab.annotate_self_assess.blockSignals(False)
+        with QSignalBlocker(self.annotate_tab.annotate_self_assess):
+            self.annotate_tab.annotate_self_assess.setChecked(
+                self.coreenrich_tab.self_assess.isChecked())
 
     def _sync_token_fields_to_main(self):
         self.coreenrich_tab.key.setText(self.annotate_tab.annotate_key.text())
@@ -1835,10 +1850,9 @@ class MainWindow(QMainWindow):
         self.coreenrich_tab.save_model_to_cache.setChecked(
             self.annotate_tab.annotate_save_model_to_cache.isChecked()
         )
-        self.coreenrich_tab.self_assess.blockSignals(True)
-        self.coreenrich_tab.self_assess.setChecked(
-            self.annotate_tab.annotate_self_assess.isChecked())
-        self.coreenrich_tab.self_assess.blockSignals(False)
+        with QSignalBlocker(self.coreenrich_tab.self_assess):
+            self.coreenrich_tab.self_assess.setChecked(
+                self.annotate_tab.annotate_self_assess.isChecked())
 
     def save_token_cache(self):
         try:
@@ -1873,9 +1887,8 @@ class MainWindow(QMainWindow):
                 self, "Token Cache", "Saved keys/tokens cleared.")
 
     def on_remember_tokens_toggled(self, checked):
-        self.annotate_tab.annotate_remember_tokens.blockSignals(True)
-        self.annotate_tab.annotate_remember_tokens.setChecked(checked)
-        self.annotate_tab.annotate_remember_tokens.blockSignals(False)
+        with QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
+            self.annotate_tab.annotate_remember_tokens.setChecked(checked)
         if checked:
             self._sync_token_fields_to_main()
             self.save_token_cache()
@@ -1883,9 +1896,8 @@ class MainWindow(QMainWindow):
             self.clear_saved_tokens(wipe_fields=False, notify=False)
 
     def on_annotate_remember_tokens_toggled(self, checked):
-        self.coreenrich_tab.remember_tokens.blockSignals(True)
-        self.coreenrich_tab.remember_tokens.setChecked(checked)
-        self.coreenrich_tab.remember_tokens.blockSignals(False)
+        with QSignalBlocker(self.coreenrich_tab.remember_tokens):
+            self.coreenrich_tab.remember_tokens.setChecked(checked)
         if checked:
             self._sync_token_fields_to_main()
             self.save_token_cache()
@@ -1893,9 +1905,8 @@ class MainWindow(QMainWindow):
             self.clear_saved_tokens(wipe_fields=False, notify=False)
 
     def on_save_model_to_cache_toggled(self, checked):
-        self.annotate_tab.annotate_save_model_to_cache.blockSignals(True)
-        self.annotate_tab.annotate_save_model_to_cache.setChecked(checked)
-        self.annotate_tab.annotate_save_model_to_cache.blockSignals(False)
+        with QSignalBlocker(self.annotate_tab.annotate_save_model_to_cache):
+            self.annotate_tab.annotate_save_model_to_cache.setChecked(checked)
         if (
             self.coreenrich_tab.remember_tokens.isChecked()
             or self.annotate_tab.annotate_remember_tokens.isChecked()
@@ -1903,9 +1914,8 @@ class MainWindow(QMainWindow):
             self.save_token_cache()
 
     def on_annotate_save_model_to_cache_toggled(self, checked):
-        self.coreenrich_tab.save_model_to_cache.blockSignals(True)
-        self.coreenrich_tab.save_model_to_cache.setChecked(checked)
-        self.coreenrich_tab.save_model_to_cache.blockSignals(False)
+        with QSignalBlocker(self.coreenrich_tab.save_model_to_cache):
+            self.coreenrich_tab.save_model_to_cache.setChecked(checked)
         if (
             self.coreenrich_tab.remember_tokens.isChecked()
             or self.annotate_tab.annotate_remember_tokens.isChecked()
@@ -1913,14 +1923,12 @@ class MainWindow(QMainWindow):
             self.save_token_cache()
 
     def on_self_assess_toggled(self, checked):
-        self.annotate_tab.annotate_self_assess.blockSignals(True)
-        self.annotate_tab.annotate_self_assess.setChecked(checked)
-        self.annotate_tab.annotate_self_assess.blockSignals(False)
+        with QSignalBlocker(self.annotate_tab.annotate_self_assess):
+            self.annotate_tab.annotate_self_assess.setChecked(checked)
 
     def on_annotate_self_assess_toggled(self, checked):
-        self.coreenrich_tab.self_assess.blockSignals(True)
-        self.coreenrich_tab.self_assess.setChecked(checked)
-        self.coreenrich_tab.self_assess.blockSignals(False)
+        with QSignalBlocker(self.coreenrich_tab.self_assess):
+            self.coreenrich_tab.self_assess.setChecked(checked)
 
     def _rebuild_model_cache_index(self) -> dict[str, list[Path]]:
         cache_root = lea_paths.get_model_cache_dir()
@@ -2013,6 +2021,7 @@ class MainWindow(QMainWindow):
             "download": None,
             "download_t0": None,
             "download_display_ctx": "",
+            "download_last_log_pct": -1,
         }
         lay = QVBoxLayout(dlg)
         lay.addWidget(QLabel("API key and token settings:"))
@@ -2160,9 +2169,20 @@ class MainWindow(QMainWindow):
                 bar.setFormat(
                     f"{phase}: {part_done / (1024**2):.1f} MiB …{speed_txt}")
 
+            log_pct = bar.value() if bar.maximum() > 0 else -1
+            last_log_pct = thread_state.get("download_last_log_pct", -1)
+            if log_pct < 0:
+                return
+            if last_log_pct < 0 or log_pct >= last_log_pct + 10:
+                thread_state["download_last_log_pct"] = log_pct
+                ctx = thread_state.get("download_display_ctx", "download")
+                self._append_app_log(
+                    f"Model manager: {ctx}: {bar.format()}\n")
+
         def _reset_download_progress() -> None:
             thread_state["download_t0"] = None
             thread_state["download_display_ctx"] = ""
+            thread_state["download_last_log_pct"] = -1
             _apply_download_progress_idle()
 
         def _update_action_btn():
@@ -2215,6 +2235,7 @@ class MainWindow(QMainWindow):
                 token=token,
                 cache_dir=cache_dir,
             )
+            thread_state["download"].setParent(dlg)
 
             # prepare progress UI
             thread_state["download_t0"] = None
@@ -2226,6 +2247,10 @@ class MainWindow(QMainWindow):
             download_progress.setMaximum(100)
             download_progress.setValue(0)
             download_progress.setFormat("Fetching size…")
+            thread_state["download_last_log_pct"] = -1
+            self._append_app_log(
+                f"Model manager: downloading {canonical} ({repo_id} / {filename})…\n"
+            )
 
             def _on_ok(model_name: str, local_path: str):
                 self._append_app_log(
@@ -2239,6 +2264,9 @@ class MainWindow(QMainWindow):
                 )
 
             def _on_err(model_name: str, message: str):
+                self._append_app_log(
+                    f"Model manager: failed to download '{model_name}': {message}\n"
+                )
                 _reset_download_progress()
                 QMessageBox.warning(
                     dlg,
@@ -2247,9 +2275,12 @@ class MainWindow(QMainWindow):
                 )
 
             def _on_finished():
+                t = thread_state["download"]
                 thread_state["download"] = None
                 _reset_download_progress()
                 _set_download_busy(False)
+                if t is not None:
+                    t.deleteLater()
 
             thread_state["download"].progress.connect(_on_download_progress)
             thread_state["download"].finished_ok.connect(_on_ok)
@@ -2305,20 +2336,17 @@ class MainWindow(QMainWindow):
             _do_refresh()
 
         def _sync_model_manager_fields():
-            model_manager_key.blockSignals(True)
-            model_manager_hf_token.blockSignals(True)
-            model_manager_remember_tokens.blockSignals(True)
-            model_manager_key.setText(self.coreenrich_tab.key.text())
-            model_manager_hf_token.setText(self.coreenrich_tab.hf_token.text())
-            model_manager_remember_tokens.setChecked(
-                bool(
-                    self.coreenrich_tab.remember_tokens.isChecked()
-                    or self.annotate_tab.annotate_remember_tokens.isChecked()
+            with QSignalBlocker(model_manager_key), QSignalBlocker(
+                model_manager_hf_token
+            ), QSignalBlocker(model_manager_remember_tokens):
+                model_manager_key.setText(self.coreenrich_tab.key.text())
+                model_manager_hf_token.setText(self.coreenrich_tab.hf_token.text())
+                model_manager_remember_tokens.setChecked(
+                    bool(
+                        self.coreenrich_tab.remember_tokens.isChecked()
+                        or self.annotate_tab.annotate_remember_tokens.isChecked()
+                    )
                 )
-            )
-            model_manager_key.blockSignals(False)
-            model_manager_hf_token.blockSignals(False)
-            model_manager_remember_tokens.blockSignals(False)
 
         def _on_model_manager_key_changed(text: str):
             self.coreenrich_tab.key.setText(text)
@@ -2339,12 +2367,11 @@ class MainWindow(QMainWindow):
                 self.save_token_cache()
 
         def _on_model_manager_remember_tokens_toggled(checked: bool):
-            self.coreenrich_tab.remember_tokens.blockSignals(True)
-            self.annotate_tab.annotate_remember_tokens.blockSignals(True)
-            self.coreenrich_tab.remember_tokens.setChecked(checked)
-            self.annotate_tab.annotate_remember_tokens.setChecked(checked)
-            self.coreenrich_tab.remember_tokens.blockSignals(False)
-            self.annotate_tab.annotate_remember_tokens.blockSignals(False)
+            with QSignalBlocker(self.coreenrich_tab.remember_tokens), QSignalBlocker(
+                self.annotate_tab.annotate_remember_tokens
+            ):
+                self.coreenrich_tab.remember_tokens.setChecked(checked)
+                self.annotate_tab.annotate_remember_tokens.setChecked(checked)
             if checked:
                 self.save_token_cache()
             else:
@@ -2384,6 +2411,15 @@ class MainWindow(QMainWindow):
 
         # initial population
         _do_refresh()
+
+        def _dlg_close_event(event):
+            dl = thread_state.get("download")
+            if dl is not None and dl.isRunning():
+                event.ignore()
+                return
+            QDialog.closeEvent(dlg, event)
+
+        dlg.closeEvent = _dlg_close_event
         dlg.exec()
 
     def _show_import_hf_model_dialog(
@@ -2439,23 +2475,7 @@ class MainWindow(QMainWindow):
         row.addWidget(cancel_btn)
         form.addRow(row)
 
-        def _detect():
-            repo_id, _hint = _parse_hf_input(repo.text().strip())
-            if not repo_id:
-                QMessageBox.warning(
-                    import_dlg, "Detect File", "Enter HF repo (owner/repo or HF URL)."
-                )
-                return
-            try:
-                from huggingface_hub import HfApi
-
-                api = HfApi()
-                files = api.list_repo_files(repo_id)
-            except Exception as exc:
-                QMessageBox.warning(
-                    import_dlg, "Detect File", f"Failed to list repo files:\n{exc}"
-                )
-                return
+        def _apply_repo_files(files: list):
             preferred_exts = [".gguf", ".safetensors",
                               ".bin", ".pth", ".pt", ".ckpt"]
             candidates = [
@@ -2495,6 +2515,33 @@ class MainWindow(QMainWindow):
                     "Detect File",
                     f"Failed to show selection dialog:\n{exc}",
                 )
+
+        def _detect():
+            repo_id, _hint = _parse_hf_input(repo.text().strip())
+            if not repo_id:
+                QMessageBox.warning(
+                    import_dlg, "Detect File", "Enter HF repo (owner/repo or HF URL)."
+                )
+                return
+            detect_btn.setEnabled(False)
+            thread = HfListRepoFilesThread(repo_id)
+            thread.setParent(import_dlg)
+
+            def _on_files(files: list):
+                detect_btn.setEnabled(True)
+                _apply_repo_files(files)
+                thread.deleteLater()
+
+            def _on_err(message: str):
+                detect_btn.setEnabled(True)
+                QMessageBox.warning(
+                    import_dlg, "Detect File", f"Failed to list repo files:\n{message}"
+                )
+                thread.deleteLater()
+
+            thread.finished_ok.connect(_on_files)
+            thread.finished_err.connect(_on_err)
+            thread.start()
 
         def _on_repo_changed(text: str) -> None:
             try:
@@ -2612,8 +2659,37 @@ class MainWindow(QMainWindow):
         latest = lea_paths.find_latest_report(method)
         return str(latest) if latest is not None else None
 
-    def _append_app_log(self, text: str):
-        self._queue_text_append(self.app_log, _sanitize_backend_log_text(text))
+    def _reset_run_log_mirror(self) -> None:
+        self._active_run_log_path = None
+        self._pending_run_log_mirror = []
+
+    def _capture_run_log_path_from_stderr(self, data: str) -> None:
+        for line in data.splitlines():
+            marker = " output directory: "
+            if marker not in line:
+                continue
+            output_dir = line.split(marker, 1)[1].strip()
+            if not output_dir:
+                continue
+            self._active_run_log_path = Path(output_dir) / lea_io.RUN_LOG_FILENAME
+            pending = self._pending_run_log_mirror
+            self._pending_run_log_mirror = []
+            for chunk in pending:
+                lea_io.append_run_log_at(self._active_run_log_path, chunk)
+
+    def _mirror_app_log_to_file(self, text: str) -> None:
+        if not text:
+            return
+        if self._active_run_log_path is None:
+            self._pending_run_log_mirror.append(text)
+            return
+        lea_io.append_run_log_at(self._active_run_log_path, text)
+
+    def _append_app_log(self, text: str, *, mirror_to_run_log: bool = True):
+        sanitized = _sanitize_backend_log_text(text)
+        self._queue_text_append(self.app_log, sanitized)
+        if mirror_to_run_log:
+            self._mirror_app_log_to_file(sanitized)
 
     def _show_os_toast(self, title: str, message: str, timeout_ms: int = 6000):
         if self._tray_icon is None:
@@ -2624,18 +2700,6 @@ class MainWindow(QMainWindow):
             )
         except Exception:
             pass
-
-    def _on_backend_log_visibility_changed(self, visible):
-        if self._act_backend_log:
-            self._act_backend_log.blockSignals(True)
-            self._act_backend_log.setChecked(bool(visible))
-            self._act_backend_log.blockSignals(False)
-
-    def _on_analysis_output_visibility_changed(self, visible):
-        if self._act_analysis_output:
-            self._act_analysis_output.blockSignals(True)
-            self._act_analysis_output.setChecked(bool(visible))
-            self._act_analysis_output.blockSignals(False)
 
     def _show_about_dialog(self) -> None:
         """Show a simple About dialog with version and contact link."""
@@ -2668,10 +2732,10 @@ class MainWindow(QMainWindow):
 
         dlg.exec()
 
-    def _append_textedit_plain(self, te: QTextEdit | QPlainTextEdit, text: str):
+    def _append_textedit_plain(self, te: QPlainTextEdit, text: str):
         self._queue_text_append(te, text)
 
-    def _queue_text_append(self, widget: QTextEdit | QPlainTextEdit, text: str):
+    def _queue_text_append(self, widget: QPlainTextEdit, text: str):
         if not text:
             return
         pending = self._ui_append_pending.setdefault(widget, [])
@@ -2692,10 +2756,7 @@ class MainWindow(QMainWindow):
                 out_parts.append(piece)
                 total += len(piece)
             if out_parts:
-                text = "".join(out_parts)
-                widget.moveCursor(QTextCursor.End)
-                widget.insertPlainText(text)
-                widget.moveCursor(QTextCursor.End)
+                widget.appendPlainText("".join(out_parts))
             if chunks:
                 has_more = True
             else:
@@ -2708,8 +2769,6 @@ class MainWindow(QMainWindow):
         self._append_textedit_plain(self.analysis_output, text)
 
     def _on_analysis_stdout(self):
-        if not self.analysis_process:
-            return
         data = bytes(self.analysis_process.readAllStandardOutput()).decode(
             "utf-8", errors="replace"
         )
@@ -2717,13 +2776,12 @@ class MainWindow(QMainWindow):
             self._append_analysis_output(data)
 
     def _on_analysis_stderr(self):
-        if not self.analysis_process:
-            return
         data = bytes(self.analysis_process.readAllStandardError()).decode(
             "utf-8", errors="replace"
         )
         if data:
-            self._append_app_log(data)
+            self._capture_run_log_path_from_stderr(data)
+            self._append_app_log(data, mirror_to_run_log=False)
 
     @staticmethod
     def _apply_run_stop_button(
@@ -2733,16 +2791,10 @@ class MainWindow(QMainWindow):
         button.setEnabled(True)
 
     def _is_coreenrich_running(self) -> bool:
-        return (
-            self.analysis_process is not None
-            and self.analysis_process.state() != QProcess.NotRunning
-        )
+        return self.analysis_process.state() != QProcess.NotRunning
 
     def _is_annotate_running(self) -> bool:
-        return (
-            self.annotate_process is not None
-            and self.annotate_process.state() != QProcess.NotRunning
-        )
+        return self.annotate_process.state() != QProcess.NotRunning
 
     def _set_coreenrich_run_button(self, *, running: bool) -> None:
         self._apply_run_stop_button(
@@ -2811,11 +2863,13 @@ class MainWindow(QMainWindow):
                 "CoreEnrich",
                 f"Analysis run finished with errors (exit_code={exit_code}).",
             )
-        self.analysis_process = None
+
+    def _on_analysis_process_error(self, process_error):
+        self._drain_analysis_process_buffers()
+        self._append_app_log(f"\nAnalysis process error: {process_error}\n")
+        self._set_coreenrich_run_button(running=False)
 
     def _drain_analysis_process_buffers(self):
-        if not self.analysis_process:
-            return
         out = bytes(self.analysis_process.readAllStandardOutput()).decode(
             "utf-8", errors="replace"
         )
@@ -2844,6 +2898,7 @@ class MainWindow(QMainWindow):
             self.save_token_cache()
 
         self._last_analysis_method = self.coreenrich_tab.current_method()
+        self._reset_run_log_mirror()
         self.analysis_output.clear()
         self._append_app_log(
             "Starting analysis; model text → Live run output, diagnostics → this log…\n"
@@ -2859,7 +2914,6 @@ class MainWindow(QMainWindow):
             rt = lea_paths.bundle_root() / "runtime.py"
             prog = sys.executable
             argv = ["-u", str(rt)] + cli_args
-        self.analysis_process = QProcess(self)
         self.analysis_process.setProgram(prog)
         self.analysis_process.setArguments(argv)
         self.analysis_process.setWorkingDirectory(
@@ -2867,11 +2921,6 @@ class MainWindow(QMainWindow):
         env = _qprocess_environment_for_children()
         env.insert("PYTHONUNBUFFERED", "1")
         self.analysis_process.setProcessEnvironment(env)
-        self.analysis_process.readyReadStandardOutput.connect(
-            self._on_analysis_stdout)
-        self.analysis_process.readyReadStandardError.connect(
-            self._on_analysis_stderr)
-        self.analysis_process.finished.connect(self._on_analysis_finished)
 
         self._set_coreenrich_run_button(running=True)
         self.analysis_process.start()
@@ -2928,11 +2977,10 @@ class MainWindow(QMainWindow):
     def _append_annotate_stderr_chunk(self, text: str):
         if not text:
             return
-        self._append_app_log(text)
+        self._capture_run_log_path_from_stderr(text)
+        self._append_app_log(text, mirror_to_run_log=False)
 
     def _drain_annotate_process_buffers(self):
-        if not self.annotate_process:
-            return
         remaining_stdout = bytes(self.annotate_process.readAllStandardOutput()).decode(
             "utf-8", errors="replace"
         )
@@ -2959,6 +3007,7 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self._reset_run_log_mirror()
         self.analysis_output.clear()
         self._append_app_log("Starting annotate run...\n")
         self._append_app_log(
@@ -2997,7 +3046,6 @@ class MainWindow(QMainWindow):
             rt = lea_paths.bundle_root() / "runtime.py"
             prog = sys.executable
             argv = ["-u", str(rt)] + cli_args
-        self.annotate_process = QProcess(self)
         self.annotate_process.setProgram(prog)
         self.annotate_process.setArguments(argv)
         self.annotate_process.setWorkingDirectory(
@@ -3006,20 +3054,11 @@ class MainWindow(QMainWindow):
         process_env.insert("PYTHONUNBUFFERED", "1")
         process_env.insert("PYTHONFAULTHANDLER", "1")
         self.annotate_process.setProcessEnvironment(process_env)
-        self.annotate_process.readyReadStandardOutput.connect(
-            self._on_annotate_stdout)
-        self.annotate_process.readyReadStandardError.connect(
-            self._on_annotate_stderr)
-        self.annotate_process.finished.connect(self.on_annotate_finished)
-        self.annotate_process.errorOccurred.connect(
-            self.on_annotate_process_error)
 
         self._set_annotate_run_button(running=True)
         self.annotate_process.start()
 
     def _on_annotate_stdout(self):
-        if not self.annotate_process:
-            return
         data = bytes(self.annotate_process.readAllStandardOutput()).decode(
             "utf-8", errors="replace"
         )
@@ -3027,8 +3066,6 @@ class MainWindow(QMainWindow):
             self._append_annotate_stdout_chunk(data)
 
     def _on_annotate_stderr(self):
-        if not self.annotate_process:
-            return
         data = bytes(self.annotate_process.readAllStandardError()).decode(
             "utf-8", errors="replace"
         )
@@ -3080,6 +3117,7 @@ class MainWindow(QMainWindow):
         self._drain_annotate_process_buffers()
         self._append_app_log(f"\nAnnotate process error: {process_error}\n")
         self._set_annotate_run_button(running=False)
+        self._cleanup_annotate_temp_file()
 
     def _load_latest_annotate_report_into_results_viewer(self):
         latest_report_path = lea_paths.find_latest_report("annotate")

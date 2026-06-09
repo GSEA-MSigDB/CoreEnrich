@@ -71,12 +71,12 @@ def popen_headless(cmd: Iterable[str] | str, **kwargs) -> subprocess.Popen:
 
 
 # Track active Popen objects created via popen_headless so we can attempt
-# a best-effort, cross-platform cleanup at program termination.
+# cleanup at program termination.
 _ACTIVE_POPEN = set()
 
 
 def kill_all_headless_processes(timeout: float = 3.0) -> None:
-    """Best-effort termination of child processes started via popen_headless.
+    """Termination of child processes started via popen_headless.
 
     Attempts a graceful shutdown of each registered process. On POSIX we
     target the process group (SIGTERM -> SIGKILL). On Windows we attempt

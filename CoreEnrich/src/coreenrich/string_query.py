@@ -29,7 +29,7 @@ params = {
 
 def _main():
     try:
-        # Try fetching and display the STRING API version (best-effort)
+        # Try fetching and display the STRING API version
         resp = requests.get(get_string_version_url, timeout=10)
         try:
             print("STRING API version:", resp.text.strip())
