@@ -1724,15 +1724,11 @@ class MainWindow(QMainWindow):
                     hf = payload.get("hf_token", "") or ""
                     save_cache = bool(payload.get(
                         "save_model_to_cache", False))
-                    self_assess_val = bool(payload.get("self_assess", False))
                     remember = bool(payload.get("remember_tokens", False))
                     self.coreenrich_tab.key.setText(openai)
                     self.coreenrich_tab.hf_token.setText(hf)
                     self.coreenrich_tab.save_model_to_cache.setChecked(
                         save_cache)
-                    self.coreenrich_tab.self_assess.blockSignals(True)
-                    self.coreenrich_tab.self_assess.setChecked(self_assess_val)
-                    self.coreenrich_tab.self_assess.blockSignals(False)
                     self.coreenrich_tab.remember_tokens.blockSignals(True)
                     self.coreenrich_tab.remember_tokens.setChecked(remember)
                     self.coreenrich_tab.remember_tokens.blockSignals(False)
@@ -1898,7 +1894,6 @@ class MainWindow(QMainWindow):
                 "openai_key": self.coreenrich_tab.key.text().strip(),
                 "hf_token": self.coreenrich_tab.hf_token.text().strip(),
                 "save_model_to_cache": bool(self.coreenrich_tab.save_model_to_cache.isChecked()),
-                "self_assess": bool(self.coreenrich_tab.self_assess.isChecked()),
                 "remember_tokens": bool(self.coreenrich_tab.remember_tokens.isChecked()),
             }
             with open(self.token_cache_path, "w", encoding="utf-8") as f:
@@ -1968,21 +1963,11 @@ class MainWindow(QMainWindow):
         self.annotate_tab.annotate_self_assess.blockSignals(True)
         self.annotate_tab.annotate_self_assess.setChecked(checked)
         self.annotate_tab.annotate_self_assess.blockSignals(False)
-        if (
-            self.coreenrich_tab.remember_tokens.isChecked()
-            or self.annotate_tab.annotate_remember_tokens.isChecked()
-        ):
-            self.save_token_cache()
 
     def on_annotate_self_assess_toggled(self, checked):
         self.coreenrich_tab.self_assess.blockSignals(True)
         self.coreenrich_tab.self_assess.setChecked(checked)
         self.coreenrich_tab.self_assess.blockSignals(False)
-        if (
-            self.coreenrich_tab.remember_tokens.isChecked()
-            or self.annotate_tab.annotate_remember_tokens.isChecked()
-        ):
-            self.save_token_cache()
 
     def _rebuild_model_cache_index(self) -> dict[str, list[Path]]:
         cache_root = lea_paths.get_model_cache_dir()
