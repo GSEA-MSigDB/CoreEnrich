@@ -131,7 +131,6 @@ for d in (w_x86, w_arm, w_fat):
 
 wheel_deps = []
 llama_spec = None
-bottleneck_spec = None
 in_deps = False
 with (root / "pyproject.toml").open(encoding="utf-8") as fh:
     for raw in fh:
@@ -154,15 +153,11 @@ with (root / "pyproject.toml").open(encoding="utf-8") as fh:
         if base.startswith("llama-cpp-python"):
             llama_spec = spec
             continue
-        if base.startswith("bottleneck"):
-            bottleneck_spec = spec
-            continue
         wheel_deps.append(spec)
 
 reqs = downloads / "wheel_requirements.txt"
 reqs_binary = downloads / "wheel_requirements_binary.txt"
-all_specs = wheel_deps + ([bottleneck_spec] if bottleneck_spec else [])
-reqs.write_text("\n".join(all_specs) + "\n")
+reqs.write_text("\n".join(wheel_deps) + "\n")
 reqs_binary.write_text("\n".join(wheel_deps) + "\n")
 
 common = ["--only-binary=:all:", "--no-cache-dir", "--constraint", str(reqs)]
@@ -219,31 +214,6 @@ def find_wheels(directory, pkg_name):
     return sorted(
         whl for whl in directory.glob("*.whl")
         if whl.name.split("-")[0].lower().replace("_", "-") == target
-    )
-
-if bottleneck_spec:
-    print(f"Downloading bottleneck arm64 wheel ({bottleneck_spec})...")
-    subprocess.run(
-        [str(venvp), "-m", "pip", "download", "--no-deps"]
-        + common
-        + ["-d", str(w_arm)]
-        + pa
-        + [bottleneck_spec],
-        check=True,
-    )
-    arm_bn = find_wheels(w_arm, "bottleneck")
-    if not arm_bn:
-        print("ERROR: bottleneck arm64 wheel missing.", file=sys.stderr)
-        sys.exit(1)
-    bn_ver = arm_bn[-1].name.split("-")[1]
-    print(f"Building bottleneck {bn_ver} x86_64 wheel from source...")
-    subprocess.run(
-        [
-            str(py_x86), "-m", "pip", "wheel",
-            "--no-deps", "--no-cache-dir", "--no-binary", "bottleneck",
-            "-w", str(w_x86), f"bottleneck=={bn_ver}",
-        ],
-        check=True,
     )
 
 def merge_wheel_pair(xw, aw):

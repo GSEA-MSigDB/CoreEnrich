@@ -2,10 +2,8 @@
 
 import glob
 import html as html_module
-import importlib
 import json
 import os
-import platform
 import re
 import sys
 import tempfile
@@ -67,52 +65,9 @@ from PySide6.QtWidgets import (
 
 from coreenrich.version import __version__ as COREENRICH_VERSION
 
+# QTextBrowser-only results viewer (no QtWebEngine/Chromium in release builds).
 _QWEB_RESULT_VIEW: type | None = None
 _ReportQWebPage = None
-
-
-def _default_enable_qtwebengine() -> bool:
-    # macOS Intel systems are prone to SKL iGPU kernel panics in Chromium-backed views.
-    if sys.platform == "darwin" and platform.machine().lower() in ("x86_64", "amd64", "i386"):
-        return False
-    return True
-
-
-if _default_enable_qtwebengine():
-    try:  # noqa: S112 — optional Chromium-based viewer for HTML5 (collapsible <details>, etc.)
-        qtwebengine_core = importlib.import_module("PySide6.QtWebEngineCore")
-        qtwebengine_widgets = importlib.import_module(
-            "PySide6.QtWebEngineWidgets")
-        QWebEnginePage = getattr(qtwebengine_core, "QWebEnginePage")
-        QWebEngineView = getattr(qtwebengine_widgets, "QWebEngineView")
-
-        _QWEB_RESULT_VIEW = QWebEngineView
-
-        class _ReportQWebPage(QWebEnginePage):
-            """Allow only local navigation inside the results viewer."""
-
-            def __init__(self, view) -> None:
-                super().__init__(view)
-                # Embedded Chromium on Windows can leave a native <select> list open after a choice; blur closes it.
-                self.loadFinished.connect(
-                    self._on_load_finished_blur_sticky_select)
-
-            def _on_load_finished_blur_sticky_select(self, ok: bool) -> None:
-                if not ok:
-                    return
-                self.runJavaScript(
-                    "document.addEventListener('change',function(e){"
-                    "if(e.target&&e.target.tagName==='SELECT'&&e.target.blur)e.target.blur();"
-                    "},true);"
-                )
-
-            def acceptNavigationRequest(self, url, nav_type, isMainFrame):
-                if url.isValid() and url.scheme() not in ("file", "about"):
-                    return False
-                return super().acceptNavigationRequest(url, nav_type, isMainFrame)
-
-    except Exception:
-        pass
 
 
 class PlainTextTextEdit(QTextEdit):
@@ -646,11 +601,7 @@ def _set_result_widget_text(widget, text: str) -> None:
 
 
 def _load_path_into_result_view(result_widget, file_path: str) -> bool:
-    """
-    Load a result file into the Results tab (QWebEngineView when available, else QTextBrowser).
-    Returns True on success.
-    QWebEngineView is required for HTML5 (e.g. <details>/<summary>); QTextBrowser is a limited subset.
-    """
+    """Load a result file into the Results tab (QTextBrowser). Returns True on success."""
     path = str(Path(file_path).expanduser().absolute())
     is_web = bool(_QWEB_RESULT_VIEW and isinstance(
         result_widget, _QWEB_RESULT_VIEW))
