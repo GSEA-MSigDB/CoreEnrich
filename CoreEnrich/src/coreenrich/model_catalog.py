@@ -190,6 +190,20 @@ def get_downloaded_model_path(repo_id: str) -> str | None:
     return None
 
 
+def remove_downloaded_model_path(repo_id: str) -> None:
+    """Drop a persisted repo_id -> path mapping (best-effort)."""
+    try:
+        if not repo_id:
+            return
+        mp = _load_model_path_map()
+        if str(repo_id) not in mp:
+            return
+        del mp[str(repo_id)]
+        _save_model_path_map(mp)
+    except Exception:
+        return
+
+
 def load_custom_llamacpp_models() -> Dict[str, dict]:
     if not _CUSTOM_MODELS_PATH.exists():
         return {}

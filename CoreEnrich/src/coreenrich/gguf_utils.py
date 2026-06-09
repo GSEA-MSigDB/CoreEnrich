@@ -8,6 +8,7 @@ is available for native loaders.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -102,14 +103,114 @@ def _path_is_regular_file(path: str) -> bool:
     return False
 
 
-def remove_cached_model_artifacts(model: str) -> int:
-    """Remove cached local model files for the specific model used in this run.
+def _hf_hub_repo_cache_dir(cache_root: Path, repo_id: str) -> Path:
+    return cache_root / f"models--{repo_id.replace('/', '--')}"
 
-    Returns the number of files removed from the model cache directory.
+
+def _remove_path_entry(path: Path, errors: list[str]) -> bool:
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            return True
+    except OSError as exc:
+        errors.append(f"{path}: {exc}")
+        return False
+    return False
+
+
+def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
+    """Remove cached local model files and related metadata for a catalog model.
+
+    Deletes matching GGUF files, the Hugging Face hub cache folder for the repo
+    (blobs/refs/snapshots), the ``model_paths.json`` entry, and any saved VRAM
+    fit profile.
+
+    Returns ``(removed_count, errors)`` where ``removed_count`` counts deleted
+    files plus one per removed cache directory tree.
     """
+    try:
+        from coreenrich.llama_fit import clear_cached_fit_for_model
+        from coreenrich.model_catalog import (
+            LLAMACPP_MODELS,
+            get_downloaded_model_path,
+            remove_downloaded_model_path,
+            resolve_model_name as _resolve_model_name,
+        )
+    except Exception:
+        def clear_cached_fit_for_model(_key: str) -> None:
+            return
+
+        LLAMACPP_MODELS = {}
+
+        def _resolve_model_name(x):
+            return x
+
+        def get_downloaded_model_path(_repo_id: str):
+            return None
+
+        def remove_downloaded_model_path(_repo_id: str) -> None:
+            return
+
+    canonical = _resolve_model_name(model)
+    cfg = LLAMACPP_MODELS.get(canonical) or {}
+    repo_id = str(cfg.get("repo_id") or "").strip()
+    filename = cfg.get("filename")
+    if not filename:
+        return 0, []
+    cache_root = Path(_model_cache_dir())
+    if not cache_root.is_dir():
+        if repo_id:
+            remove_downloaded_model_path(repo_id)
+            clear_cached_fit_for_model(repo_id)
+        return 0, []
+
+    removed = 0
+    errors: list[str] = []
+    target_name = str(filename).lower()
+    seen_paths: set[str] = set()
+
+    mapped = get_downloaded_model_path(repo_id) if repo_id else None
+    if mapped:
+        mapped_path = Path(mapped)
+        seen_paths.add(str(mapped_path.resolve(strict=False)))
+        if _remove_path_entry(mapped_path, errors):
+            removed += 1
+
+    for p in cache_root.rglob("*"):
+        try:
+            if not p.is_file():
+                continue
+            if p.name.lower() != target_name:
+                continue
+            resolved = str(p.resolve(strict=False))
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            if _remove_path_entry(p, errors):
+                removed += 1
+        except OSError as exc:
+            errors.append(f"{p}: {exc}")
+
+    if repo_id:
+        repo_cache_dir = _hf_hub_repo_cache_dir(cache_root, repo_id)
+        if repo_cache_dir.is_dir():
+            try:
+                shutil.rmtree(repo_cache_dir)
+                removed += 1
+            except OSError as exc:
+                errors.append(f"{repo_cache_dir}: {exc}")
+        remove_downloaded_model_path(repo_id)
+        clear_cached_fit_for_model(repo_id)
+
+    return removed, errors
+
+
+def model_has_cache_artifacts(model: str) -> bool:
+    """Return True when a catalog model has on-disk cache data or path metadata."""
     try:
         from coreenrich.model_catalog import (
             LLAMACPP_MODELS,
+            get_downloaded_model_path,
             resolve_model_name as _resolve_model_name,
         )
     except Exception:
@@ -118,29 +219,30 @@ def remove_cached_model_artifacts(model: str) -> int:
         def _resolve_model_name(x):
             return x
 
+        def get_downloaded_model_path(_repo_id: str):
+            return None
+
     canonical = _resolve_model_name(model)
     cfg = LLAMACPP_MODELS.get(canonical) or {}
+    repo_id = str(cfg.get("repo_id") or "").strip()
     filename = cfg.get("filename")
-    if not filename:
-        return 0
-    cache_root = _model_cache_dir()
-    if not os.path.isdir(cache_root):
-        return 0
-    removed = 0
-    target_name = str(filename).lower()
-    for root, _, files in os.walk(cache_root):
-        for f in files:
-            if f.lower() != target_name:
-                continue
-            hit = str(Path(root) / f)
+    cache_root = Path(_model_cache_dir())
+    if filename and cache_root.is_dir():
+        target_name = str(filename).lower()
+        for p in cache_root.rglob("*"):
             try:
-                real_hit = str(Path(hit).resolve(strict=False))
-                if os.path.isfile(real_hit):
-                    os.remove(real_hit)
-                    removed += 1
+                if p.is_file() and p.name.lower() == target_name:
+                    return True
             except OSError:
-                pass
-    return removed
+                continue
+    if repo_id:
+        mapped = get_downloaded_model_path(repo_id)
+        if mapped:
+            return True
+        repo_cache_dir = _hf_hub_repo_cache_dir(cache_root, repo_id)
+        if repo_cache_dir.is_dir():
+            return True
+    return False
 
 
 def ensure_model_available(

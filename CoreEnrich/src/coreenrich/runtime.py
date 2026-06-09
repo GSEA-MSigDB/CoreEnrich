@@ -1906,7 +1906,7 @@ def run_with_cleanup() -> None:
         if staging and os.path.isdir(staging):
             shutil.rmtree(staging, ignore_errors=True)
         if not _LAST_RUN_SAVE_MODEL_TO_CACHE:
-            removed = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+            removed, _errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
             if removed > 0:
                 diag(
                     f"Removed {removed} cached file(s) for model "

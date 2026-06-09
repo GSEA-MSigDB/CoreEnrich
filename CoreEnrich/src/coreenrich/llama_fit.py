@@ -84,6 +84,16 @@ def set_cached_fit_for_model(key: str, params: dict[str, Any]) -> None:
     save_model_fit(cache)
 
 
+def clear_cached_fit_for_model(key: str) -> None:
+    """Remove a model's persisted and in-session VRAM fit profile."""
+    _SESSION_FIT_CACHE.pop(key, None)
+    cache = load_model_fit()
+    if key not in cache:
+        return
+    del cache[key]
+    save_model_fit(cache)
+
+
 def _get_system_memory_bytes() -> Optional[int]:
     try:
         import psutil

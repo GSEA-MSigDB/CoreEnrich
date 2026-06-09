@@ -15,7 +15,11 @@ from pathlib import Path
 import coreenrich.lea_paths as lea_paths
 import coreenrich.model_catalog as model_catalog
 import coreenrich.option_specs as option_specs
-from coreenrich.gguf_utils import ensure_model_available
+from coreenrich.gguf_utils import (
+    ensure_model_available,
+    model_has_cache_artifacts,
+    remove_cached_model_artifacts,
+)
 from PySide6.QtCore import (
     QProcess,
     QProcessEnvironment,
@@ -2001,15 +2005,7 @@ class MainWindow(QMainWindow):
     def _delete_cached_model_files(
         self, canonical_model_name: str
     ) -> tuple[int, list[str]]:
-        files = self._find_cached_files_for_model(canonical_model_name)
-        removed = 0
-        errors: list[str] = []
-        for p in files:
-            try:
-                p.unlink()
-                removed += 1
-            except Exception as exc:
-                errors.append(f"{p}: {exc}")
+        removed, errors = remove_cached_model_artifacts(canonical_model_name)
         self._invalidate_model_cache_index()
         return removed, errors
 
@@ -2044,12 +2040,12 @@ class MainWindow(QMainWindow):
         # Build list rows
         rows = []
         for canonical, meta in model_catalog.LLAMACPP_MODELS.items():
-            files = self._find_cached_files_for_model(canonical)
+            cached = model_has_cache_artifacts(canonical)
             rows.append({
                 "canonical": canonical,
                 "repo_id": meta.get("repo_id", ""),
                 "filename": meta.get("filename", ""),
-                "count": len(files)
+                "count": 1 if cached else 0,
             })
 
         for row in rows:
@@ -2233,9 +2229,9 @@ class MainWindow(QMainWindow):
                 remove_custom_btn.setEnabled(False)
                 return
             canonical = selected.data(Qt.UserRole)
-            files = self._find_cached_files_for_model(canonical)
+            cached = model_has_cache_artifacts(canonical)
             action_btn.setText(
-                "Delete Cached Model" if files else "Download Model")
+                "Delete Cached Model" if cached else "Download Model")
             action_btn.setEnabled(True)
             remove_custom_btn.setEnabled(_is_current_item_custom())
 
@@ -2339,8 +2335,7 @@ class MainWindow(QMainWindow):
             if not selected:
                 return
             canonical = selected.data(Qt.UserRole)
-            files = self._find_cached_files_for_model(canonical)
-            if files:
+            if model_has_cache_artifacts(canonical):
                 _delete_selected()
             else:
                 _download_selected()
@@ -2416,7 +2411,7 @@ class MainWindow(QMainWindow):
         list_widget.itemDoubleClicked.connect(
             lambda item: (
                 _download_selected()
-                if not self._find_cached_files_for_model(item.data(Qt.UserRole))
+                if not model_has_cache_artifacts(item.data(Qt.UserRole))
                 else None
             )
         )
@@ -2590,7 +2585,7 @@ class MainWindow(QMainWindow):
                 self._refresh_model_dropdowns()
 
                 # If already cached, inform the user.
-                if self._find_cached_files_for_model(canonical):
+                if model_has_cache_artifacts(canonical):
                     QMessageBox.information(
                         self, "Import", f"Model '{canonical}' is already cached."
                     )
