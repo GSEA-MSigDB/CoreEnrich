@@ -795,6 +795,26 @@ def setup_output_directory(method: str, input_path: str | None = None) -> str:
     return str(create_run_output_dir(method, input_path))
 
 
+_EXCLUDED_RUN_PARAM_KEYS = frozenset({"key", "hf_token"})
+
+
+def run_params_to_dict(params) -> dict:
+    """Serialize configured run parameters for ``params.json``."""
+    return {
+        key: value
+        for key, value in sorted(vars(params).items())
+        if key not in _EXCLUDED_RUN_PARAM_KEYS
+    }
+
+
+def save_run_params(output_dir: str, params) -> None:
+    """Write configured run parameters to ``params.json`` in the run output folder."""
+    path = Path(output_dir) / "params.json"
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(run_params_to_dict(params), file, indent=2)
+        file.write("\n")
+
+
 def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
     """
     Extract clean summary by removing standard prefixes.
@@ -1290,6 +1310,7 @@ def main() -> None:
 
         output_dir = setup_output_directory("annotate", params.zip)
         diag(f"Annotate output directory: {output_dir}")
+        save_run_params(output_dir, params)
 
         # Build lea_results from the GMT file
         lea_results = {}
@@ -1547,6 +1568,7 @@ def main() -> None:
         output_dir = setup_output_directory("lea", params.zip)
         diag(f"LEA output directory: {output_dir}")
         params.output_dir = output_dir
+        save_run_params(output_dir, params)
         outfile = "LEA_Cluster_Analysis"
         lea_results = lea_lm.main(params)
 
@@ -1702,6 +1724,7 @@ def main() -> None:
         output_dir = setup_output_directory("lera", params.zip)
         diag(f"LERA output directory: {output_dir}")
         params.output_dir = output_dir
+        save_run_params(output_dir, params)
         outfile = "LERA_Analysis"
 
         log_file_path = str(Path(output_dir) / "timestamps.log")
