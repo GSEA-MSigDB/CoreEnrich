@@ -359,6 +359,12 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
     binaries += _lb
     hiddenimports += _lh
 
+    # Lazy GPU heap probes in llama_fit are not visible to PyInstaller's static analysis.
+    if sys.platform == "darwin":
+        hiddenimports.append("Metal")
+    else:
+        hiddenimports.append("vulkan")
+
     hiddenimports = sorted(set(hiddenimports))
 
     try:
