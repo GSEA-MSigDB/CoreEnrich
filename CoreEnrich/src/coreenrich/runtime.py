@@ -22,6 +22,7 @@ from coreenrich.gguf_utils import (
 )
 
 from coreenrich.lea_io import (
+    begin_run_log,
     diag,
     log_timestamp,
     str_to_bool,
@@ -815,6 +816,28 @@ def save_run_params(output_dir: str, params) -> None:
         file.write("\n")
 
 
+def _resolve_run_input_path(params) -> str | None:
+    method = (params.method or "").lower()
+    zip_path = params.zip
+    if not zip_path:
+        return None
+    if method == "annotate" and not str(zip_path).lower().endswith(".gmt"):
+        return None
+    if method in ("lea", "lera", "annotate"):
+        return zip_path
+    return None
+
+
+def begin_run_workspace(method: str, input_path: str, params) -> str:
+    """Create the per-run output folder, ``params.json``, and ``run.log``."""
+    output_dir = setup_output_directory(method, input_path)
+    params.output_dir = output_dir
+    save_run_params(output_dir, params)
+    begin_run_log(output_dir)
+    diag(f"{method} output directory: {output_dir}")
+    return output_dir
+
+
 def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
     """
     Extract clean summary by removing standard prefixes.
@@ -1248,6 +1271,10 @@ def main() -> None:
     _LAST_RUN_SAVE_MODEL_TO_CACHE = bool(params.save_model_to_cache)
     _LAST_RUN_MODEL = str(params.model or "")
 
+    run_input_path = _resolve_run_input_path(params)
+    if run_input_path:
+        begin_run_workspace(params.method, run_input_path, params)
+
     # Simple runtime suggestion: detect system and provide a recommended model run config.
     hf_token_sanitized = get_hf_token(params.hf_token)
     model_path = None
@@ -1308,9 +1335,7 @@ def main() -> None:
             subcluster_genes,
         )
 
-        output_dir = setup_output_directory("annotate", params.zip)
-        diag(f"Annotate output directory: {output_dir}")
-        save_run_params(output_dir, params)
+        output_dir = params.output_dir
 
         # Build lea_results from the GMT file
         lea_results = {}
@@ -1565,10 +1590,7 @@ def main() -> None:
     elif params.method == "lea":
         from coreenrich import lea_lm
 
-        output_dir = setup_output_directory("lea", params.zip)
-        diag(f"LEA output directory: {output_dir}")
-        params.output_dir = output_dir
-        save_run_params(output_dir, params)
+        output_dir = params.output_dir
         outfile = "LEA_Cluster_Analysis"
         lea_results = lea_lm.main(params)
 
@@ -1721,18 +1743,10 @@ def main() -> None:
 
         from coreenrich import lera_lm
 
-        output_dir = setup_output_directory("lera", params.zip)
-        diag(f"LERA output directory: {output_dir}")
-        params.output_dir = output_dir
-        save_run_params(output_dir, params)
+        output_dir = params.output_dir
         outfile = "LERA_Analysis"
 
-        log_file_path = str(Path(output_dir) / "timestamps.log")
-        with open(log_file_path, "w") as log_file:
-            log_file.write("Timestamps Log\n")
-            log_file.write("=================\n")
-
-        log_timestamp(log_file_path, "LERA main function.")
+        log_timestamp("LERA main function.")
         lera_pos_results, lera_neg_results = lera_lm.main(params)
 
         with open(
@@ -1749,7 +1763,7 @@ def main() -> None:
         prompts_downregulated = []
         analysis_dict = {}
 
-        log_timestamp(log_file_path, "Populating Prompts.")
+        log_timestamp("Populating Prompts.")
         for cluster_id, cluster_data in lera_pos_results.items():
             cluster_prompt = generate_lera_cluster_prompt(
                 "upregulated", cluster_data.get("core_genes")
@@ -1774,7 +1788,7 @@ def main() -> None:
         start_time = time.time()
 
         # Process upregulated clusters
-        log_timestamp(log_file_path, "Starting analysis for upregulated clusters.")
+        log_timestamp("Starting analysis for upregulated clusters.")
         for cluster_id, prompt in prompts_upregulated:
             analysis_key = f"Upregulated_Cluster_{cluster_id}"
             current_lera_cluster_data = lera_pos_results.get(cluster_id)
@@ -1784,9 +1798,7 @@ def main() -> None:
             ):
                 diag(f"Skipping analysis for {analysis_key} as it has no genes.")
                 analysis_dict[analysis_key] = handle_empty_cluster(analysis_key)
-                log_timestamp(
-                    log_file_path, f"Skipped analysis for {analysis_key} (no genes)."
-                )
+                log_timestamp(f"Skipped analysis for {analysis_key} (no genes).")
                 continue
 
             analysis_dict[analysis_key] = generate_cluster_analysis(
@@ -1798,10 +1810,7 @@ def main() -> None:
                 prompt,
                 params,
             )
-            log_timestamp(
-                log_file_path,
-                f"Completed analysis for Upregulated Cluster {cluster_id}.",
-            )
+            log_timestamp(f"Completed analysis for Upregulated Cluster {cluster_id}.")
             transcript(f"Analysis for {analysis_key}")
             transcript(analysis_dict[analysis_key]["response"])
             if analysis_dict[analysis_key]["reasoning"]:
@@ -1810,7 +1819,7 @@ def main() -> None:
                 )
 
         # Process downregulated clusters
-        log_timestamp(log_file_path, "Starting analysis for downregulated clusters.")
+        log_timestamp("Starting analysis for downregulated clusters.")
         for cluster_id, prompt in prompts_downregulated:
             analysis_key = f"Downregulated_Cluster_{cluster_id}"
             current_lera_cluster_data = lera_neg_results.get(cluster_id)
@@ -1820,9 +1829,7 @@ def main() -> None:
             ):
                 diag(f"Skipping analysis for {analysis_key} as it has no genes.")
                 analysis_dict[analysis_key] = handle_empty_cluster(analysis_key)
-                log_timestamp(
-                    log_file_path, f"Skipped analysis for {analysis_key} (no genes)."
-                )
+                log_timestamp(f"Skipped analysis for {analysis_key} (no genes).")
                 continue
 
             analysis_dict[analysis_key] = generate_cluster_analysis(
@@ -1834,10 +1841,7 @@ def main() -> None:
                 prompt,
                 params,
             )
-            log_timestamp(
-                log_file_path,
-                f"Completed analysis for Downregulated Cluster {cluster_id}.",
-            )
+            log_timestamp(f"Completed analysis for Downregulated Cluster {cluster_id}.")
             transcript(f"Analysis for {analysis_key}")
             transcript(analysis_dict[analysis_key]["response"])
             if analysis_dict[analysis_key]["reasoning"]:

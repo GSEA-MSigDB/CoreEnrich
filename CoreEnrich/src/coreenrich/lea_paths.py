@@ -115,8 +115,3 @@ def get_model_paths_map_path() -> Path:
     """Path to the mapping of canonical model names to their file paths."""
     return app_writable_root() / "model_paths.json"
 
-def get_annotate_logs_dir() -> Path:
-    """Directory for storing fallback annotation operation logs."""
-    d = app_writable_root() / "annotate_logs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d

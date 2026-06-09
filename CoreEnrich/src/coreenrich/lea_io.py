@@ -7,7 +7,12 @@ from __future__ import annotations
 
 import sys
 import time
+from pathlib import Path
 from typing import Any, TextIO
+
+RUN_LOG_FILENAME = "run.log"
+
+_run_log_path: Path | None = None
 
 
 def str_to_bool(value: str) -> bool:
@@ -45,6 +50,40 @@ def _configure_stdio_utf8() -> None:
 _configure_stdio_utf8()
 
 
+def _format_stream_text(
+    *values: Any, sep: str = " ", end: str = "\n"
+) -> str:
+    return sep.join(str(v) for v in values) + end
+
+
+def _append_run_log(text: str) -> None:
+    if _run_log_path is None:
+        return
+    try:
+        with open(_run_log_path, "a", encoding="utf-8") as log_file:
+            log_file.write(text)
+            log_file.flush()
+    except Exception:
+        pass
+
+
+def begin_run_log(output_dir: str | Path) -> Path:
+    """Create ``run.log`` in the run output folder and tee future output to it."""
+    global _run_log_path
+    path = Path(output_dir) / RUN_LOG_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as log_file:
+        log_file.write("CoreEnrich run log\n")
+        log_file.write("================\n")
+    _run_log_path = path
+    return path
+
+
+def clear_run_log() -> None:
+    global _run_log_path
+    _run_log_path = None
+
+
 def _print_stream(
     stream: TextIO | None,
     *values: Any,
@@ -54,7 +93,7 @@ def _print_stream(
 ) -> None:
     if stream is None:
         return
-    text = sep.join(str(v) for v in values) + end
+    text = _format_stream_text(*values, sep=sep, end=end)
     try:
         stream.write(text)
     except UnicodeEncodeError:
@@ -62,6 +101,7 @@ def _print_stream(
         stream.write(text.encode(enc, errors="replace").decode(enc))
     if flush:
         stream.flush()
+    _append_run_log(text)
 
 
 def diag(*values: Any, sep: str = " ", end: str = "\n", flush: bool = True) -> None:
@@ -74,15 +114,7 @@ def transcript(
     _print_stream(sys.stdout, *values, sep=sep, end=end, flush=flush)
 
 
-def log_timestamp(log_file_path: str, step_description: str) -> None:
-    """Log a timestamped step description to the specified log file and emit via `diag`.
-
-    This helper centralizes the small pattern used by the CLI for simple run timing.
-    """
+def log_timestamp(step_description: str) -> None:
+    """Log a timestamped step description to the active run log and emit via `diag`."""
     current_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    try:
-        with open(log_file_path, "a") as log_file:
-            log_file.write(f"{current_time} - {step_description}\n")
-    except Exception:
-        pass
     diag(f"{current_time} - {step_description}")

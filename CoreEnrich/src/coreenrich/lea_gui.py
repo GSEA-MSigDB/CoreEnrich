@@ -1568,7 +1568,6 @@ class MainWindow(QMainWindow):
         self.analysis_process = None
         self.annotate_process = None
         self.annotate_temp_gmt_path = None
-        self.annotate_raw_output = ""
 
         self._model_cache_index: dict[str, list[Path]] | None = None
         self._ui_append_pending: dict[QTextEdit |
@@ -1577,7 +1576,6 @@ class MainWindow(QMainWindow):
         self._ui_append_timer.setSingleShot(True)
         self._ui_append_timer.timeout.connect(self._flush_ui_append_buffers)
         self._ui_append_chunk_chars = 32768
-        self._annotate_raw_output_cap = 500000
         self.token_cache_path = lea_paths.get_token_cache_path()
         self._tray_icon = None
 
@@ -2971,26 +2969,14 @@ class MainWindow(QMainWindow):
             return path
         return self._create_temp_gmt_from_input()
 
-    def _append_annotate_stdout_chunk(self, text: str, *, capture: bool = True):
+    def _append_annotate_stdout_chunk(self, text: str):
         if not text:
             return
-        if capture:
-            self.annotate_raw_output += text
-            if len(self.annotate_raw_output) > self._annotate_raw_output_cap:
-                self.annotate_raw_output = self.annotate_raw_output[
-                    -self._annotate_raw_output_cap:
-                ]
         self._append_textedit_plain(self.analysis_output, text)
 
-    def _append_annotate_stderr_chunk(self, text: str, *, capture: bool = True):
+    def _append_annotate_stderr_chunk(self, text: str):
         if not text:
             return
-        if capture:
-            self.annotate_raw_output += text
-            if len(self.annotate_raw_output) > self._annotate_raw_output_cap:
-                self.annotate_raw_output = self.annotate_raw_output[
-                    -self._annotate_raw_output_cap:
-                ]
         self._append_app_log(text)
 
     def _drain_annotate_process_buffers(self):
@@ -3023,7 +3009,6 @@ class MainWindow(QMainWindow):
             return
 
         self.analysis_output.clear()
-        self.annotate_raw_output = ""
         self._append_app_log("Starting annotate run...\n")
         self._append_app_log(
             f"Input: {self.annotate_tab.input_description()}\n")
@@ -3136,35 +3121,8 @@ class MainWindow(QMainWindow):
                 self._append_app_log(
                     "Detected abnormal process termination. If using a local llama-cpp model, this commonly means "
                     "a backend/runtime mismatch. Try a hosted model first, then re-check local backend setup.\n"
+                    "Check run.log in the run output folder for captured diagnostics.\n"
                 )
-                if self.annotate_raw_output.strip():
-                    trimmed = self.annotate_raw_output
-                    if len(trimmed) >= self._annotate_raw_output_cap:
-                        trimmed = (
-                            "[output truncated to the most recent "
-                            f"{self._annotate_raw_output_cap:,} chars]\n" + trimmed
-                        )
-                    # Write the annotate stream to a timestamped log file instead
-                    # of duplicating it in the backend log (it's already visible
-                    # in the Live run output). Record the filepath in the backend log.
-                    try:
-                        logs_dir = lea_paths.get_annotate_logs_dir()
-                        logs_dir.mkdir(parents=True, exist_ok=True)
-                        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                        ms = int(time.time() * 1000) % 1000
-                        filename = f"annotate_{ts}_{ms:03d}.log"
-                        file_path = logs_dir / filename
-                        with open(file_path, "w", encoding="utf-8") as _lf:
-                            _lf.write(
-                                "----- Annotate process stream (copy for log) -----\n")
-                            _lf.write(trimmed)
-                            _lf.write("\n----- end -----\n")
-                        self._append_app_log(
-                            f"\nAnnotate process stream written to: {file_path}\n")
-                    except Exception as exc:
-                        self._append_app_log(
-                            f"\nFailed to write annotate process stream to log file: {exc}\n")
-                        pass
         self._cleanup_annotate_temp_file()
 
     def on_annotate_process_error(self, process_error):
