@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+import psutil
+from gguf import GGUFReader
+from gguf.constants import GGML_QUANT_SIZES
 from sklearn.cluster import KMeans
 from coreenrich.lea_io import diag
 from coreenrich.lea_paths import get_model_fit_cache_path
@@ -96,10 +99,9 @@ def clear_cached_fit_for_model(key: str) -> None:
 
 def _get_system_memory_bytes() -> Optional[int]:
     try:
-        import psutil
         vm = psutil.virtual_memory()
         return getattr(vm, "available", getattr(vm, "total", None))
-    except ImportError:
+    except Exception:
         return None
 
 
@@ -140,12 +142,6 @@ def _get_system_vram_bytes() -> Optional[int]:
 
 
 def _parse_model_metadata(model_path: str) -> tuple[dict, list[dict]]:
-    try:
-        from gguf import GGUFReader
-        from gguf.constants import GGML_QUANT_SIZES
-    except ImportError as e:
-        raise RuntimeError("The 'gguf' package is required.") from e
-
     reader = GGUFReader(model_path)
 
     def _get_val(key: str, default: int = 0) -> int:

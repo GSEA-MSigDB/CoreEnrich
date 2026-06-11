@@ -17,9 +17,18 @@ if (-not (Test-Path (Join-Path $RootDir "pyproject.toml"))) {
 }
 $VenvPath = Join-Path $RootDir ".venv-release"
 $SpecPath = Join-Path $ScriptDir "CoreEnrich.spec"
+$CleanScript = Join-Path $ScriptDir "clean_build_artifacts.py"
+
+function Invoke-BuildCleanup {
+    Write-Host "Cleaning build artifacts..."
+    & python $CleanScript --project-root $RootDir
+}
 
 Set-Location -Path $RootDir
 Write-Host "Project root: $RootDir"
+
+Write-Host "Removing leftover artifacts from previous builds..."
+& python $CleanScript --project-root $RootDir
 
 $HostPythonVersion = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
 if ([version]$HostPythonVersion -lt [version]"3.11") {
@@ -71,15 +80,18 @@ $env:LEA_BUNDLE_VULKAN = "1"
 $env:FORCE_CMAKE = "1"
 $env:CMAKE_ARGS = "-DGGML_VULKAN=ON -DGGML_METAL=OFF"
 
-Write-Host "Installing project + building llama-cpp-python from source (Vulkan SDK: $VulkanSdkDir)..."
-& $PythonBin -m pip install -U --no-cache-dir --no-binary llama-cpp-python ".[build]"
+try {
+    Write-Host "Installing project + building llama-cpp-python from source (Vulkan SDK: $VulkanSdkDir)..."
+    & $PythonBin -m pip install -U --no-cache-dir --no-binary llama-cpp-python ".[build]"
 
-$BuildDir = Join-Path $RootDir "build"
-$DistDir = Join-Path $RootDir "dist"
-if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
-if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
+    $DistDir = Join-Path $RootDir "dist"
+    if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
 
-Write-Host "Running PyInstaller..."
-& $PythonBin -m PyInstaller --noconfirm --clean $SpecPath
+    Write-Host "Running PyInstaller..."
+    & $PythonBin -m PyInstaller --noconfirm --clean $SpecPath
 
-Write-Host "Windows release build complete. venv=$VenvPath"
+    Write-Host "Windows release build complete. Output: $DistDir"
+}
+finally {
+    Invoke-BuildCleanup
+}

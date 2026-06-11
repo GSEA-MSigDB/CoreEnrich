@@ -67,7 +67,7 @@ from PySide6.QtWidgets import (
 
 from coreenrich.version import __version__ as COREENRICH_VERSION
 
-# QTextBrowser-only results viewer (no QtWebEngine/Chromium in release builds).
+# QTextBrowser-only results viewer (no QtWebEngine/Chromium, too much app bloat).
 _QWEB_RESULT_VIEW: type | None = None
 _ReportQWebPage = None
 
@@ -158,8 +158,6 @@ class ModelDownloadThread(QThread):
 
     finished_ok = Signal(str, str)
     finished_err = Signal(str, str)
-    # overall_done, overall_total, part_done, part_total, phase label
-    # Use object for numeric args to avoid C int (4-byte) overflow on large files
     progress = Signal(object, object, object, object, str)
 
     def __init__(
@@ -179,7 +177,6 @@ class ModelDownloadThread(QThread):
 
     def run(self):
         try:
-            # Windowed app builds can have sys.stderr/sys.stdout=None; disable Hugging Face console tqdm.
             os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
             from huggingface_hub import (
                 get_hf_file_metadata,
@@ -307,10 +304,13 @@ class HfListRepoFilesThread(QThread):
             self.finished_err.emit(str(exc))
 
 
+_REPORT_VIEWER_BASE_PT = 10  # ~14px; use pt (not CSS px) so QTextBrowser zoomIn scales body text
+
+
 _REPORT_VIEWER_STYLES = """
 <style>
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.55; color: #1a1a1a; background: #eef1f4; margin: 0; padding: 16px 20px 40px; font-size: 14px; }
+  line-height: 1.55; color: #1a1a1a; background: #eef1f4; margin: 0; padding: 16px 20px 40px; }
 .wrap { max-width: 960px; margin: 0 auto; }
 h1 { font-size: 1.4rem; font-weight: 650; margin: 0 0 8px; color: #0d47a1; }
 h2 { font-size: 1.18rem; margin: 22px 0 10px; padding-bottom: 6px; border-bottom: 2px solid #1976d2; color: #1565c0; }
@@ -562,13 +562,14 @@ def _result_view_empty_html(message: str) -> str:
     t = html_module.escape(message)
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        "<style>body{font:14px -apple-system,Segoe UI,Roboto,sans-serif;}"
+        "<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;}"
         "body{line-height:1.55;background:#eef1f4;margin:0;padding:20px 24px 40px;color:#607d8b;}"
         f"</style></head><body><p>{t}</p></body></html>"
     )
 
 
 _RESULT_VIEW_EMPTY_PROP = "lea_rv_empty"
+_RESULT_VIEW_ZOOM_PROP = "lea_rv_zoom_steps"
 _RESULT_VIEW_ABOUT_BLANK = QUrl("about:blank")
 
 
@@ -580,6 +581,12 @@ def _result_plain_text_document(text: str) -> str:
         + html_module.escape(text)
         + "</pre></div></body></html>"
     )
+
+
+def _configure_result_text_browser(browser: QTextBrowser) -> None:
+    font = browser.font()
+    font.setPointSize(_REPORT_VIEWER_BASE_PT)
+    browser.setFont(font)
 
 
 def _set_result_widget_empty_state(widget, is_empty: bool) -> None:
@@ -658,12 +665,16 @@ class ResultsViewer(QWidget):
     """Holds a tab for each open result; new analyses open a new tab."""
 
     _EMPTY_TAB_PLACEHOLDER_TEXT = (
-        "No result in this tab yet. Run an analysis, use Load, or use Browse; "
+        "No results loaded. Run an analysis, or Browse Results File(s) to load a previous result; "
         "each completed run opens a new tab automatically."
     )
+    _ZOOM_MIN = 50
+    _ZOOM_MAX = 200
+    _ZOOM_STEP = 10
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._zoom_pct = 100
         self._layout = QVBoxLayout(self)
         self._tab_widget = QTabWidget(self)
         self._tab_widget.setTabsClosable(True)
@@ -671,10 +682,83 @@ class ResultsViewer(QWidget):
         self._tab_widget.setDocumentMode(True)
         self._tab_widget.tabCloseRequested.connect(
             self._on_tab_close_requested)
+        self._tab_widget.currentChanged.connect(self._on_tab_changed)
         self._next_tab_id = 1
         self._placeholder_tab_index: int | None = None
-        self._layout.addWidget(self._tab_widget)
+        self._layout.addWidget(self._tab_widget, 1)
+
+        zoom_row = QHBoxLayout()
+        zoom_row.setContentsMargins(4, 4, 8, 4)
+        zoom_row.addStretch()
+        zoom_row.addWidget(QLabel("Font Size:", self))
+        self._zoom_down_btn = QPushButton("-", self)
+        self._zoom_down_btn.setFixedSize(28, 24)
+        self._zoom_down_btn.setToolTip("Decrease font size")
+        self._zoom_down_btn.clicked.connect(self._zoom_out)
+        zoom_row.addWidget(self._zoom_down_btn)
+        self._zoom_pct_label = QLabel("100%", self)
+        self._zoom_pct_label.setMinimumWidth(44)
+        self._zoom_pct_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        zoom_row.addWidget(self._zoom_pct_label)
+        self._zoom_up_btn = QPushButton("+", self)
+        self._zoom_up_btn.setFixedSize(28, 24)
+        self._zoom_up_btn.setToolTip("Increase font size")
+        self._zoom_up_btn.clicked.connect(self._zoom_in)
+        zoom_row.addWidget(self._zoom_up_btn)
+        self._layout.addLayout(zoom_row)
+        self._refresh_zoom_controls()
+
         self._add_placeholder_tab(mak_current=True)
+
+    def _refresh_zoom_controls(self) -> None:
+        self._zoom_pct_label.setText(f"{self._zoom_pct}%")
+        self._zoom_down_btn.setEnabled(self._zoom_pct > self._ZOOM_MIN)
+        self._zoom_up_btn.setEnabled(self._zoom_pct < self._ZOOM_MAX)
+
+    @staticmethod
+    def _browser_zoom_steps(widget) -> int:
+        stored = widget.property(_RESULT_VIEW_ZOOM_PROP)
+        return 0 if stored is None else int(stored)
+
+    def _zoom_steps_for_pct(self, pct: int) -> int:
+        return (pct - 100) // self._ZOOM_STEP
+
+    def _sync_browser_zoom(self, widget) -> None:
+        if widget is None:
+            return
+        target_steps = self._zoom_steps_for_pct(self._zoom_pct)
+        current_steps = self._browser_zoom_steps(widget)
+        if current_steps == target_steps:
+            return
+        diff = target_steps - current_steps
+        if _QWEB_RESULT_VIEW and isinstance(widget, _QWEB_RESULT_VIEW):
+            widget.setZoomFactor(self._zoom_pct / 100.0)
+        elif isinstance(widget, QTextBrowser):
+            if diff > 0:
+                widget.zoomIn(diff)
+            else:
+                widget.zoomOut(-diff)
+        widget.setProperty(_RESULT_VIEW_ZOOM_PROP, target_steps)
+
+    def _apply_zoom_all_tabs(self) -> None:
+        for i in range(self._tab_widget.count()):
+            self._sync_browser_zoom(self._tab_widget.widget(i))
+        self._refresh_zoom_controls()
+
+    def _zoom_in(self) -> None:
+        if self._zoom_pct >= self._ZOOM_MAX:
+            return
+        self._zoom_pct = min(self._ZOOM_MAX, self._zoom_pct + self._ZOOM_STEP)
+        self._apply_zoom_all_tabs()
+
+    def _zoom_out(self) -> None:
+        if self._zoom_pct <= self._ZOOM_MIN:
+            return
+        self._zoom_pct = max(self._ZOOM_MIN, self._zoom_pct - self._ZOOM_STEP)
+        self._apply_zoom_all_tabs()
+
+    def _on_tab_changed(self, _index: int) -> None:
+        self._sync_browser_zoom(self._tab_widget.currentWidget())
 
     @staticmethod
     def _result_view_shows_empty_placeholder(w) -> bool:
@@ -697,6 +781,7 @@ class ResultsViewer(QWidget):
         if _QWEB_RESULT_VIEW and _ReportQWebPage:
             wv = _QWEB_RESULT_VIEW(self)
             wv.setPage(_ReportQWebPage(wv))
+            wv.setProperty(_RESULT_VIEW_ZOOM_PROP, 0)
             _set_result_widget_html(
                 wv, _result_view_empty_html("No file loaded in this tab.")
             )
@@ -706,6 +791,8 @@ class ResultsViewer(QWidget):
         br.setReadOnly(True)
         br.setOpenExternalLinks(True)
         br.setPlaceholderText("No file loaded in this tab.")
+        _configure_result_text_browser(br)
+        br.setProperty(_RESULT_VIEW_ZOOM_PROP, 0)
         _set_result_widget_empty_state(br, True)
         return br
 
@@ -719,9 +806,6 @@ class ResultsViewer(QWidget):
         return "Result 1"
 
     def _on_tab_close_requested(self, index: int):
-        # One tab: clear in place (avoids remove+add + duplicate tabCloseRequested on some systems).
-        # Do not use _default_tab_label() here — that would make Result 2, 3, … on each manual close
-        # of the blank default tab.
         if self._tab_widget.count() == 1:
             w = self._tab_widget.widget(0)
             if (_QWEB_RESULT_VIEW and isinstance(w, _QWEB_RESULT_VIEW)) or isinstance(w, QTextBrowser):
@@ -752,6 +836,7 @@ class ResultsViewer(QWidget):
             label = self._default_tab_label()
         idx = self._tab_widget.addTab(browser, label)
         self._placeholder_tab_index = idx
+        self._sync_browser_zoom(browser)
         if mak_current:
             self._tab_widget.setCurrentIndex(idx)
         return idx
@@ -789,6 +874,7 @@ class ResultsViewer(QWidget):
             w = self._tab_widget.widget(idx)
             if self._result_view_shows_empty_placeholder(w):
                 _load_path_into_result_view(w, path)
+                self._sync_browser_zoom(w)
                 self._tab_widget.setTabText(
                     idx, self._uniquify_tab_title(self._tab_widget, tab_base)
                 )
@@ -801,6 +887,7 @@ class ResultsViewer(QWidget):
         _load_path_into_result_view(browser, path)
         tab_title = self._uniquify_tab_title(self._tab_widget, tab_base)
         idx = self._tab_widget.addTab(browser, tab_title)
+        self._sync_browser_zoom(browser)
         if make_current:
             self._tab_widget.setCurrentIndex(idx)
         return idx
@@ -2627,7 +2714,10 @@ class MainWindow(QMainWindow):
 
     def browse_results(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Results File", "", "Results (*.json *.html)"
+            self,
+            "Select Results File",
+            str(lea_paths.app_writable_root()),
+            "Results (*.json *.html)",
         )
         if path:
             self.results_tab.results_file.setText(path)

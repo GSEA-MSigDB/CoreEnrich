@@ -26,7 +26,14 @@ cd "${ROOT}"
 VENV="${ROOT}/.venv-release"
 DOWNLOADS="${ROOT}/.build-tools/downloads"
 SPEC="${SCRIPT_DIR}/CoreEnrich.spec"
+CLEAN="${SCRIPT_DIR}/clean_build_artifacts.py"
 PY_X86="${DOWNLOADS}/py_x86/python/bin/python3"
+
+cleanup_build_artifacts() {
+  echo "Cleaning build artifacts..."
+  python3 "${CLEAN}" --project-root "${ROOT}"
+}
+trap cleanup_build_artifacts EXIT
 
 install_universal2_python() {
   local base="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_RELEASE}"
@@ -290,6 +297,9 @@ PYEOF
 
 echo "Project root: ${ROOT}"
 
+echo "Removing leftover artifacts from previous builds..."
+python3 "${CLEAN}" --project-root "${ROOT}"
+
 install_universal2_python
 
 PY="${VENV}/bin/python3"
@@ -306,7 +316,7 @@ install_universal2_wheels "${PY}"
 
 DIST="${ROOT}/dist"
 WORK="${ROOT}/build"
-rm -rf "${WORK}" "${DIST}"
+rm -rf "${DIST}"
 
 echo "Running PyInstaller (dist=${DIST})..."
 "${PY}" -m PyInstaller --noconfirm --clean \
@@ -328,4 +338,4 @@ else
   ls -la "${DIST}" 2>/dev/null || true
   exit 1
 fi
-echo "  venv: ${VENV}"
+echo "  Output: ${DIST}"

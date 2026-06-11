@@ -15,16 +15,27 @@ from typing import List, Tuple
 
 try:
     from PyInstaller.utils.hooks import (
+        collect_all,
         collect_data_files,
         collect_dynamic_libs,
         collect_submodules,
         copy_metadata,
     )
 except Exception:
+    collect_all = None
     collect_data_files = None
     collect_dynamic_libs = None
     collect_submodules = None
     copy_metadata = None
+
+_LAZY_COLLECT_ALL_PACKAGES = (
+    "certifi",
+    "gguf",
+    "huggingface_hub",
+    "jinja2",
+    "markdown2",
+    "tiktoken",
+)
 
 
 def _skip_noise_submodules(name: str) -> bool:
@@ -296,6 +307,36 @@ def _collect_package_runtime(
     return d, b, h
 
 
+def _deferred_third_party_hiddenimports(spec_dir: Path, internals_dir: Path) -> List[str]:
+    """AST scan for imports."""
+    try:
+        from guarded_imports import runtime_scan_targets, third_party_deferred_imports
+    except Exception as exc:
+        print(f"WARNING: guarded_imports unavailable: {exc}")
+        return []
+
+    return sorted(third_party_deferred_imports(runtime_scan_targets(spec_dir, internals_dir)))
+
+
+def _collect_lazy_packages() -> Tuple[List, List, List]:
+    """collect_all() for packages with deferred imports and/or data files."""
+    datas: List = []
+    binaries: List = []
+    hiddenimports: List[str] = []
+    if collect_all is None:
+        return datas, binaries, hiddenimports
+
+    for pkg in _LAZY_COLLECT_ALL_PACKAGES:
+        try:
+            d, b, h = collect_all(pkg, filter_submodules=_skip_noise_submodules)
+            datas += d
+            binaries += b
+            hiddenimports += h
+        except Exception as exc:
+            print(f"WARNING: collect_all({pkg!r}) failed: {exc}")
+    return datas, binaries, hiddenimports
+
+
 def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Path) -> Tuple[List, List, List]:
     datas: List = []
     binaries: List = []
@@ -305,14 +346,9 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         binaries += _vulkan_rt
     datas += _bundle_macos_vulkan_icd_datas()
 
+    # coreenrich submodules: hook-coreenrich.py
     hiddenimports = [
-        "coreenrich.lera_lm",
-        "coreenrich.lea_lm",
-        "coreenrich.lea_paths",
-        "coreenrich.lea_io",
-        "coreenrich.llama_env",
-        "coreenrich.gguf_utils",
-        "coreenrich.response_utils",
+        "coreenrich",
         "matplotlib.backends.backend_agg",
         "PySide6.QtCore",
         "PySide6.QtGui",
@@ -333,9 +369,13 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         "_ctypes",
     ]
 
+    _ld, _lb, _lh = _collect_lazy_packages()
+    datas += _ld
+    binaries += _lb
+    hiddenimports += _lh
+
     for pkg, submods in (
         ("PySide6", False),
-        ("huggingface_hub", False),
         ("hf_xet", False),
         ("openai", False),
     ):
@@ -355,6 +395,8 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         hiddenimports.append("Metal")
     else:
         hiddenimports.append("vulkan")
+
+    hiddenimports += _deferred_third_party_hiddenimports(spec_dir, internals_dir)
 
     hiddenimports = sorted(set(hiddenimports))
 
