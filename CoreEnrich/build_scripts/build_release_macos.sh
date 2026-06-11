@@ -9,8 +9,8 @@ PYTHON_MM="3.11"
 
 # Metal wheels: arm64 only (https://abetlen.github.io/llama-cpp-python/whl/metal/llama-cpp-python/)
 LLAMA_METAL_INDEX="https://abetlen.github.io/llama-cpp-python/whl/metal"
-PLATFORMS_X86="macosx_10_9_x86_64 macosx_10_10_x86_64 macosx_11_0_x86_64"
-PLATFORMS_ARM="macosx_11_0_arm64 macosx_12_0_arm64"
+PLATFORMS_X86="macosx_12_0_x86_64"
+PLATFORMS_ARM="macosx_12_0_arm64"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="${SCRIPT_DIR}"
@@ -118,179 +118,15 @@ PYEOF
 
 install_universal2_wheels() {
   local py="${1}"
-  "${py}" - <<PYEOF
-import os, re, shutil, subprocess, sys
-from pathlib import Path
-
-root = Path("${ROOT}")
-downloads = Path("${DOWNLOADS}")
-venvp = Path("${py}")
-w_x86 = downloads / "w_x86"
-w_arm = downloads / "w_arm"
-w_fat = downloads / "w_fat"
-metal_index = "${LLAMA_METAL_INDEX}"
-platforms_x86 = "${PLATFORMS_X86}".split()
-platforms_arm = "${PLATFORMS_ARM}".split()
-
-for d in (w_x86, w_arm, w_fat):
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
-
-wheel_deps = []
-llama_spec = None
-in_deps = False
-with (root / "pyproject.toml").open(encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.strip()
-        if line.startswith("dependencies = ["):
-            in_deps = True
-            continue
-        if not in_deps:
-            continue
-        if line.startswith("]"):
-            break
-        if not line or line.startswith("#"):
-            continue
-        line = line.split("#", 1)[0].strip().rstrip(",")
-        match = re.search(r'"([^"]+)"', line)
-        if not match:
-            continue
-        spec = match.group(1)
-        base = spec.split("[")[0].strip().lower()
-        if base.startswith("llama-cpp-python"):
-            llama_spec = spec
-            continue
-        wheel_deps.append(spec)
-
-reqs = downloads / "wheel_requirements.txt"
-reqs_binary = downloads / "wheel_requirements_binary.txt"
-reqs.write_text("\n".join(wheel_deps) + "\n")
-reqs_binary.write_text("\n".join(wheel_deps) + "\n")
-
-common = ["--only-binary=:all:", "--no-cache-dir", "--constraint", str(reqs)]
-px = [arg for p in platforms_x86 for arg in ("--platform", p)]
-pa = [arg for p in platforms_arm for arg in ("--platform", p)]
-
-subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs_binary)] + common + ["-d", str(w_x86)] + px, check=True)
-subprocess.run([str(venvp), "-m", "pip", "download", "-r", str(reqs_binary)] + common + ["-d", str(w_arm)] + pa, check=True)
-
-if not llama_spec:
-    print("ERROR: llama-cpp-python dependency not found in pyproject.toml", file=sys.stderr)
-    sys.exit(1)
-
-print(f"Downloading llama-cpp-python arm64 Metal wheel ({llama_spec})...")
-llama_arm_cmd = (
-    [str(venvp), "-m", "pip", "download", "--no-deps"]
-    + common
-    + ["--extra-index-url", metal_index, "-d", str(w_arm)]
-    + pa
-    + [llama_spec]
-)
-if subprocess.run(llama_arm_cmd).returncode:
-    print("ERROR: No arm64 Metal wheel for llama-cpp-python.", file=sys.stderr)
-    print(f"  Spec: {llama_spec}", file=sys.stderr)
-    print(f"  Index: {metal_index}", file=sys.stderr)
-    sys.exit(1)
-
-py_x86 = Path("${PY_X86}")
-sdkroot = "${SDKROOT}"
-if not py_x86.exists():
-    print(f"ERROR: x86_64 Python not found at {py_x86}", file=sys.stderr)
-    sys.exit(1)
-if subprocess.run([str(py_x86), "-c", "pass"]).returncode:
-    print("ERROR: Cannot run x86_64 Python (required to build llama-cpp-python for Intel Macs).", file=sys.stderr)
-    print("  Run this build on an Intel Mac or install Rosetta on Apple Silicon.", file=sys.stderr)
-    sys.exit(1)
-
-print(f"Building llama-cpp-python x86_64 wheel from source ({llama_spec})...")
-llama_build_env = os.environ.copy()
-llama_build_env["FORCE_CMAKE"] = "1"
-llama_build_env["CMAKE_ARGS"] = f"-DCMAKE_OSX_SYSROOT={sdkroot} -DGGML_METAL=ON -DGGML_NATIVE=OFF"
-subprocess.run(
-    [
-        str(py_x86), "-m", "pip", "wheel",
-        "--no-deps", "--no-cache-dir", "--no-binary", "llama-cpp-python",
-        "-w", str(w_x86), llama_spec,
-    ],
-    env=llama_build_env,
-    check=True,
-)
-
-def find_wheels(directory, pkg_name):
-    target = pkg_name.lower().replace("_", "-")
-    return sorted(
-        whl for whl in directory.glob("*.whl")
-        if whl.name.split("-")[0].lower().replace("_", "-") == target
-    )
-
-def merge_wheel_pair(xw, aw):
-    pkg, ver = xw.name.split("-")[:2]
-    if aw.name.split("-")[:2] != [pkg, ver]:
-        raise SystemExit(f"Version mismatch: {xw.name} vs {aw.name}")
-    if "universal2" in xw.name or "universal2" in aw.name or xw.name == aw.name:
-        shutil.copy(aw if "universal2" in aw.name else xw, w_fat)
-        return
-    subprocess.run(
-        [str(venvp), "-m", "delocate.cmd.delocate_merge", str(xw), str(aw), "-w", str(w_fat)],
-        check=True,
-    )
-
-for xw in w_x86.glob("*.whl"):
-    if xw.name.startswith("llama_cpp_python-"):
-        continue
-    if "none-any.whl" in xw.name or "universal2" in xw.name:
-        shutil.copy(xw, w_fat)
-        continue
-    pkg, ver = xw.name.split("-")[:2]
-    pkg_key = pkg.lower().replace("_", "-")
-    arm_matches = [
-        aw for aw in w_arm.glob("*.whl")
-        if aw.name.split("-")[0].lower().replace("_", "-") == pkg_key
-        and aw.name.split("-")[1] == ver
-    ]
-    if not arm_matches:
-        print(
-            f"ERROR: No matching arm64 wheel for {xw.name}; "
-            "refusing to install a single-arch dependency into the universal build.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    merge_wheel_pair(xw, arm_matches[0])
-
-llama_x86 = sorted(w for w in w_x86.glob("llama_cpp_python-*.whl") if "none-any" not in w.name)
-llama_arm = sorted(w for w in w_arm.glob("llama_cpp_python-*.whl") if "none-any" not in w.name)
-if not llama_x86 or not llama_arm:
-    print("ERROR: llama-cpp-python x86_64/arm64 wheels missing.", file=sys.stderr)
-    sys.exit(1)
-print(f"Merging llama-cpp-python: {llama_x86[0].name} + {llama_arm[0].name}")
-merge_wheel_pair(llama_x86[0], llama_arm[0])
-
-def wheel_pkg(name):
-    return name.split("-")[0].lower().replace("_", "-")
-
-by_pkg = {}
-for whl in sorted(w_fat.glob("*.whl"), key=lambda p: p.name):
-    pkg = wheel_pkg(whl.name)
-    ver = whl.name.split("-")[1]
-    prev = by_pkg.get(pkg)
-    if prev and prev[1] != ver:
-        print(
-            f"ERROR: Conflicting wheels for {pkg}: {prev[0].name} vs {whl.name}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    by_pkg[pkg] = (whl, ver)
-
-whls = [entry[0] for entry in by_pkg.values()]
-if not whls:
-    print("ERROR: No wheels to install.", file=sys.stderr)
-    sys.exit(1)
-
-subprocess.run(
-    [str(venvp), "-m", "pip", "install", "--no-deps", "--force-reinstall", *[str(w) for w in whls]],
-    check=True,
-)
-PYEOF
+  "${py}" "${SCRIPT_DIR}/universal2_wheels.py" \
+    --project-root "${ROOT}" \
+    --venv-python "${py}" \
+    --x86-python "${PY_X86}" \
+    --downloads "${DOWNLOADS}" \
+    --sdkroot "${SDKROOT}" \
+    --llama-metal-index "${LLAMA_METAL_INDEX}" \
+    --platforms-x86 ${PLATFORMS_X86} \
+    --platforms-arm ${PLATFORMS_ARM}
 }
 
 # --- main ---

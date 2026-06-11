@@ -49,6 +49,7 @@ def clean_build_artifacts(
     for rel in (
         "build",
         ".venv-release",
+        ".build-tools",
         "build_scripts/.generated",
     ):
         if _rm_path(project_root / rel, dry_run=dry_run):
