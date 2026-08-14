@@ -6,13 +6,18 @@ import os
 from coreenrich.lea_paths import get_output_dir
 _OUT_DIR = str(get_output_dir('lera'))
 import shutil
-import xml.etree.ElementTree as ET
 
 import matplotlib
 matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from coreenrich.gsea_parse import (
+    count_by_nes_sign,
+    filter_gsea_results,
+    find_edb_and_rnk,
+    parse_edb_file,
+)
 from coreenrich.lea_io import diag
 from coreenrich.utils import (
     clean_and_prepare_data_kmeans,
@@ -73,17 +78,7 @@ def main(params):
         diag(f"Error: {e}")
         return
 
-    edb_file = ""
-    rnk_file = ""
-    for root, _, files in os.walk(gsea_work_dir):
-        for file in files:
-            if file == "results.edb":
-                edb_file = os.path.join(root, file)
-            elif file.endswith(".rnk") and "edb" in root:
-                rnk_file = os.path.join(root, file)
-
-        if edb_file and rnk_file:
-            break
+    edb_file, rnk_file = find_edb_and_rnk(gsea_work_dir)
 
     if not edb_file:
         if remove_gsea_workdir:
@@ -102,55 +97,22 @@ def main(params):
     out_dir = getattr(params, "output_dir", None) or _OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
 
-    tree = ET.parse(edb_file)
-    root = tree.getroot()
-
-    geneset_list = []
-    nes_list = []
-    np_list = []
-    fdr_list = []
-    hit_indices_list = []
-    rank_at_es_list = []
-    rank_score_at_es_list = []
-
-    for dtg in root.findall(".//DTG"):
-        geneset_list.append(dtg.get("GENESET"))
-        nes_list.append(dtg.get("NES"))
-        np_list.append(dtg.get("NP"))
-        fdr_list.append(dtg.get("FDR"))
-        hit_indices_list.append(dtg.get("HIT_INDICES"))
-        rank_at_es_list.append(dtg.get("RANK_AT_ES"))
-        rank_score_at_es_list.append(dtg.get("RANK_SCORE_AT_ES"))
-
-
-    gsea_results = pd.DataFrame(
-        {
-            "GENESET": geneset_list,
-            "NES": nes_list,
-            "NP": np_list,
-            "FDR": fdr_list,
-            "HIT_INDICES": hit_indices_list,
-            "RANK_AT_ES": rank_at_es_list,
-            "RANK_SCORE_AT_ES": rank_score_at_es_list,
-        }
+    gsea_results = parse_edb_file(edb_file)
+    gsea_results_filtered = filter_gsea_results(
+        gsea_results,
+        params.pval,
+        params.fdr,
+        nes_mode=getattr(params, "nes_mode", "percentile"),
+        nes=params.nes,
+        nes_percentile=getattr(params, "nes_percentile", 15),
     )
 
-    gsea_results["GENESET"] = gsea_results["GENESET"].str.split("#").str[1]
-    gsea_results.set_index("GENESET", inplace=True)
-    gsea_results["NES"] = gsea_results["NES"].astype(float)
-    gsea_results["NP"] = gsea_results["NP"].astype(float)
-    gsea_results["FDR"] = gsea_results["FDR"].astype(float)
-    gsea_results["RANK_AT_ES"] = gsea_results["RANK_AT_ES"].astype(float)
-    gsea_results["RANK_AT_ES"] = gsea_results["RANK_AT_ES"].astype(int)
-    gsea_results["RANK_SCORE_AT_ES"] = gsea_results["RANK_SCORE_AT_ES"].astype(float)
-
-    gsea_results_filtered = gsea_results[
-        (abs(gsea_results["NES"]) >= params.nes)
-        & (gsea_results["NP"] <= params.pval)
-        & (gsea_results["FDR"] <= params.fdr)
-    ]
-
     passing_sets = gsea_results_filtered.index.tolist()
+    pos_n, neg_n = count_by_nes_sign(gsea_results_filtered)
+    diag(
+        f"{len(passing_sets)} gene sets passed filters "
+        f"(+NES {pos_n}, -NES {neg_n})"
+    )
 
     data_rnk = pd.read_csv(rnk_file, sep="\t", header=None, names=["Gene", "Rank"])
 

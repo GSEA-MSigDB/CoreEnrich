@@ -1118,6 +1118,19 @@ def main() -> None:
     # parser.add_argument('--msigdb_json', type=float,
     #                     default=0.5, help='JSON file of MSigDB gene sets')
     parser.add_argument(
+        "--nes_mode",
+        type=str,
+        default=option_specs.NES_FILTER_MODE_SPEC.parser_default,
+        choices=list(option_specs.NES_FILTER_MODE_SPEC.choices),
+        help=option_specs.NES_FILTER_MODE_SPEC.help,
+    )
+    parser.add_argument(
+        "--nes_percentile",
+        type=float,
+        default=option_specs.NES_PERCENTILE_SPEC.parser_default,
+        help=option_specs.NES_PERCENTILE_SPEC.help,
+    )
+    parser.add_argument(
         "--nes",
         type=float,
         default=option_specs.NES_SPEC.parser_default,

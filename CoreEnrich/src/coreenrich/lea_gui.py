@@ -19,6 +19,11 @@ from coreenrich.gguf_utils import (
     model_has_cache_artifacts,
     remove_cached_model_artifacts,
 )
+from coreenrich.gsea_parse import (
+    count_by_nes_sign,
+    filter_gsea_results,
+    load_gsea_results_table,
+)
 from PySide6.QtCore import (
     QByteArray,
     QProcess,
@@ -151,6 +156,25 @@ def _sanitize_backend_log_text(s: str) -> str:
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = s.translate(_BACKEND_LOG_TEXT_SUBS)
     return s
+
+
+class GseaLoadThread(QThread):
+    """Load a GSEA results.edb table off the UI thread."""
+
+    finished_ok = Signal(object, str)
+    finished_err = Signal(str, str)
+
+    def __init__(self, zip_or_dir: str):
+        super().__init__()
+        self.zip_or_dir = zip_or_dir
+
+    def run(self):
+        path = self.zip_or_dir
+        try:
+            df = load_gsea_results_table(path)
+            self.finished_ok.emit(df, path)
+        except Exception as e:
+            self.finished_err.emit(str(e), path)
 
 
 class ModelDownloadThread(QThread):
@@ -894,8 +918,25 @@ class ResultsViewer(QWidget):
 
 
 class CoreEnrichTab(QWidget):
+    _FILTER_PREVIEW_EMPTY = (
+        "Select a GSEA results ZIP or folder to preview set counts."
+    )
+
     def __init__(self, controller, parent=None):
         super().__init__(parent)
+        self._gsea_results_df = None
+        self._gsea_load_path = ""
+        self._gsea_load_thread: GseaLoadThread | None = None
+        self._gsea_load_generation = 0
+        self._filter_preview_timer = QTimer(self)
+        self._filter_preview_timer.setSingleShot(True)
+        self._filter_preview_timer.setInterval(150)
+        self._filter_preview_timer.timeout.connect(self._update_filter_preview)
+        self._path_load_timer = QTimer(self)
+        self._path_load_timer.setSingleShot(True)
+        self._path_load_timer.setInterval(400)
+        self._path_load_timer.timeout.connect(self._load_gsea_results_for_path)
+
         param_layout = QVBoxLayout(self)
         param_layout.setContentsMargins(8, 8, 8, 8)
         param_layout.setSpacing(12)
@@ -915,6 +956,8 @@ class CoreEnrichTab(QWidget):
             self._zip_picker_row,
             option_specs.ZIP_INPUT_HELP,
         )
+        self.zip_path.textChanged.connect(self._on_zip_path_changed)
+        self.zip_path.editingFinished.connect(self._load_gsea_results_for_path)
 
         self.gct_path = QLineEdit(self)
         self._gct_picker_row = MainWindow._make_picker_row(
@@ -956,6 +999,30 @@ class CoreEnrichTab(QWidget):
             option_specs.GENEINFO_SPEC.help,
         )
 
+        self.nes_mode = QComboBox(self)
+        MainWindow._configure_choice_widget(
+            self.nes_mode, option_specs.NES_FILTER_MODE_SPEC
+        )
+        MainWindow._add_labeled_row(
+            self._core_analysis_form,
+            option_specs.NES_FILTER_MODE_SPEC.label,
+            self.nes_mode,
+            option_specs.NES_FILTER_MODE_SPEC.help,
+        )
+        self.nes_mode.currentTextChanged.connect(self._update_nes_filter_mode_state)
+        self.nes_mode.currentTextChanged.connect(self._schedule_filter_preview)
+
+        self.nes_percentile = QSpinBox(self)
+        MainWindow._configure_numeric_widget(
+            self.nes_percentile, option_specs.NES_PERCENTILE_SPEC
+        )
+        MainWindow._add_labeled_row(
+            self._core_analysis_form,
+            option_specs.NES_PERCENTILE_SPEC.label,
+            self.nes_percentile,
+            option_specs.NES_PERCENTILE_SPEC.help,
+        )
+
         self.nes = QDoubleSpinBox(self)
         MainWindow._configure_numeric_widget(self.nes, option_specs.NES_SPEC)
         MainWindow._add_labeled_row(
@@ -982,6 +1049,20 @@ class CoreEnrichTab(QWidget):
             self.fdr,
             option_specs.FDR_SPEC.help,
         )
+
+        self.filter_preview = QLabel(self._FILTER_PREVIEW_EMPTY, self)
+        self.filter_preview.setWordWrap(True)
+        MainWindow._add_widget_row(
+            self._core_analysis_form,
+            self.filter_preview,
+            option_specs.FILTER_PREVIEW_HELP,
+            accessible_name="Selected gene-set counts",
+        )
+        self.nes_percentile.valueChanged.connect(self._schedule_filter_preview)
+        self.nes.valueChanged.connect(self._schedule_filter_preview)
+        self.pval.valueChanged.connect(self._schedule_filter_preview)
+        self.fdr.valueChanged.connect(self._schedule_filter_preview)
+        self._update_nes_filter_mode_state()
 
         self.cluster_max = QSpinBox(self)
         MainWindow._configure_numeric_widget(
@@ -1141,12 +1222,135 @@ class CoreEnrichTab(QWidget):
     def current_method(self) -> str:
         return self.method.currentText()
 
+    def _update_nes_filter_mode_state(self, *_args) -> None:
+        use_percentile = self.nes_mode.currentText() == "percentile"
+        MainWindow._set_form_field_enabled(
+            self._core_analysis_form,
+            self.nes_percentile,
+            use_percentile,
+            disabled_reason="Disabled while NES filter mode is value.",
+        )
+        MainWindow._set_form_field_enabled(
+            self._core_analysis_form,
+            self.nes,
+            not use_percentile,
+            disabled_reason="Disabled while NES filter mode is percentile.",
+        )
+
+    def _on_zip_path_changed(self, _text: str = "") -> None:
+        path = self.zip_path.text().strip()
+        if path != self._gsea_load_path:
+            # Invalidate in-flight loads for the previous path.
+            self._gsea_load_generation += 1
+            self._gsea_results_df = None
+            self._gsea_load_path = ""
+            if path:
+                self.filter_preview.setText("Loading GSEA results…")
+            else:
+                self.filter_preview.setText(self._FILTER_PREVIEW_EMPTY)
+        self._path_load_timer.start()
+
+    def _schedule_filter_preview(self, *_args) -> None:
+        self._filter_preview_timer.start()
+
+    def _clear_gsea_cache(self, message: str | None = None) -> None:
+        self._gsea_results_df = None
+        self._gsea_load_path = ""
+        self.filter_preview.setText(
+            self._FILTER_PREVIEW_EMPTY if message is None else message
+        )
+
+    def _on_gsea_load_finished(self) -> None:
+        thread = self.sender()
+        if thread is self._gsea_load_thread:
+            self._gsea_load_thread = None
+        if thread is not None:
+            thread.deleteLater()
+
+    def _load_gsea_results_for_path(self) -> None:
+        self._path_load_timer.stop()
+        path = self.zip_path.text().strip()
+        if not path:
+            self._clear_gsea_cache()
+            return
+        if self._gsea_results_df is not None and self._gsea_load_path == path:
+            self._update_filter_preview()
+            return
+        if (
+            self._gsea_load_thread is not None
+            and self._gsea_load_thread.isRunning()
+            and self._gsea_load_thread.zip_or_dir == path
+        ):
+            return
+        if not os.path.exists(path):
+            self._clear_gsea_cache(
+                "GSEA path not found — choose a valid ZIP or folder."
+            )
+            return
+
+        self._gsea_load_generation += 1
+        generation = self._gsea_load_generation
+        self.filter_preview.setText("Loading GSEA results…")
+
+        thread = GseaLoadThread(path)
+        self._gsea_load_thread = thread
+
+        def _on_ok(df, loaded_path: str, gen: int = generation) -> None:
+            if gen != self._gsea_load_generation:
+                return
+            if self.zip_path.text().strip() != loaded_path:
+                return
+            self._gsea_results_df = df
+            self._gsea_load_path = loaded_path
+            self._update_filter_preview()
+
+        def _on_err(message: str, loaded_path: str, gen: int = generation) -> None:
+            if gen != self._gsea_load_generation:
+                return
+            if self.zip_path.text().strip() != loaded_path:
+                return
+            self._clear_gsea_cache(f"Could not load GSEA results: {message}")
+
+        thread.finished_ok.connect(_on_ok)
+        thread.finished_err.connect(_on_err)
+        thread.finished.connect(self._on_gsea_load_finished)
+        thread.start()
+
+    def _update_filter_preview(self) -> None:
+        df = self._gsea_results_df
+        if df is None:
+            if not self.zip_path.text().strip():
+                self._clear_gsea_cache()
+            return
+
+        filtered = filter_gsea_results(
+            df,
+            self.pval.value(),
+            self.fdr.value(),
+            nes_mode=self.nes_mode.currentText(),
+            nes=self.nes.value(),
+            nes_percentile=self.nes_percentile.value(),
+        )
+        pos_n, neg_n = count_by_nes_sign(filtered)
+        total = pos_n + neg_n
+        if total == 0:
+            self.filter_preview.setText(
+                "Selected sets: +0 / -0 (total 0) — no gene sets pass "
+                "the current thresholds."
+            )
+        else:
+            self.filter_preview.setText(
+                f"Selected sets: +{pos_n} / -{neg_n} (total {total})"
+            )
+
     def build_cli_args(self) -> list[str]:
         cli_args: list[str] = []
         if self.zip_path.text():
             cli_args += ["--zip", self.zip_path.text()]
         if self.gct_path.text():
             cli_args += ["--gct", self.gct_path.text()]
+        cli_args += ["--nes_mode", self.nes_mode.currentText()]
+        cli_args += ["--nes_percentile", str(self.nes_percentile.value())]
         cli_args += ["--nes", str(self.nes.value())]
         cli_args += ["--pval", str(self.pval.value())]
         cli_args += ["--fdr", str(self.fdr.value())]
@@ -2698,12 +2902,14 @@ class MainWindow(QMainWindow):
         )
         if file_path:
             self.coreenrich_tab.zip_path.setText(file_path)
+            self.coreenrich_tab._load_gsea_results_for_path()
             return
         folder_path = QFileDialog.getExistingDirectory(
             self, "Select GSEA output directory (extracted or folder)", ""
         )
         if folder_path:
             self.coreenrich_tab.zip_path.setText(folder_path)
+            self.coreenrich_tab._load_gsea_results_for_path()
 
     def browse_gct(self):
         path, _ = QFileDialog.getOpenFileName(

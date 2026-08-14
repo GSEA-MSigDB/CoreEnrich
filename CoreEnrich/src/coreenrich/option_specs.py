@@ -99,13 +99,45 @@ MODEL_COMPUTE_SPEC = ChoiceOptionSpec(
 
 MODEL_DEFAULT = "phi4"
 
+NES_FILTER_MODE_SPEC = ChoiceOptionSpec(
+    label="NES filter",
+    choices=("percentile", "value"),
+    parser_default="percentile",
+    gui_default="percentile",
+    help=(
+        'How to filter by NES: "percentile" keeps the top percent of sets by '
+        "NES within each sign independently (default), or \"value\" keeps sets "
+        "with absolute NES at or above a fixed threshold. Only one mode is "
+        "active at a time. P-value and FDR thresholds always apply on top."
+    ),
+)
+
+NES_PERCENTILE_SPEC = NumericOptionSpec(
+    label="NES top percent",
+    parser_default=15,
+    gui_default=15,
+    minimum=0,
+    maximum=100,
+    step=1,
+    decimals=0,
+    help=(
+        "Keep the top percent of gene sets by NES within each enrichment sign "
+        "independently (positive and negative). For example, 15 keeps the "
+        "strongest 15% of positive-NES sets and the strongest 15% of "
+        "negative-NES sets. Used only when NES filter mode is percentile."
+    ),
+)
+
 NES_SPEC = NumericOptionSpec(
     label="NES threshold",
     parser_default=0.5,
     gui_default=0.5,
     minimum=0,
     maximum=100,
-    help="Absolute NES threshold to apply to GSEA results.",
+    help=(
+        "Absolute NES threshold applied equally to positive and negative NES "
+        "gene sets. Used only when NES filter mode is value."
+    ),
 )
 
 PVAL_SPEC = NumericOptionSpec(
@@ -116,18 +148,31 @@ PVAL_SPEC = NumericOptionSpec(
     maximum=1,
     step=0.01,
     decimals=2,
-    help="P-value threshold to apply to GSEA results.",
+    help=(
+        "Nominal p-value threshold applied equally to positive and negative "
+        "NES gene sets (always applied, on top of the NES filter)."
+    ),
 )
 
 FDR_SPEC = NumericOptionSpec(
     label="FDR threshold",
-    parser_default=0.5,
-    gui_default=0.5,
+    parser_default=0.25,
+    gui_default=0.25,
     minimum=0,
     maximum=1,
     step=0.01,
     decimals=2,
-    help="FDR threshold to apply to GSEA results.",
+    help=(
+        "FDR threshold applied equally to positive and negative NES gene sets "
+        "(always applied, on top of the NES filter)."
+    ),
+)
+
+FILTER_PREVIEW_HELP = (
+    "After a GSEA results ZIP or folder is selected, shows how many gene sets "
+    "pass the current NES filter (top percent or absolute value) plus p-value "
+    "and FDR thresholds for positive NES (+) and negative NES (-). NES "
+    "percentile is computed independently per sign."
 )
 
 CLUSTER_MAX_SPEC = NumericOptionSpec(
