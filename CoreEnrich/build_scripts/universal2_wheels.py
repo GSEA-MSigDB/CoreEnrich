@@ -23,6 +23,21 @@ from release_integrity import load_release_pins, verify_file_digest
 LLAMA_PKG = "llama-cpp-python"
 DEFAULT_PLATFORMS_X86 = ("macosx_13_0_x86_64",)
 DEFAULT_PLATFORMS_ARM = ("macosx_13_0_arm64",)
+# Apple Silicon Homebrew dylibs are arm64-only; x86_64 must not link them.
+APPLE_SILICON_HOMEBREW_PREFIX = "/opt/homebrew"
+_HOMEBREW_SEARCH_ENV_VARS = (
+    "PATH",
+    "PKG_CONFIG_PATH",
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_LIBRARY_PATH",
+    "CMAKE_INCLUDE_PATH",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+)
 
 
 @dataclass(frozen=True)
@@ -180,15 +195,53 @@ class Universal2WheelBuilder:
         verify_file_digest(target, self.config.llama_sha256)
         return target
 
+    @staticmethod
+    def _is_apple_silicon_homebrew_path(path: str) -> bool:
+        normalized = path.replace("\\", "/").rstrip("/")
+        prefix = APPLE_SILICON_HOMEBREW_PREFIX
+        return normalized == prefix or normalized.startswith(prefix + "/")
+
+    @classmethod
+    def _without_homebrew_host_libs(cls, env: dict[str, str]) -> dict[str, str]:
+        """Keep the Intel llama.cpp slice from linking Apple Silicon Homebrew libs."""
+        cleaned = dict(env)
+        for key in _HOMEBREW_SEARCH_ENV_VARS:
+            value = cleaned.get(key)
+            if not value:
+                continue
+            kept = [
+                part
+                for part in value.split(os.pathsep)
+                if part and not cls._is_apple_silicon_homebrew_path(part)
+            ]
+            if kept:
+                cleaned[key] = os.pathsep.join(kept)
+            else:
+                cleaned.pop(key, None)
+        cleaned.pop("OPENSSL_ROOT_DIR", None)
+        cleaned.pop("OPENSSL_DIR", None)
+        return cleaned
+
     def _llama_build_env(self, architecture: str) -> dict[str, str]:
         env = os.environ.copy()
         env["FORCE_CMAKE"] = "1"
         sdkroot = self.config.sdkroot or ""
-        env["CMAKE_ARGS"] = (
-            f"-DCMAKE_OSX_ARCHITECTURES={architecture} "
-            f"-DCMAKE_OSX_SYSROOT={sdkroot} "
-            "-DGGML_METAL=ON -DGGML_NATIVE=OFF"
-        )
+        # llama.cpp auto-links OpenSSL when found. That pulls arm64 Homebrew
+        # libssl into the x86_64 slice on GitHub's macOS runners.
+        cmake_args = [
+            f"-DCMAKE_OSX_ARCHITECTURES={architecture}",
+            f"-DCMAKE_OSX_SYSROOT={sdkroot}",
+            "-DGGML_METAL=ON",
+            "-DGGML_NATIVE=OFF",
+            "-DLLAMA_OPENSSL=OFF",
+            "-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON",
+        ]
+        if architecture == "x86_64":
+            cmake_args.append(
+                f"-DCMAKE_IGNORE_PREFIX_PATH={APPLE_SILICON_HOMEBREW_PREFIX}"
+            )
+            env = self._without_homebrew_host_libs(env)
+        env["CMAKE_ARGS"] = " ".join(cmake_args)
         env.setdefault("MACOSX_DEPLOYMENT_TARGET", self.config.macosx_deployment_target)
         return env
 

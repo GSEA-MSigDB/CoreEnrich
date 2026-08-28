@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tomllib
@@ -454,6 +455,11 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
     source = tmp_path / "llama.tar.gz"
     calls: list[tuple[Path, dict[str, str]]] = []
 
+    monkeypatch.setenv("PATH", os.pathsep.join(["/opt/homebrew/bin", "/usr/bin"]))
+    monkeypatch.setenv(
+        "PKG_CONFIG_PATH", os.pathsep.join(["/opt/homebrew/lib/pkgconfig"])
+    )
+    monkeypatch.setenv("OPENSSL_ROOT_DIR", "/opt/homebrew/opt/openssl@3")
     monkeypatch.setattr(builder, "_verified_llama_sdist", lambda: source)
 
     def fake_run_pip(python: Path, *_args: str, env=None):
@@ -464,5 +470,15 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
     builder._build_llama_x86()
 
     assert [call[0] for call in calls] == [config.arm_python, config.x86_python]
-    assert "CMAKE_OSX_ARCHITECTURES=arm64" in calls[0][1]["CMAKE_ARGS"]
-    assert "CMAKE_OSX_ARCHITECTURES=x86_64" in calls[1][1]["CMAKE_ARGS"]
+    arm_env = calls[0][1]
+    x86_env = calls[1][1]
+    assert "CMAKE_OSX_ARCHITECTURES=arm64" in arm_env["CMAKE_ARGS"]
+    assert "CMAKE_OSX_ARCHITECTURES=x86_64" in x86_env["CMAKE_ARGS"]
+    for env in (arm_env, x86_env):
+        assert "LLAMA_OPENSSL=OFF" in env["CMAKE_ARGS"]
+        assert "CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON" in env["CMAKE_ARGS"]
+    assert "CMAKE_IGNORE_PREFIX_PATH=/opt/homebrew" in x86_env["CMAKE_ARGS"]
+    assert "/opt/homebrew" not in x86_env.get("PATH", "")
+    assert "/opt/homebrew" not in x86_env.get("PKG_CONFIG_PATH", "")
+    assert "OPENSSL_ROOT_DIR" not in x86_env
+    assert "/usr/bin" in x86_env.get("PATH", "")

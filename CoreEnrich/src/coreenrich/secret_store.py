@@ -122,12 +122,46 @@ def _windows_sddl_rights_are_full_control(rights: str) -> bool:
     return False
 
 
+def _windows_sid_has_rid(sid: str, rid: int) -> bool:
+    parts = sid.split("-")
+    return (
+        len(parts) == 8
+        and parts[:4] == ["S", "1", "5", "21"]
+        and all(part.isdigit() for part in parts[4:])
+        and int(parts[-1]) == rid
+    )
+
+
+def _windows_sddl_trustee_matches_sid(trustee: str, sid: str) -> bool:
+    """True when an SDDL trustee is the same account as ``sid``.
+
+    ``ConvertSecurityDescriptorToStringSecurityDescriptor`` renders some
+    well-known accounts as aliases (``LA`` for the built-in Administrator)
+    instead of the canonical ``S-1-…`` form returned by ``whoami /user``.
+    """
+    if trustee == sid:
+        return True
+    alias = trustee.strip().upper()
+    if alias == "LA":
+        return _windows_sid_has_rid(sid, 500)
+    if alias == "LG":
+        return _windows_sid_has_rid(sid, 501)
+    if alias == "SY":
+        return sid == "S-1-5-18"
+    if alias == "LS":
+        return sid == "S-1-5-19"
+    if alias == "NS":
+        return sid == "S-1-5-20"
+    return False
+
+
 def _owner_only_windows_dacl_sddl(actual_sddl: str, sid: str) -> bool:
     """True when SDDL has exactly one non-inherited owner-full-control ACE.
 
     Windows does not guarantee SDDL flag order (``D:PAI`` vs ``D:AIP``),
-    that ``SE_DACL_PROTECTED`` is echoed on read, or that FILE_ALL_ACCESS
-    is rendered as ``FA`` rather than a hex mask.
+    that ``SE_DACL_PROTECTED`` is echoed on read, that FILE_ALL_ACCESS
+    is rendered as ``FA`` rather than a hex mask, or that well-known
+    account SIDs are rendered in canonical ``S-1-…`` form.
     """
     if not actual_sddl.startswith("D:"):
         return False
@@ -142,7 +176,11 @@ def _owner_only_windows_dacl_sddl(actual_sddl: str, sid: str) -> bool:
     if len(fields) < 6:
         return False
     ace_type, ace_flags, rights, _object_guid, _inherit_guid, trustee = fields[:6]
-    if ace_type != "A" or "ID" in ace_flags or trustee != sid:
+    if (
+        ace_type != "A"
+        or "ID" in ace_flags
+        or not _windows_sddl_trustee_matches_sid(trustee, sid)
+    ):
         return False
     return _windows_sddl_rights_are_full_control(rights)
 

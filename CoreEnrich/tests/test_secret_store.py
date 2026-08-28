@@ -10,6 +10,7 @@ import pytest
 from coreenrich import secret_store
 
 _SID = "S-1-5-21-1-2-3-1001"
+_ADMIN_SID = "S-1-5-21-1-2-3-500"
 
 
 @pytest.mark.parametrize(
@@ -31,6 +32,18 @@ def test_owner_only_dacl_sddl_accepts_canonical_windows_forms(sddl: str):
 
 
 @pytest.mark.parametrize(
+    ("sddl", "sid"),
+    [
+        ("D:PAI(A;;FA;;;LA)", _ADMIN_SID),
+        ("D:P(A;;FA;;;LA)", _ADMIN_SID),
+        ("D:P(A;;FA;;;SY)", "S-1-5-18"),
+    ],
+)
+def test_owner_only_dacl_sddl_accepts_well_known_account_aliases(sddl: str, sid: str):
+    assert secret_store._owner_only_windows_dacl_sddl(sddl, sid)
+
+
+@pytest.mark.parametrize(
     "sddl",
     [
         f"(A;;FA;;;{_SID})",
@@ -38,6 +51,8 @@ def test_owner_only_dacl_sddl_accepts_canonical_windows_forms(sddl: str):
         f"D:P(A;ID;FA;;;{_SID})",
         f"D:P(A;;FR;;;{_SID})",
         f"D:P(A;;FA;;;S-1-5-18)",
+        "D:PAI(A;;FA;;;LA)",
+        "D:P(A;;FA;;;BA)",
         "",
     ],
 )
