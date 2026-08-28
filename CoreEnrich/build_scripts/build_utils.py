@@ -460,9 +460,21 @@ _QT_SHARED_LIB = re.compile(
 )
 
 
+def _portable_basename(src: str) -> str:
+    """Return the final path component for Windows or POSIX paths."""
+    return src.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _portable_path_parts(src: str) -> list[str]:
+    """Split a binary path on both separators so Linux CI can inspect Windows paths."""
+    text = src.replace("\\", "/")
+    if len(text) >= 2 and text[1] == ":":
+        text = text[2:]
+    return [part.lower() for part in text.split("/") if part]
+
+
 def _qt_lib_from_pyside_tree(src: str) -> bool:
-    parts = {part.lower() for part in Path(src).parts}
-    return bool(parts & {"pyside6", "shiboken6"})
+    return bool(set(_portable_path_parts(src)) & {"pyside6", "shiboken6"})
 
 
 def _drop_foreign_qt_binaries(
@@ -478,7 +490,7 @@ def _drop_foreign_qt_binaries(
     kept: List[Tuple[str, str]] = []
     dropped = 0
     for src, dest in binaries:
-        name = os.path.basename(src)
+        name = _portable_basename(src)
         if _QT_SHARED_LIB.match(name) and not _qt_lib_from_pyside_tree(src):
             dropped += 1
             continue
@@ -500,12 +512,13 @@ _CONDA_DIR_NAMES = {
     "miniforge3",
     "mambaforge",
     "micromamba",
+    "conda",
 }
 _CONDA_LIB_DIRS = {"bin", "lib", "mingw-w64"}
 
 
 def _source_is_conda_tree(src: str) -> bool:
-    parts = [part.lower() for part in Path(src).parts]
+    parts = _portable_path_parts(src)
     if _CONDA_DIR_NAMES & set(parts):
         return True
     for index, part in enumerate(parts[:-1]):

@@ -9,6 +9,41 @@ import pytest
 
 from coreenrich import secret_store
 
+_SID = "S-1-5-21-1-2-3-1001"
+
+
+@pytest.mark.parametrize(
+    "sddl",
+    [
+        f"D:P(A;;FA;;;{_SID})",
+        f"D:PAI(A;;FA;;;{_SID})",
+        f"D:AIP(A;;FA;;;{_SID})",
+        f"D:AI(A;;FA;;;{_SID})",
+        f"D:ARP(A;;FA;;;{_SID})",
+        f"D:P(A;;0x1f01ff;;;{_SID})",
+        f"D:AIP(A;;0x001F01FF;;;{_SID})",
+        f"D:P(A;;GA;;;{_SID})",
+        f"D:P(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;{_SID})",
+    ],
+)
+def test_owner_only_dacl_sddl_accepts_canonical_windows_forms(sddl: str):
+    assert secret_store._owner_only_windows_dacl_sddl(sddl, _SID)
+
+
+@pytest.mark.parametrize(
+    "sddl",
+    [
+        f"(A;;FA;;;{_SID})",
+        f"D:AIP(A;;FA;;;{_SID})(A;;FA;;;SY)",
+        f"D:P(A;ID;FA;;;{_SID})",
+        f"D:P(A;;FR;;;{_SID})",
+        f"D:P(A;;FA;;;S-1-5-18)",
+        "",
+    ],
+)
+def test_owner_only_dacl_sddl_rejects_unprotected_or_shared_acls(sddl: str):
+    assert not secret_store._owner_only_windows_dacl_sddl(sddl, _SID)
+
 
 def _redirect_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
     paths = {

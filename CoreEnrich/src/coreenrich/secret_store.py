@@ -96,6 +96,57 @@ def _current_windows_sid() -> str:
     return row[1]
 
 
+_FILE_ALL_ACCESS = 0x1F01FF
+_GENERIC_ALL = 0x10000000
+_FULL_CONTROL_SDDL_RIGHTS = frozenset(
+    {
+        "FA",
+        "GA",
+        "CCDCLCSWRPWPDTLOCRSDRCWDWO",
+    }
+)
+
+
+def _windows_sddl_rights_are_full_control(rights: str) -> bool:
+    token = rights.strip().upper()
+    if token in _FULL_CONTROL_SDDL_RIGHTS:
+        return True
+    if token.startswith("0X"):
+        try:
+            value = int(token, 16)
+        except ValueError:
+            return False
+        return (value & _FILE_ALL_ACCESS) == _FILE_ALL_ACCESS or (
+            value & _GENERIC_ALL
+        ) == _GENERIC_ALL
+    return False
+
+
+def _owner_only_windows_dacl_sddl(actual_sddl: str, sid: str) -> bool:
+    """True when SDDL has exactly one non-inherited owner-full-control ACE.
+
+    Windows does not guarantee SDDL flag order (``D:PAI`` vs ``D:AIP``),
+    that ``SE_DACL_PROTECTED`` is echoed on read, or that FILE_ALL_ACCESS
+    is rendered as ``FA`` rather than a hex mask.
+    """
+    if not actual_sddl.startswith("D:"):
+        return False
+    first_ace = actual_sddl.find("(")
+    last_ace = actual_sddl.rfind(")")
+    if first_ace < 0 or last_ace < first_ace:
+        return False
+    body = actual_sddl[first_ace : last_ace + 1]
+    if body.count("(") != 1 or body.count(")") != 1:
+        return False
+    fields = body[1:-1].split(";")
+    if len(fields) < 6:
+        return False
+    ace_type, ace_flags, rights, _object_guid, _inherit_guid, trustee = fields[:6]
+    if ace_type != "A" or "ID" in ace_flags or trustee != sid:
+        return False
+    return _windows_sddl_rights_are_full_control(rights)
+
+
 def harden_windows_acl(path: Path) -> None:
     if sys.platform != "win32":
         return
@@ -227,14 +278,9 @@ def harden_windows_acl(path: Path) -> None:
                 f"{ctypes.WinError(ctypes.get_last_error())}"
             )
         actual_sddl = rendered.value or ""
-        expected_ace = f"(A;;FA;;;{sid})"
-        if (
-            not actual_sddl.startswith("D:P")
-            or actual_sddl.count("(") != 1
-            or expected_ace not in actual_sddl
-        ):
+        if not _owner_only_windows_dacl_sddl(actual_sddl, sid):
             raise SecretStoreError(
-                f"Owner-only Windows ACL verification failed for {path}."
+                f"Owner-only Windows ACL verification failed for {path}: {actual_sddl}"
             )
     finally:
         if rendered:
