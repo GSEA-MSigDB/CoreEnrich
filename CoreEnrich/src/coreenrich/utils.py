@@ -1,12 +1,14 @@
 import gzip
 import os
-from coreenrich.lea_paths import get_output_dir
-_OUT_DIR = str(get_output_dir('lea'))
 import re
 import shutil
 import ssl
+import tempfile
 import urllib.request
 import zipfile
+from pathlib import Path
+
+from coreenrich.lea_paths import get_network_cache_dir, get_output_dir
 
 import igraph as ig
 import leidenalg
@@ -18,6 +20,17 @@ import numpy as np
 import pandas as pd
 import requests
 from coreenrich.lea_io import diag, transcript
+from coreenrich.resource_limits import (
+    CLUSTER_MAX_HARD,
+    HUMANNET_MAX_BYTES,
+    HUMANNET_MAX_EDGES,
+    MATRIX_MAX_CELLS,
+    SENTENCE_SIM_MAX,
+    ResourceLimitError,
+    check_run_budget,
+    decompress_gzip_limited,
+    extract_zip_limited,
+)
 from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import pairwise_distances, silhouette_score
@@ -30,9 +43,55 @@ _HUMANNET_GRAPH = None
 # path; otherwise None. Used by runtime to remove only the extracted copy on exit, not a
 # user-supplied GSEA output folder.
 GSEA_STAGING_REMOVAL_PATH: str | None = None
+MYGENE_QUERY_URL = "https://mygene.info/v3/query"
+_MYGENE_TIMEOUT_SEC = 30
+ANNOTATION_UNAVAILABLE = "[annotation unavailable]"
+LEGACY_MISSING_ANNOTATION = frozenset(
+    {"No Summary", "No name", ANNOTATION_UNAVAILABLE}
+)
 
-def _download_file_with_ssl_fallback(url: str, dest_path: str) -> None:
-    """Download a URL to disk using an explicit SSL context."""
+
+def annotation_or_unavailable(mapping, gene: str) -> str:
+    """Return stored annotation text, or an explicit unavailable marker."""
+    if not isinstance(mapping, dict):
+        return ANNOTATION_UNAVAILABLE
+    value = mapping.get(gene)
+    if not isinstance(value, str):
+        return ANNOTATION_UNAVAILABLE
+    cleaned = value.strip()
+    if not cleaned or cleaned in LEGACY_MISSING_ANNOTATION:
+        return ANNOTATION_UNAVAILABLE
+    return value
+
+
+def _default_plot_dir() -> str:
+    return str(get_output_dir("lea"))
+
+
+def _is_unsafe_zip_member(name: str) -> bool:
+    """Return True if a ZIP member path could escape the extract directory."""
+    normalized = name.replace("\\", "/")
+    if not normalized or normalized.startswith("/") or normalized.startswith("\\"):
+        return True
+    if re.match(r"^[A-Za-z]:", normalized):
+        return True
+    parts = Path(normalized).parts
+    return any(part == ".." for part in parts)
+
+
+def safe_extract_zip(zip_path: str | Path, dest_dir: str | Path) -> Path:
+    """Extract ``zip_path`` into ``dest_dir``, rejecting traversal and zip bombs."""
+    dest = Path(dest_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    return extract_zip_limited(
+        zip_path, dest, is_unsafe_member=_is_unsafe_zip_member
+    )
+
+
+def _download_file_with_ssl_fallback(
+    url: str, dest_path: str, *, max_bytes: int
+) -> None:
+    """Download a URL atomically with an explicit SSL context and size ceiling."""
     try:
         import certifi
 
@@ -40,10 +99,37 @@ def _download_file_with_ssl_fallback(url: str, dest_path: str) -> None:
     except Exception:
         ctx = ssl.create_default_context()
 
+    destination = Path(dest_path)
+    partial = destination.with_suffix(destination.suffix + ".part")
+    partial.unlink(missing_ok=True)
     req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, context=ctx, timeout=120) as response:
-        with open(dest_path, "wb") as out:
-            shutil.copyfileobj(response, out)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=120) as response:
+            raw_length = response.headers.get("Content-Length")
+            if raw_length:
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    content_length = 0
+                if content_length > max_bytes:
+                    raise ResourceLimitError(
+                        f"Download exceeds the {max_bytes} byte size limit."
+                    )
+            total = 0
+            with partial.open("wb") as out:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ResourceLimitError(
+                            f"Download exceeds the {max_bytes} byte size limit."
+                        )
+                    out.write(chunk)
+        os.replace(partial, destination)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def prepare_gsea_results_workdir(zip_or_dir: str) -> tuple[str, bool]:
@@ -52,7 +138,7 @@ def prepare_gsea_results_workdir(zip_or_dir: str) -> tuple[str, bool]:
     and whether that path should be removed after the analysis.
 
     If ``zip_or_dir`` is an existing directory, it is used in place and must not be deleted.
-    If it is a file, it is treated as a ZIP and extracted to ``gsea_results`` in the process CWD
+    If it is a file, it is treated as a ZIP and extracted under the app writable root
     (that directory should be removed after a successful run).
     """
     global GSEA_STAGING_REMOVAL_PATH
@@ -63,13 +149,17 @@ def prepare_gsea_results_workdir(zip_or_dir: str) -> tuple[str, bool]:
         GSEA_STAGING_REMOVAL_PATH = None
         return p, False
     if os.path.isfile(p):
-        extract_dir = "gsea_results"
+        from coreenrich.lea_paths import app_writable_root
+
+        extract_dir = tempfile.mkdtemp(
+            prefix="gsea_results_", dir=str(app_writable_root())
+        )
         try:
-            with zipfile.ZipFile(p, "r") as zip_ref:
-                zip_ref.extractall(extract_dir)
-        except zipfile.BadZipFile as e:
+            safe_extract_zip(p, extract_dir)
+        except (OSError, ResourceLimitError):
+            shutil.rmtree(extract_dir, ignore_errors=True)
             GSEA_STAGING_REMOVAL_PATH = None
-            raise OSError(f"Not a valid ZIP file: {zip_or_dir}") from e
+            raise
         GSEA_STAGING_REMOVAL_PATH = os.path.abspath(extract_dir)
         return GSEA_STAGING_REMOVAL_PATH, True
     GSEA_STAGING_REMOVAL_PATH = None
@@ -103,12 +193,26 @@ def clean_and_prepare_data_jaccard(df):
         DataFrame: Cleaned and prepared DataFrame.
     """
     # For Jaccard, convert values to binary presence/absence (1 = present, 0 = absent).
+    # Rank 0 is a real leading-edge value and must not be treated as absence.
     df = df.apply(pd.to_numeric, errors="coerce").astype(float)
     df = df.dropna(how="all")  # Drop rows where all elements are NaN
-    df_filled = df.apply(
-        lambda col: col.map(lambda x: 1 if pd.notna(x) and x != 0 else 0)
-    )  # Treat non-zero values as 1
+    df_filled = df.notna().astype(int)
     return df_filled
+
+
+def prepare_lea_kmeans_features(df):
+    """Encode leading-edge membership separately from rank for K-means.
+
+    ``NaN`` means the gene is not in that set's leading edge. Rank zero is a
+    real membership value and is not collapsed into absence.
+    """
+    numeric = df.apply(pd.to_numeric, errors="coerce").astype(float)
+    numeric = numeric.dropna(how="all")
+    membership = numeric.notna().astype(float)
+    ranks = numeric.fillna(0.0)
+    membership.columns = [f"{col}__member" for col in membership.columns]
+    ranks.columns = [f"{col}__rank" for col in ranks.columns]
+    return pd.concat([membership, ranks], axis=1)
 
 
 def find_optimal_jaccard_clusters(scores, clusters_range, threshold_multiplier=1.1):
@@ -169,9 +273,21 @@ def jaccard_clustering(
     if n_samples <= 1:
         return [0] * n_samples, 1
 
+    # Two gene sets cannot produce a silhouette score. Split only when they are
+    # disjoint; otherwise keep them in one cluster.
+    if n_samples == 2:
+        two_set_distances = pairwise_distances(
+            leading_edge_array.astype(bool), metric="jaccard"
+        )
+        if float(two_set_distances[0, 1]) >= 1.0 - 1e-9:
+            return np.array([1, 2], dtype=int), 2
+        return np.array([1, 1], dtype=int), 1
+
     # Step 3: Compute Jaccard distance matrix
     try:
-        jaccard_distances = pairwise_distances(leading_edge_array, metric="jaccard")
+        jaccard_distances = pairwise_distances(
+            leading_edge_array.astype(bool), metric="jaccard"
+        )
     except Exception as e:
         raise ValueError(f"Error computing Jaccard distances: {e}")
 
@@ -225,7 +341,7 @@ def jaccard_clustering(
     plt.legend()
     plt.grid(True)
 
-    plot_dir = output_dir or _OUT_DIR
+    plot_dir = output_dir or _default_plot_dir()
     os.makedirs(plot_dir, exist_ok=True)
     plot_filename = f"{plot_dir}/silhouette_scores_{group_tag}_{n_samples}_sets.png"
     plt.savefig(plot_filename)
@@ -234,7 +350,7 @@ def jaccard_clustering(
     return cluster_labels, optimal_clusters
 
 
-def download_humannet(cache_dir: str = "./cache") -> str:
+def download_humannet(cache_dir: str | None = None) -> str:
     """
     Download HumanNet-FN.symbol.tsv.gz if not cached, decompress and return path to TSV file.
 
@@ -244,6 +360,8 @@ def download_humannet(cache_dir: str = "./cache") -> str:
     Returns:
         str: Path to the decompressed TSV file.
     """
+    if cache_dir is None:
+        cache_dir = str(get_network_cache_dir())
     os.makedirs(cache_dir, exist_ok=True)
 
     tsv_path = os.path.join(cache_dir, "HumanNet-FN.symbol.tsv")
@@ -256,12 +374,12 @@ def download_humannet(cache_dir: str = "./cache") -> str:
     gz_path = os.path.join(cache_dir, "HumanNet-FN.symbol.tsv.gz")
 
     diag(f"Downloading HumanNet network from {url}...")
-    _download_file_with_ssl_fallback(url, gz_path)
+    _download_file_with_ssl_fallback(
+        url, gz_path, max_bytes=HUMANNET_MAX_BYTES
+    )
 
     diag(f"Decompressing {gz_path}...")
-    with gzip.open(gz_path, "rb") as f_in:
-        with open(tsv_path, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out)
+    decompress_gzip_limited(gz_path, tsv_path, max_bytes=HUMANNET_MAX_BYTES)
 
     os.remove(gz_path)
 
@@ -269,7 +387,7 @@ def download_humannet(cache_dir: str = "./cache") -> str:
     return tsv_path
 
 
-def load_humannet_graph(cache_dir: str = "./cache") -> ig.Graph:
+def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
     """
     Load HumanNet network into an igraph graph with caching.
     Only loads the network once per run.
@@ -286,6 +404,10 @@ def load_humannet_graph(cache_dir: str = "./cache") -> ig.Graph:
         return _HUMANNET_GRAPH
 
     tsv_path = download_humannet(cache_dir)
+    if os.path.getsize(tsv_path) > HUMANNET_MAX_BYTES:
+        raise ResourceLimitError(
+            f"HumanNet TSV exceeds the {HUMANNET_MAX_BYTES} byte size limit."
+        )
 
     diag("Loading HumanNet network into graph...")
 
@@ -294,7 +416,9 @@ def load_humannet_graph(cache_dir: str = "./cache") -> ig.Graph:
     genes = set()
 
     with open(tsv_path, "r") as f:
-        for line in f:
+        for line_number, line in enumerate(f, 1):
+            if line_number % 10_000 == 0:
+                check_run_budget()
             parts = line.strip().split("\t")
             if len(parts) >= 3:
                 gene1, gene2, score = parts[0], parts[1], parts[2]
@@ -306,6 +430,10 @@ def load_humannet_graph(cache_dir: str = "./cache") -> ig.Graph:
                     weights.append(weight)
                 except ValueError:
                     continue
+            if len(edges) > HUMANNET_MAX_EDGES:
+                raise ResourceLimitError(
+                    f"HumanNet exceeds the {HUMANNET_MAX_EDGES} edge limit."
+                )
 
     G = ig.Graph()
     gene_list = sorted(genes)
@@ -323,12 +451,13 @@ def visualize_subclusters(
     subgraph: ig.Graph,
     communities: list,
     genes_not_in_network: set,
-    output_dir: str = _OUT_DIR,
+    output_dir: str | None = None,
     filename_prefix: str | None = None,
 ) -> None:
     """
     Visualize subclusters with per-subcluster coloring and gene labels.
     """
+    output_dir = output_dir or _default_plot_dir()
     os.makedirs(output_dir, exist_ok=True)
 
     num_communities = len(communities)
@@ -440,9 +569,15 @@ def visualize_subclusters(
     transcript(f"Saved subcluster graph: {filename}")
 
 
+def _normalized_annotation_text(text) -> str:
+    return re.sub(r"[.\s]+$", "", str(text or "").strip())
+
+
 def _text_usable_for_semantic(gene: str, text) -> bool:
     t = (text or "").strip()
-    if not t or t == "No Summary":
+    if not t or t in LEGACY_MISSING_ANNOTATION:
+        return False
+    if _normalized_annotation_text(t) in LEGACY_MISSING_ANNOTATION:
         return False
     if t.startswith("Error:") or t.startswith("Request failed:"):
         return False
@@ -586,6 +721,37 @@ def subcluster_genes_semantic(
     return subclusters
 
 
+def cap_network_communities(
+    communities,
+    genes_not_in_network=None,
+    max_subclusters: int = 3,
+):
+    """Keep at most ``max_subclusters`` buckets, counting remainder if needed.
+
+    Multi-gene communities are kept in descending size order (gene names break
+    ties). Overflow communities and single-gene/unmapped genes become remainder.
+    """
+    max_subclusters = max(1, int(max_subclusters))
+    communities = [set(comm) for comm in communities if comm]
+    unmapped = set(genes_not_in_network or ())
+    multi = [comm for comm in communities if len(comm) > 1]
+    singles: set = set()
+    for comm in communities:
+        if len(comm) == 1:
+            singles |= comm
+    remainder = set(unmapped) | singles
+    multi_sorted = sorted(
+        multi, key=lambda comm: (-len(comm), tuple(sorted(str(gene) for gene in comm)))
+    )
+    if len(multi_sorted) <= max_subclusters and not remainder:
+        return multi_sorted, set()
+    keep_n = max(0, max_subclusters - 1)
+    kept = multi_sorted[:keep_n]
+    for extra in multi_sorted[keep_n:]:
+        remainder |= extra
+    return kept, remainder
+
+
 def subcluster_genes(
     cluster_id: str,
     core_genes: dict,
@@ -593,7 +759,7 @@ def subcluster_genes(
     max_subclusters: int = 3,
     allow_semantic_fallback: bool = True,
     seed: int = 42,
-    subcluster_graph_dir: str = _OUT_DIR,
+    subcluster_graph_dir: str | None = None,
     subcluster_graph_prefix: str | None = None,
 ) -> dict:
     """
@@ -609,7 +775,7 @@ def subcluster_genes(
         allow_semantic_fallback: If True and at least two genes have real summaries, use
             semantic clustering when HumanNet cannot be used or maps fewer than half of genes
             (or the induced subgraph has no edges).
-        seed: Random seed (reserved for future use).
+        seed: Random seed for Leiden community detection.
         subcluster_graph_dir: Directory for HumanNet subcluster PNGs (e.g. annotate → ./annotate_results).
 
     Returns:
@@ -633,6 +799,9 @@ def subcluster_genes(
                 "gene_count": len(core_genes),
             }
         }
+
+    if int(max_subclusters) <= 1:
+        return _single()
 
     if humannet_graph is None:
         if want_semantic:
@@ -684,7 +853,7 @@ def subcluster_genes(
             leidenalg.RBConfigurationVertexPartition,
             weights="weight",
             resolution_parameter=0.5,
-            seed=42,
+            seed=int(seed),
         )
 
         communities = [
@@ -700,44 +869,36 @@ def subcluster_genes(
             for component in components
         ]
 
+    kept_communities, remainder_genes = cap_network_communities(
+        communities, genes_not_in_network, max_subclusters
+    )
+
     subclusters = {}
-    community_idx = 1
-    single_gene_communities = []
-
-    for comm in communities:
-        if len(comm) > 1:
-            subcluster_id = f"{cluster_id}_SC{community_idx}"
-            subcluster_genes_dict = {gene: core_genes[gene] for gene in comm}
-
-            subclusters[subcluster_id] = {
-                "parent_cluster": cluster_id,
-                "genes": subcluster_genes_dict,
-                "gene_count": len(subcluster_genes_dict),
-            }
-            community_idx += 1
-        elif len(comm) == 1:
-            single_gene_communities.extend(comm)
-
-    assigned_genes = set()
-    for comm in communities:
-        if len(comm) > 1:
-            assigned_genes.update(comm)
-
-    isolated_in_network = genes_in_network - assigned_genes
-    remainder_genes = genes_not_in_network | isolated_in_network
-
-    if len(remainder_genes) > 0:
-        remainder_id = f"{cluster_id}_Remainder"
-        remainder_genes_dict = {gene: core_genes[gene] for gene in remainder_genes}
-
-        subclusters[remainder_id] = {
-            "parent_cluster": cluster_id,
-            "genes": remainder_genes_dict,
-            "gene_count": len(remainder_genes_dict),
+    for community_idx, comm in enumerate(kept_communities, 1):
+        subcluster_genes_dict = {
+            gene: core_genes[gene] for gene in comm if gene in core_genes
         }
-        transcript(
-            f"Created remainder bin for {cluster_id}: {len(remainder_genes)} genes (includes {len(single_gene_communities)} single-gene communities)"
-        )
+        if not subcluster_genes_dict:
+            continue
+        subclusters[f"{cluster_id}_SC{community_idx}"] = {
+            "parent_cluster": cluster_id,
+            "genes": subcluster_genes_dict,
+            "gene_count": len(subcluster_genes_dict),
+        }
+
+    if remainder_genes:
+        remainder_genes_dict = {
+            gene: core_genes[gene] for gene in remainder_genes if gene in core_genes
+        }
+        if remainder_genes_dict:
+            subclusters[f"{cluster_id}_Remainder"] = {
+                "parent_cluster": cluster_id,
+                "genes": remainder_genes_dict,
+                "gene_count": len(remainder_genes_dict),
+            }
+            transcript(
+                f"Created remainder bin for {cluster_id}: {len(remainder_genes_dict)} genes"
+            )
 
     if not subclusters:
         diag(f"Warning: {cluster_id} had no subcluster buckets after community detection; using single cluster.")
@@ -755,8 +916,8 @@ def subcluster_genes(
     visualize_subclusters(
         cluster_id,
         subgraph,
-        communities,
-        genes_not_in_network,
+        kept_communities,
+        remainder_genes,
         output_dir=subcluster_graph_dir,
         filename_prefix=subcluster_graph_prefix,
     )
@@ -791,13 +952,15 @@ def generate_jaccard_cluster_data(
     Returns:
         dict: Cluster data dictionary.
     """
+    from coreenrich.option_specs import geneinfo_fetches_annotations
+
     # Initialize col_names from DataFrame columns if not provided.
     if col_names is None:
         col_names = list(leading_edge_df.columns)
     df = leading_edge_df.copy()
 
     if cluster_labels is None:
-        run_output_dir = getattr(params, "output_dir", None) or _OUT_DIR
+        run_output_dir = getattr(params, "output_dir", None) or _default_plot_dir()
         cluster_labels, _ = jaccard_clustering(
             df, params.cluster_max, group_tag, output_dir=run_output_dir
         )
@@ -821,19 +984,8 @@ def generate_jaccard_cluster_data(
             df_cluster = df_cluster.to_frame()
 
         # Determine core genes according to requested method (intersection vs union)
-        core_method = getattr(params, "lea_core", "intersection")
-        if core_method is None:
-            core_method = "intersection"
-        core_method = core_method.lower()
-
-        if core_method == "union":
-            # Any gene present in at least one gene set in the cluster
-            genes_in_core = df_cluster.index[df_cluster.sum(axis=1) >= 1].tolist()
-        else:
-            # Default: genes present in all gene sets in the cluster (intersection)
-            genes_in_core = df_cluster.index[
-                df_cluster.sum(axis=1) == len(gene_sets)
-            ].tolist()
+        core_method = (getattr(params, "lea_core", None) or "intersection").lower()
+        genes_in_core = jaccard_core_gene_symbols(df_cluster, core_method)
 
         # Only attempt recursive splitting when using the intersection method.
         # If using union mode, recursion is unlikely to help and may cause
@@ -858,19 +1010,33 @@ def generate_jaccard_cluster_data(
             cluster_data[cid] = {
                 "gene_sets": gene_sets,
                 "gene_count": len(genes_in_core),
-                "core_genes": genes_in_core if params.geneinfo != "full" else {},
+                "core_genes": genes_in_core if not geneinfo_fetches_annotations(params.geneinfo) else {},
             }
-            if params.geneinfo == "full":
-                raw_summaries = get_gene_summaries(genes_in_core)
-                cleaned_summaries, _, _, _, _, _, _ = clean_gene_summaries(
-                    raw_summaries, threshold=0.8
-                )
-                for gene in genes_in_core:
-                    cluster_data[cid]["core_genes"][gene] = cleaned_summaries.get(
-                        gene, "No Summary"
+            if geneinfo_fetches_annotations(params.geneinfo):
+                raw_summaries = get_gene_summaries_for_params(genes_in_core, params)
+                if (getattr(params, "geneinfo", "full") or "").strip().lower() == "short":
+                    for gene in genes_in_core:
+                        cluster_data[cid]["core_genes"][gene] = (
+                            annotation_or_unavailable(raw_summaries, gene)
+                        )
+                else:
+                    cleaned_summaries, _, _, _, _, _, _ = clean_gene_summaries(
+                        raw_summaries, threshold=0.8
                     )
+                    for gene in genes_in_core:
+                        cluster_data[cid]["core_genes"][gene] = (
+                            annotation_or_unavailable(cleaned_summaries, gene)
+                        )
 
     return cluster_data
+
+
+def jaccard_core_gene_symbols(df_cluster, core_method: str | None = "intersection") -> list:
+    """Return core gene symbols for a binary gene x gene-set cluster frame."""
+    method = (core_method or "intersection").lower()
+    if method == "union":
+        return df_cluster.index[df_cluster.sum(axis=1) >= 1].tolist()
+    return df_cluster.index[df_cluster.sum(axis=1) == df_cluster.shape[1]].tolist()
 
 
 def kmeans_clustering_with_elbow(data, cluster_max=10, seed=42):
@@ -895,44 +1061,45 @@ def kmeans_clustering_with_elbow(data, cluster_max=10, seed=42):
         raise ValueError("Cannot run K-means clustering with zero feature columns.")
 
     n_samples = len(data.index)
-    max_k = max(1, min(cluster_max, n_samples))
+    n_features = int(getattr(data, "shape", (n_samples, 0))[1] or 0)
+    if n_samples * max(n_features, 1) > MATRIX_MAX_CELLS:
+        raise ResourceLimitError(
+            f"K-means input has {n_samples * n_features} cells, exceeding "
+            f"the {MATRIX_MAX_CELLS} cell limit."
+        )
+    max_k = max(1, min(int(cluster_max), n_samples, CLUSTER_MAX_HARD))
+    X = data.to_numpy() if hasattr(data, "to_numpy") else np.asarray(data)
 
     wcss = np.array([])
     for n_clusters in range(1, max_k + 1):
-        kmeans = KMeans(n_clusters=n_clusters, random_state=seed)
-        kmeans.fit(data)
+        check_run_budget()
+        kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=10)
+        kmeans.fit(X)
         wcss = np.append(wcss, kmeans.inertia_)
 
     if max_k == 1:
         elbow_point = 1
     else:
-        rate_of_decrease = np.array([])
-        for i in range(1, len(wcss)):
-            denom = wcss[i - 1] if wcss[i - 1] != 0 else 1.0
-            rate_of_decrease = np.append(
-                rate_of_decrease, (wcss[i - 1] - wcss[i]) / denom
-            )
-
-        if len(rate_of_decrease) < 3:
-            elbow_point = 1
-        else:
-            second_derivative = np.diff(np.sign(np.diff(rate_of_decrease)))
-            elbow_indices = []
-            for condition in [-2, 0, 2]:
-                matches = np.where(second_derivative == condition)[0]
-                if len(matches) > 0:
-                    elbow_indices.append(int(matches[0]))
-
-            if elbow_indices:
-                elbow_point = max(elbow_indices) + 1
-            else:
-                # Fallback: choose the strongest acceleration change point.
-                elbow_point = int(np.argmax(np.abs(np.diff(rate_of_decrease)))) + 1
+        best_k = 1
+        best_score = -1.0
+        for k in range(2, max_k + 1):
+            kmeans = KMeans(n_clusters=k, random_state=seed, n_init=10)
+            labels = kmeans.fit_predict(X)
+            if len(set(labels)) < 2:
+                continue
+            try:
+                score = silhouette_score(X, labels)
+            except ValueError:
+                continue
+            if score > best_score:
+                best_score = score
+                best_k = k
+        elbow_point = best_k
 
     elbow_point = max(1, min(elbow_point, max_k))
 
-    kmeans_clusters = KMeans(n_clusters=elbow_point, random_state=seed)
-    kmeans_clusters.fit(data)
+    kmeans_clusters = KMeans(n_clusters=elbow_point, random_state=seed, n_init=10)
+    kmeans_clusters.fit(X)
     cluster_labels = kmeans_clusters.labels_
 
     return wcss, elbow_point, kmeans_clusters, cluster_labels
@@ -977,6 +1144,9 @@ def clean_gene_summaries(summaries, threshold=0.8):
     gene_to_sentences = {}
 
     for gene, summary in summaries.items():
+        if not isinstance(summary, str) or not _text_usable_for_semantic(gene, summary):
+            cleaned_summaries[gene] = ANNOTATION_UNAVAILABLE
+            continue
         for phrase in phrases_to_remove:
             summary = re.sub(phrase, "", summary)
 
@@ -988,17 +1158,22 @@ def clean_gene_summaries(summaries, threshold=0.8):
         original_sentence_count += len(sentences)
 
     if not all_sentences:
-        return {}, 0, 0, 0, 0, 0, 0
-
-    vectorizer = TfidfVectorizer()
-    tfidf_matrix = vectorizer.fit_transform(all_sentences)
-    similarity_matrix = cosine_similarity(tfidf_matrix)
+        return cleaned_summaries, 0, 0, 0, 0, 0, 0
 
     redundant_sentences = set()
-    for i, row in enumerate(similarity_matrix):
-        for j in range(i + 1, len(row)):
-            if row[j] > threshold:
-                redundant_sentences.add(all_sentences[j])
+    if len(all_sentences) <= SENTENCE_SIM_MAX:
+        vectorizer = TfidfVectorizer()
+        tfidf_matrix = vectorizer.fit_transform(all_sentences)
+        similarity_matrix = cosine_similarity(tfidf_matrix)
+        for i, row in enumerate(similarity_matrix):
+            for j in range(i + 1, len(row)):
+                if row[j] > threshold:
+                    redundant_sentences.add(all_sentences[j])
+    else:
+        diag(
+            f"Skipping pairwise sentence similarity for {len(all_sentences)} "
+            f"sentences (limit {SENTENCE_SIM_MAX})."
+        )
 
     for gene, sentences in gene_to_sentences.items():
         first_sentence = sentences[0] if sentences else ""
@@ -1035,59 +1210,239 @@ def clean_gene_summaries(summaries, threshold=0.8):
     )
 
 
-def get_gene_summaries(genes, batch_size=100):
+def gene_annotation_from_hit(result: dict, geneinfo: str | None = "full") -> str:
+    """Map a MyGene hit to the text stored for --geneinfo full/short/none."""
+    mode = (geneinfo or "full").strip().lower()
+    name = str(result.get("name") or "").strip()
+    summary = result.get("summary")
+    cleaned_summary = ""
+    if isinstance(summary, str) and summary.strip():
+        cleaned_summary = re.sub(r"\s{2,}", " ", summary).strip()
+        cleaned_summary = re.sub(r"\[.*?\]", "", cleaned_summary)
+        cleaned_summary = re.sub(r"\. \.", ".", cleaned_summary).strip()
+    if mode == "none":
+        return ""
+    if mode == "short":
+        return name or ANNOTATION_UNAVAILABLE
+    return cleaned_summary or ANNOTATION_UNAVAILABLE
+
+
+def get_gene_summaries_for_params(genes, params) -> dict:
+    """Fetch MyGene summaries using the resolved organism/taxid on ``params``."""
+    from coreenrich.option_specs import (
+        ensure_organism,
+        geneinfo_fetches_annotations,
+        taxid_for_organism,
+    )
+
+    gene_list = [str(gene) for gene in genes]
+    organism = ensure_organism(params, gene_list)
+    mode = getattr(params, "geneinfo", "full")
+    if not geneinfo_fetches_annotations(mode):
+        status = {
+            "service": "MyGene.info",
+            "status": "skipped",
+            "reason": "geneinfo=none",
+            "requested_genes": len(gene_list),
+        }
+        _record_annotation_provenance(params, status)
+        return {gene: "" for gene in gene_list}
+    taxid = taxid_for_organism(organism)
+    summaries, status = get_gene_summaries(
+        gene_list,
+        taxid=taxid,
+        geneinfo=mode,
+        return_status=True,
+    )
+    _record_annotation_provenance(params, status)
+    return summaries
+
+
+def _record_annotation_provenance(params, status: dict) -> None:
+    """Accumulate every MyGene batch group without losing prior failures."""
+    existing = getattr(params, "annotation_provenance", None)
+    batches: list[dict] = []
+    if isinstance(existing, dict):
+        prior_batches = existing.get("batches")
+        if isinstance(prior_batches, list):
+            batches.extend(item for item in prior_batches if isinstance(item, dict))
+        elif existing:
+            batches.append(dict(existing))
+    batches.append(dict(status))
+    state_rank = {"skipped": 0, "complete": 1, "partial": 2, "unavailable": 3}
+    overall = max(
+        (str(item.get("status") or "partial") for item in batches),
+        key=lambda value: state_rank.get(value, 2),
+    )
+    params.annotation_provenance = {
+        "service": "MyGene.info",
+        "status": overall,
+        "requested_genes": sum(
+            int(item.get("requested_genes") or 0) for item in batches
+        ),
+        "unavailable_genes": sum(
+            int(item.get("unavailable_genes") or 0) for item in batches
+        ),
+        "failures": sorted(
+            {
+                str(failure)
+                for item in batches
+                for failure in (item.get("failures") or [])
+            }
+        ),
+        "batches": batches,
+    }
+
+
+def load_humannet_for_params(params, cache_dir: str | None = None):
+    """Load HumanNet when the resolved organism is human; otherwise skip."""
+    from coreenrich.option_specs import organism_uses_humannet
+
+    organism = (getattr(params, "organism", None) or "auto").strip().lower()
+    if organism in ("", "auto"):
+        organism = "human"
+    if not organism_uses_humannet(organism):
+        diag(
+            f"HumanNet is human-only; skipping network load for organism={organism!r}."
+        )
+        _record_network_provenance(
+            params, "skipped", reason=f"organism={organism}"
+        )
+        return None
+    try:
+        graph = load_humannet_graph(cache_dir=cache_dir)
+        _record_network_provenance(params, "complete")
+        return graph
+    except ResourceLimitError:
+        raise
+    except Exception as exc:
+        diag(f"Warning: Failed to load HumanNet network: {exc}")
+        _record_network_provenance(params, "unavailable", reason=str(exc))
+        return None
+
+
+def _record_network_provenance(params, status: str, *, reason: str = "") -> None:
+    if params is None:
+        return
+    params.network_provenance = {
+        "service": "HumanNet",
+        "status": status,
+        "reason": reason,
+    }
+
+
+def get_gene_summaries(
+    genes,
+    batch_size=100,
+    taxid: int | None = 9606,
+    geneinfo: str = "full",
+    *,
+    return_status: bool = False,
+):
     """
     Fetches summaries for a list of genes from MyGene.info in batches, handling API errors gracefully.
 
     Args:
         genes (list): List of gene symbols to fetch summaries for.
         batch_size (int): The number of genes to process in one batch (default is 100).
+        taxid (int | None): NCBI taxonomy id to restrict hits (9606=human). None skips filter.
+        geneinfo (str): ``full`` stores summaries, ``short`` stores gene names.
 
     Returns:
         dict: A dictionary mapping each gene to its summary or an error message if fetching failed.
     """
 
+    gene_list = [str(gene) for gene in genes]
     summaries = {}
+    mode = (geneinfo or "full").strip().lower()
+    if mode == "none":
+        result = {gene: "" for gene in gene_list}
+        status = {
+            "service": "MyGene.info",
+            "status": "skipped",
+            "reason": "geneinfo=none",
+            "requested_genes": len(gene_list),
+        }
+        return (result, status) if return_status else result
 
-    for i in range(0, len(genes), batch_size):
-        gene_batch = genes[i : i + batch_size]
+    failures: list[str] = []
+    fields = "name,symbol,taxid,entrezgene"
+    if mode == "full":
+        fields += ",summary"
+
+    for i in range(0, len(gene_list), batch_size):
+        check_run_budget()
+        gene_batch = gene_list[i : i + batch_size]
         query = ",".join(gene_batch)
 
         params = {
             "q": query,
             "scopes": "symbol",
-            "fields": "name,symbol,taxid,entrezgene,summary",
+            "fields": fields,
             "size": 1,
         }
+        if taxid is not None:
+            params["species"] = str(taxid)
 
         headers = {"content-type": "application/x-www-form-urlencoded"}
 
         try:
             response = requests.post(
-                "http://mygene.info/v3/query", data=params, headers=headers
+                MYGENE_QUERY_URL,
+                data=params,
+                headers=headers,
+                timeout=_MYGENE_TIMEOUT_SEC,
             )
 
             if response.status_code == 200:
                 results = response.json()
+                if isinstance(results, dict):
+                    results = [results]
+                if not isinstance(results, list):
+                    raise ValueError("MyGene.info returned a non-list JSON payload.")
 
                 for result in results:
+                    if not isinstance(result, dict):
+                        continue
+                    if taxid is not None:
+                        result_taxid = result.get("taxid")
+                        if result_taxid not in (taxid, str(taxid)):
+                            continue
                     gene = result.get("query", "Unknown")
-                    if "summary" in result:
-                        cleaned_summary = re.sub(
-                            r"\s{2,}", " ", result["summary"]
-                        ).strip()
-                        cleaned_summary = re.sub(r"\[.*?\]", "", cleaned_summary)
-                        cleaned_summary = re.sub(r"\. \.", ".", cleaned_summary)
-                        summaries[gene] = cleaned_summary
-                    else:
-                        summaries[gene] = "No Summary"
-            else:
-                error_message = f"Error: {response.status_code}"
+                    summaries[gene] = gene_annotation_from_hit(result, mode)
                 for gene in gene_batch:
-                    summaries[gene] = error_message
+                    summaries.setdefault(gene, ANNOTATION_UNAVAILABLE)
+            else:
+                error_message = f"HTTP {response.status_code}"
+                failures.append(error_message)
+                for gene in gene_batch:
+                    summaries[gene] = ANNOTATION_UNAVAILABLE
 
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, ValueError, TypeError) as e:
+            failures.append(type(e).__name__)
             for gene in gene_batch:
-                summaries[gene] = f"Request failed: {e}"
+                summaries[gene] = ANNOTATION_UNAVAILABLE
 
-    return summaries
+    unavailable = sum(
+        1 for value in summaries.values() if value == ANNOTATION_UNAVAILABLE
+    )
+    if failures and unavailable == len(gene_list):
+        status_name = "unavailable"
+    elif failures or unavailable:
+        status_name = "partial"
+    else:
+        status_name = "complete"
+    status = {
+        "service": "MyGene.info",
+        "status": status_name,
+        "requested_genes": len(gene_list),
+        "unavailable_genes": unavailable,
+        "failures": sorted(set(failures)),
+    }
+    if failures:
+        diag(
+            "MyGene.info annotation was "
+            f"{status_name}; {unavailable}/{len(gene_list)} genes are explicitly "
+            "marked unavailable."
+        )
+    return (summaries, status) if return_status else summaries

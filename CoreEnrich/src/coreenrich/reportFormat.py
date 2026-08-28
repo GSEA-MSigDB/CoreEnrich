@@ -4,11 +4,14 @@ Contains a cached Jinja2 environment, Markdown formatting, and an HTML
 template used to generate the final report pages.
 """
 
+import html as html_lib
 import re
 
 import markdown2
 from jinja2 import Environment, select_autoescape
 from markupsafe import Markup
+
+from coreenrich.html_safety import sanitize_markdown_html
 
 # Pre-compiled regex patterns for performance
 _BOXED_PATTERN = re.compile(r"\\boxed{(.*?)}", flags=re.DOTALL)
@@ -108,9 +111,102 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
             margin: 0 0 10px 0;
             color: #333;
         }
+        .run-status-banner {
+            border: 2px solid #9a6700;
+            background: #fff8c5;
+            color: #5d3a00;
+            padding: 14px 18px;
+            margin-bottom: 20px;
+            border-radius: 6px;
+        }
+        .run-status-banner h2 {
+            margin: 0 0 6px 0;
+            font-size: 1.1rem;
+        }
+        .run-status-banner p {
+            margin: 0;
+        }
+        .provenance {
+            margin-bottom: 20px;
+        }
+        .provenance dl {
+            display: grid;
+            grid-template-columns: minmax(150px, 220px) 1fr;
+            gap: 6px 14px;
+        }
+        .provenance dt {
+            font-weight: 600;
+        }
+        .provenance dd {
+            margin: 0;
+            overflow-wrap: anywhere;
+        }
+        .provenance code {
+            font-size: 0.85rem;
+        }
     </style>
 </head>
 <body>
+    {% if data.run_status == "partial" %}
+    <div class="run-status-banner" role="alert">
+        <h2>Partial analysis — review before use</h2>
+        <p>One or more model responses were empty or truncated. This report was preserved for diagnosis, but it is not a complete successful result.</p>
+    </div>
+    {% endif %}
+    {% if data.provenance %}
+    <details class="provenance">
+        <summary>Run provenance</summary>
+        <div class="content">
+            <dl>
+                <dt>CoreEnrich</dt>
+                <dd>{{ data.provenance.coreenrich_version }}</dd>
+                <dt>Python / platform</dt>
+                <dd>{{ data.provenance.python }} / {{ data.provenance.platform }}</dd>
+                <dt>Method</dt>
+                <dd>{{ data.provenance.method }}</dd>
+                <dt>Resolved organism</dt>
+                <dd>{{ data.provenance.resolved_organism }}</dd>
+                <dt>Run parameters SHA-256</dt>
+                <dd><code>{{ data.provenance.run_params_sha256 or "legacy run" }}</code></dd>
+                <dt>LLM calls</dt>
+                <dd>{{ data.provenance.llm_calls }}</dd>
+            </dl>
+            {% if data.provenance.model_identity %}
+            <h4>Model identity</h4>
+            <dl>
+                <dt>Backend</dt>
+                <dd>{{ data.provenance.model_identity.backend }}</dd>
+                <dt>Requested / exact</dt>
+                <dd>{{ data.provenance.model_identity.requested }} / {{ data.provenance.model_identity.exact_model }}</dd>
+                {% if data.provenance.model_identity.repo_id %}
+                <dt>Repository</dt>
+                <dd>{{ data.provenance.model_identity.repo_id }}</dd>
+                <dt>Revision</dt>
+                <dd><code>{{ data.provenance.model_identity.revision }}</code></dd>
+                <dt>Model SHA-256</dt>
+                <dd><code>{{ data.provenance.model_identity.sha256 }}</code></dd>
+                {% endif %}
+            </dl>
+            {% endif %}
+            {% if data.provenance.inputs %}
+            <h4>Input identities</h4>
+            <ul>
+                {% for input in data.provenance.inputs %}
+                <li><strong>{{ input.role }}</strong>: {{ input.path }} · {{ input.kind }} · {{ input.size }} bytes · <code>{{ input.sha256 }}</code></li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+            {% if data.provenance.annotation %}
+            <h4>External annotation</h4>
+            <p>{{ data.provenance.annotation.service }}: {{ data.provenance.annotation.status }}</p>
+            {% endif %}
+            {% if data.provenance.finish_reasons %}
+            <h4>Model completion reasons</h4>
+            <p>{{ data.provenance.finish_reasons | join(", ") }}</p>
+            {% endif %}
+        </div>
+    </details>
+    {% endif %}
     <details class="summary-box" open>
         <summary>Results summary</summary>
         <div class="summary-box-body">
@@ -188,17 +284,26 @@ def format_text(text):
     if not text:
         return ""
 
-    # Handle boxed content
-    text = _BOXED_PATTERN.sub(r'<div class="boxed">\1</div>', text)
-    # Fix list spacing
+    boxed_parts: list[str] = []
+
+    def _stash_boxed(match: re.Match) -> str:
+        boxed_parts.append(html_lib.escape(match.group(1)))
+        return f"@@COREBOXED{len(boxed_parts) - 1}@@"
+
+    text = _BOXED_PATTERN.sub(_stash_boxed, str(text))
     text = _LIST_PATTERN.sub(r"\1<br>\n", text)
 
-    # Render Markdown
     html_output = markdown2.markdown(
-        text, extras=["fenced-code-blocks", "tables", "strike", "tasklist"]
+        text,
+        extras=["fenced-code-blocks", "tables", "strike", "tasklist"],
+        safe_mode="escape",
     )
+    for index, inner in enumerate(boxed_parts):
+        html_output = html_output.replace(
+            f"@@COREBOXED{index}@@", f'<div class="boxed">{inner}</div>'
+        )
 
-    return Markup(html_output)
+    return Markup(sanitize_markdown_html(html_output))
 
 
 def get_jinja_environment():

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
-from typing import Dict
+from typing import Any, Dict
 from coreenrich import lea_paths
 
 DEFAULT_LLAMACPP_MODELS = {
@@ -63,8 +63,9 @@ MODEL_ALIASES = {
     "gemma412b": "gemma4-12b",
     "gemma426ba4b": "gemma4-26b-a4b",
     "gemma431b": "gemma4-31b",
-    "phi4mini": "phi4-mini",
-    "phi4-mini": "phi4-mini",
+    "phi4": "phi4",
+    "phi4mini": "phi4",
+    "phi4-mini": "phi4",
     "glm4.7flash": "glm-4.7-flash",
     "glm-4.7-flash": "glm-4.7-flash",
     "glm47": "glm-4.7-flash",
@@ -77,8 +78,14 @@ OPENAI_OFFERED_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
 
 _DEFAULT_OFFERED_LOCAL = ["gemma4-e2b", "gemma4-e4b", "gemma4-12b",
                           "gemma4-26b-a4b", "gemma4-31b", "phi4-mini", "glm-4.7-flash", "qwen3.6-27b"]
-_CUSTOM_MODELS_PATH = lea_paths.get_custom_models_path()
-_MODEL_PATH_MAP_PATH = lea_paths.get_model_paths_map_path()
+
+
+def _custom_models_path():
+    return lea_paths.get_custom_models_path()
+
+
+def _model_path_map_path():
+    return lea_paths.get_model_paths_map_path()
 
 
 def _safe_model_key(name: str) -> str:
@@ -140,53 +147,93 @@ def _normalize_model_entry(raw: dict) -> dict:
     return out
 
 
-def _load_model_path_map() -> Dict[str, str]:
-    if not _MODEL_PATH_MAP_PATH.exists():
+def _load_model_path_map() -> Dict[str, dict[str, Any]]:
+    path = _model_path_map_path()
+    if not path.exists():
         return {}
     try:
-        payload = json.loads(_MODEL_PATH_MAP_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(payload, dict):
         return {}
-    out: Dict[str, str] = {}
+    out: Dict[str, dict[str, Any]] = {}
     for key, val in payload.items():
-        try:
-            out[str(key)] = str(val)
-        except Exception:
+        if isinstance(val, str):
+            out[str(key)] = {"path": val}
             continue
+        if not isinstance(val, dict) or not val.get("path"):
+            continue
+        record = {
+            field: val[field]
+            for field in (
+                "path",
+                "filename",
+                "revision",
+                "sha256",
+                "size",
+                "mtime_ns",
+            )
+            if field in val
+        }
+        record["path"] = str(record["path"])
+        out[str(key)] = record
     return out
 
 
-def _save_model_path_map(cache: Dict[str, str]) -> None:
-    _MODEL_PATH_MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _MODEL_PATH_MAP_PATH.write_text(
-        json.dumps(cache, indent=2), encoding="utf-8")
+def _save_model_path_map(cache: Dict[str, dict[str, Any]]) -> None:
+    path = _model_path_map_path()
+    lea_paths.atomic_write_json(path, cache)
 
 
-def save_downloaded_model_path(repo_id: str, path: str) -> None:
-    """Persist a mapping from `repo_id` -> downloaded model path."""
+def save_downloaded_model_path(
+    repo_id: str,
+    path: str,
+    *,
+    filename: str | None = None,
+    revision: str | None = None,
+    sha256: str | None = None,
+    size: int | None = None,
+    mtime_ns: int | None = None,
+) -> bool:
+    """Persist a repository-scoped model artifact identity record."""
     try:
         if not repo_id or not path:
-            return
+            return False
         mp = _load_model_path_map()
-        mp[str(repo_id)] = str(path)
+        record: dict[str, Any] = {"path": str(path)}
+        for key, value in (
+            ("filename", filename),
+            ("revision", revision),
+            ("sha256", sha256),
+            ("size", size),
+            ("mtime_ns", mtime_ns),
+        ):
+            if value is not None and value != "":
+                record[key] = value
+        mp[str(repo_id)] = record
         _save_model_path_map(mp)
+        return True
     except Exception:
-        return
+        return False
+
+
+def get_downloaded_model_record(repo_id: str) -> dict[str, Any] | None:
+    """Return a copy of a repository's persisted artifact identity record."""
+    try:
+        if not repo_id:
+            return None
+        record = _load_model_path_map().get(str(repo_id))
+        return dict(record) if isinstance(record, dict) else None
+    except Exception:
+        return None
 
 
 def get_downloaded_model_path(repo_id: str) -> str | None:
     """Return a previously-recorded downloaded model path for `repo_id`, or None."""
-    try:
-        if not repo_id:
-            return None
-        mp = _load_model_path_map()
-        val = mp.get(str(repo_id))
-        if val:
-            return str(val)
-    except Exception:
-        pass
+    record = get_downloaded_model_record(repo_id)
+    if record and record.get("path"):
+        return str(record["path"])
     return None
 
 
@@ -205,10 +252,11 @@ def remove_downloaded_model_path(repo_id: str) -> None:
 
 
 def load_custom_llamacpp_models() -> Dict[str, dict]:
-    if not _CUSTOM_MODELS_PATH.exists():
+    path = _custom_models_path()
+    if not path.exists():
         return {}
     try:
-        payload = json.loads(_CUSTOM_MODELS_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(payload, dict):
@@ -225,8 +273,9 @@ def load_custom_llamacpp_models() -> Dict[str, dict]:
 
 
 def _save_custom_llamacpp_models(models: Dict[str, dict]) -> None:
-    _CUSTOM_MODELS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _CUSTOM_MODELS_PATH.write_text(
+    path = _custom_models_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps(models, indent=2), encoding="utf-8")
 
 
@@ -243,7 +292,7 @@ def _build_catalogs() -> tuple[Dict[str, dict], Dict[str, str], list[str]]:
     seen_local_canonical: set[str] = set()
     for key in [*_DEFAULT_OFFERED_LOCAL, *custom.keys()]:
         canonical = aliases.get(key, key)
-        if canonical in seen_local_canonical:
+        if canonical not in llm or canonical in seen_local_canonical:
             continue
         offered.append(key)
         seen_local_canonical.add(canonical)
@@ -301,4 +350,19 @@ def resolve_model_name(model: str) -> str:
     if not model:
         return model
     return _ALIASES_WITH_CUSTOM.get(model.lower(), model)
+
+
+def is_local_catalog_model(model: str) -> bool:
+    """Return True when ``model`` resolves to a llama.cpp catalog entry."""
+    if not model:
+        return False
+    return resolve_model_name(model) in LLAMACPP_MODELS
+
+
+def is_openai_model_name(model: str) -> bool:
+    """Return True for known or gpt-* OpenAI model identifiers."""
+    if not model:
+        return False
+    name = str(model).strip()
+    return name in OPENAI_OFFERED_MODELS or name.lower().startswith("gpt-")
 

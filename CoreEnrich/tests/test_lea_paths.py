@@ -1,3 +1,5 @@
+import os
+import stat
 import time
 
 import pytest
@@ -42,6 +44,18 @@ def test_find_latest_report_prefers_newest_in_run_subfolders(isolated_writable_r
 
     latest = lea_paths.find_latest_report("lea")
     assert latest == newer_report
+
+
+def test_app_writable_root_is_owner_only(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(lea_paths.Path, "home", classmethod(lambda cls: home))
+    lea_paths._hardened_writable_roots.clear()
+    root = lea_paths.app_writable_root()
+    assert root == home / ".coreenrich"
+    mode = stat.S_IMODE(root.stat().st_mode)
+    if os.name != "nt":
+        assert mode == 0o700
 
 
 def test_find_latest_report_supports_legacy_flat_layout(isolated_writable_root):

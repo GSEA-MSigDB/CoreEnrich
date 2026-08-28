@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -13,6 +17,19 @@ from typing import Any, TextIO
 RUN_LOG_FILENAME = "run.log"
 
 _run_log_path: Path | None = None
+
+
+def safe_output_stem(name: str) -> str:
+    """Sanitize ``name`` for filenames and append a stable short hash.
+
+    Distinct inputs that collapse to the same sanitized stem (for example
+    ``A/B`` and ``A B``) therefore still produce unique report names.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("._")
+    if not safe:
+        safe = "set"
+    digest = hashlib.sha256(str(name).encode("utf-8")).hexdigest()[:32]
+    return f"{safe}_{digest}"
 
 
 def str_to_bool(value: str) -> bool:
@@ -73,7 +90,7 @@ def _append_run_log(text: str) -> None:
 
 
 def begin_run_log(output_dir: str | Path) -> Path:
-    """Create ``run.log`` in the run output folder and tee future output to it."""
+    """Create ``run.log`` and tee future output to it."""
     global _run_log_path
     path = Path(output_dir) / RUN_LOG_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +106,20 @@ def clear_run_log() -> None:
     _run_log_path = None
 
 
+def ensure_stdio_streams() -> None:
+    """Reconnect stdout/stderr when a frozen noconsole process left them None."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        stream = getattr(sys, name, None)
+        if stream is not None:
+            continue
+        replacement = None
+        try:
+            replacement = os.fdopen(fd, "w", encoding="utf-8", errors="replace", closefd=False)
+        except Exception:
+            replacement = io.StringIO()
+        setattr(sys, name, replacement)
+
+
 def _print_stream(
     stream: TextIO | None,
     *values: Any,
@@ -96,16 +127,21 @@ def _print_stream(
     end: str = "\n",
     flush: bool = True,
 ) -> None:
-    if stream is None:
-        return
     text = _format_stream_text(*values, sep=sep, end=end)
-    try:
-        stream.write(text)
-    except UnicodeEncodeError:
-        enc = getattr(stream, "encoding", None) or "utf-8"
-        stream.write(text.encode(enc, errors="replace").decode(enc))
-    if flush:
-        stream.flush()
+    if stream is not None:
+        try:
+            stream.write(text)
+        except UnicodeEncodeError:
+            enc = getattr(stream, "encoding", None) or "utf-8"
+            stream.write(text.encode(enc, errors="replace").decode(enc))
+        except Exception:
+            pass
+        else:
+            if flush:
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
     _append_run_log(text)
 
 

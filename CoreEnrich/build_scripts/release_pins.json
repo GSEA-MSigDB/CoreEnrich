@@ -1,0 +1,30 @@
+{
+  "python_standalone": {
+    "release": "20260602",
+    "version": "3.11.15",
+    "base_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260602",
+    "assets": {
+      "x86_64-apple-darwin": {
+        "filename": "cpython-3.11.15+20260602-x86_64-apple-darwin-install_only.tar.gz",
+        "sha256": "88b6a8ec913f5fe4cc8334a8a2f57a1c8129e6bc9f5b6ac9580d461ce542ad9c"
+      },
+      "aarch64-apple-darwin": {
+        "filename": "cpython-3.11.15+20260602-aarch64-apple-darwin-install_only.tar.gz",
+        "sha256": "01f0de017aacd7528084dbacd46c66cfe9a0b0cd1255be0c24854b7985dd130e"
+      }
+    }
+  },
+  "vulkan_windows": {
+    "comment": "Immutable LunarG Windows X64 installer. Do not use /sdk/download/latest/.",
+    "version": "1.4.357.0",
+    "filename": "vulkansdk-windows-X64-1.4.357.0.exe",
+    "url": "https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkansdk-windows-X64-1.4.357.0.exe",
+    "sha256": "81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d"
+  },
+  "llama_cpp_python": {
+    "version": "0.3.34",
+    "filename": "llama_cpp_python-0.3.34.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/c1/2f/46487e949da42b31847853793ddbfd44c7414e94d4364c9a41f91f30af27/llama_cpp_python-0.3.34.tar.gz",
+    "sha256": "d849d286d808284f1d3ec1bd6875572430d29d1f9574a010232caa4e9cef0e35"
+  }
+}

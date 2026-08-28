@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import re
+from typing import Any
 
 
 
@@ -96,7 +97,7 @@ def _heuristic_split_untagged_reasoning(
 def process_model_response(raw_text: str) -> dict:
     """Processes raw model output to extract reasoning and main response."""
     if not raw_text:
-        return {"reasoning": "", "response": ""}
+        return {"reasoning": "", "response": "", "incomplete": True}
 
     raw_text = html.unescape(str(raw_text))
 
@@ -111,19 +112,6 @@ def process_model_response(raw_text: str) -> dict:
     think_ok = re.compile(
         r"<\s*think\b[^>]*>.*?</\s*think\b[^>]*>", re.DOTALL | re.IGNORECASE
     )
-    close_re = re.compile(r"</\s*(?:redacted_thinking|think)\b[^>]*>", re.IGNORECASE)
-    m_close = close_re.search(raw_text)
-    if m_close:
-        reasoning_prefix = raw_text[: m_close.start()]
-        reasoning_clean = re.sub(
-            r"<\s*/?\s*(?:redacted_thinking|think)\b[^>]*>",
-            "",
-            reasoning_prefix,
-            flags=re.IGNORECASE,
-        )
-        cleaned_response = raw_text[m_close.end() :].strip()
-        return {"reasoning": reasoning_clean.strip(), "response": cleaned_response}
-
     hits = _closed_reasoning_hits(raw_text)
     parts_with_pos: list[tuple[int, str]] = []
     for start, end, inner in hits:
@@ -181,6 +169,7 @@ def process_model_response(raw_text: str) -> dict:
     return {
         "reasoning": reasoning,
         "response": cleaned_response,
+        "incomplete": not bool(cleaned_response),
     }
 
 
@@ -234,10 +223,28 @@ def _collect_reasoning_strings(msg_obj) -> list[str]:
     return [x.strip() for x in out if str(x).strip()]
 
 
-def extract_response_text(response_obj: dict, is_llamacpp: bool) -> str:
+def extract_response_text(response_obj: Any, is_llamacpp: bool) -> str:
     """Extract raw response text from either llama.cpp or OpenAI response object."""
+    if isinstance(response_obj, dict):
+        choices = response_obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        message = choices[0].get("message") or {}
+        if not isinstance(message, dict):
+            return ""
+        text = _coerce_content_to_text(message.get("content"))
+        reasoning = "\n\n".join(
+            str(message.get(key)).strip()
+            for key in ("reasoning", "reasoning_content")
+            if message.get(key)
+        ).strip()
+        if reasoning:
+            return f"<think>{reasoning}</think>\n{text}" if text else (
+                f"<think>{reasoning}</think>"
+            )
+        return text
     if is_llamacpp:
-        return response_obj["choices"][0]["message"]["content"] or ""
+        return response_obj.choices[0].message.content or ""
 
     msg = response_obj.choices[0].message
     text = _coerce_content_to_text(getattr(msg, "content", None))
@@ -249,3 +256,115 @@ def extract_response_text(response_obj: dict, is_llamacpp: bool) -> str:
             return f"<think>{reasoning_blob}</think>\n{text}"
         return f"<think>{reasoning_blob}</think>"
     return text or ""
+
+
+def extract_finish_reason(response_obj) -> str:
+    """Return provider finish_reason when present (``stop``, ``length``, ...)."""
+    if response_obj is None:
+        return ""
+    if isinstance(response_obj, dict):
+        choices = response_obj.get("choices") or []
+        if choices:
+            first = choices[0]
+            if isinstance(first, dict):
+                return str(first.get("finish_reason") or "")
+        return str(response_obj.get("finish_reason") or "")
+    choices = getattr(response_obj, "choices", None) or []
+    if choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            return str(first.get("finish_reason") or "")
+        return str(getattr(first, "finish_reason", "") or "")
+    return ""
+
+
+def extract_refusal(response_obj) -> str:
+    """Return an explicit provider refusal message when present."""
+    if response_obj is None:
+        return ""
+    choices = (
+        response_obj.get("choices") or []
+        if isinstance(response_obj, dict)
+        else getattr(response_obj, "choices", None) or []
+    )
+    if not choices:
+        return ""
+    first = choices[0]
+    message = (
+        first.get("message") or {}
+        if isinstance(first, dict)
+        else getattr(first, "message", None)
+    )
+    if isinstance(message, dict):
+        refusal = message.get("refusal")
+    else:
+        refusal = getattr(message, "refusal", None)
+    return _coerce_content_to_text(refusal).strip()
+
+
+def extract_usage(response_obj) -> dict:
+    """Return normalized provider token usage when it is available."""
+    if response_obj is None:
+        return {}
+    usage = (
+        response_obj.get("usage")
+        if isinstance(response_obj, dict)
+        else getattr(response_obj, "usage", None)
+    )
+    if usage is None:
+        return {}
+    if isinstance(usage, dict):
+        raw = dict(usage)
+    elif callable(getattr(usage, "model_dump", None)):
+        raw = dict(usage.model_dump())
+    else:
+        raw = {
+            name: getattr(usage, name)
+            for name in (
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "input_tokens",
+                "output_tokens",
+            )
+            if getattr(usage, name, None) is not None
+        }
+    normalized = {
+        "prompt_tokens": raw.get("prompt_tokens", raw.get("input_tokens")),
+        "completion_tokens": raw.get(
+            "completion_tokens", raw.get("output_tokens")
+        ),
+        "total_tokens": raw.get("total_tokens"),
+    }
+    result: dict[str, int] = {}
+    for key, value in normalized.items():
+        if value is None:
+            continue
+        try:
+            result[key] = int(value)
+        except (TypeError, ValueError):
+            continue
+    if "total_tokens" not in result and (
+        "prompt_tokens" in result or "completion_tokens" in result
+    ):
+        result["total_tokens"] = result.get("prompt_tokens", 0) + result.get(
+            "completion_tokens", 0
+        )
+    return result
+
+
+def is_length_truncated(response_obj) -> bool:
+    reason = extract_finish_reason(response_obj).lower()
+    return reason in {"length", "max_tokens", "length_capped"}
+
+
+def is_successful_completion(response_obj) -> bool:
+    """Return true only for an explicit normal text-generation termination."""
+    return (
+        extract_finish_reason(response_obj).strip().lower()
+        in {
+            "stop",
+            "end_turn",
+        }
+        and not extract_refusal(response_obj)
+    )

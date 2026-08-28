@@ -1,0 +1,413 @@
+"""Release manifest and frozen-worker smoke regressions."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from coreenrich import lea_paths
+
+
+BUILD_SCRIPTS = Path(__file__).resolve().parents[1] / "build_scripts"
+REPOSITORY_ROOT = BUILD_SCRIPTS.parents[1]
+sys.path.insert(0, str(BUILD_SCRIPTS))
+import build_utils  # noqa: E402
+import lea_launcher  # noqa: E402
+import release_integrity  # noqa: E402
+import universal2_wheels  # noqa: E402
+
+
+def test_release_manifest_roundtrip_and_tamper_detection(tmp_path: Path):
+    release_root = tmp_path / "dist"
+    bundle = release_root / "CoreEnrich"
+    bundle.mkdir(parents=True)
+    (bundle / "CoreEnrich.exe").write_bytes(b"gui")
+    (bundle / "payload.bin").write_bytes(b"data")
+    (release_root / "pip-freeze.txt").write_text("pkg==1\n", encoding="utf-8")
+
+    manifest = release_integrity.write_release_manifest(release_root)
+    release_integrity.verify_release_manifest(release_root, manifest)
+
+    (bundle / "payload.bin").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="changed"):
+        release_integrity.verify_release_manifest(release_root, manifest)
+
+
+def test_release_manifest_rejects_unexpected_files(tmp_path: Path):
+    release_root = tmp_path / "dist"
+    release_root.mkdir()
+    (release_root / "artifact.bin").write_bytes(b"one")
+    manifest = release_integrity.write_release_manifest(release_root)
+    (release_root / "extra.bin").write_bytes(b"two")
+
+    with pytest.raises(ValueError, match="unexpected"):
+        release_integrity.verify_release_manifest(release_root, manifest)
+
+
+def test_release_lock_metadata_detects_stale_exports(tmp_path: Path):
+    (tmp_path / "build_scripts").mkdir()
+    for relative in release_integrity._LOCK_INPUTS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{relative}\n", encoding="utf-8")
+    metadata = tmp_path / "build_scripts" / "release-lock-metadata.json"
+    release_integrity.write_release_lock_metadata(tmp_path, metadata)
+    release_integrity.verify_release_lock_metadata(tmp_path, metadata)
+
+    (tmp_path / "uv.lock").write_text("changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="stale"):
+        release_integrity.verify_release_lock_metadata(tmp_path, metadata)
+
+
+def test_cyclonedx_sbom_is_bound_to_runtime_lock(tmp_path: Path, monkeypatch):
+    class FakeDist:
+        def __init__(self, name: str, version: str):
+            self.metadata = {"Name": name, "License-Expression": "MIT"}
+            self.version = version
+
+    monkeypatch.setattr(
+        release_integrity.importlib.metadata,
+        "distributions",
+        lambda: [
+            FakeDist("CoreEnrich", "0.1"),
+            FakeDist("llama-cpp-python", "0.3.34"),
+            FakeDist("PySide6", "6.11.1"),
+        ],
+    )
+    monkeypatch.setattr(
+        release_integrity.platform,
+        "python_version",
+        release_integrity.pinned_python_version,
+    )
+    requirements = tmp_path / "runtime.lock"
+    requirements.write_text("PySide6==6.11.1 \\\n  --hash=sha256:" + "a" * 64, encoding="utf-8")
+    uv_lock = tmp_path / "uv.lock"
+    uv_lock.write_text("locked\n", encoding="utf-8")
+    sbom = tmp_path / "sbom.cdx.json"
+    release_integrity.write_cyclonedx_sbom(
+        sbom,
+        requirements_path=requirements,
+        lock_path=uv_lock,
+        architectures=["x86_64", "arm64"],
+    )
+    release_integrity.verify_cyclonedx_sbom(
+        sbom,
+        lock_path=uv_lock,
+        requirements_path=requirements,
+        architectures=["arm64", "x86_64"],
+    )
+
+    uv_lock.write_text("tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match"):
+        release_integrity.verify_cyclonedx_sbom(
+            sbom,
+            lock_path=uv_lock,
+            requirements_path=requirements,
+            architectures=["arm64", "x86_64"],
+        )
+
+
+def test_release_lock_metadata_is_portable_across_line_endings(tmp_path: Path):
+    for relative in release_integrity._LOCK_INPUTS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"first\r\nsecond\r\n")
+    metadata = tmp_path / "build_scripts" / "release-lock-metadata.json"
+    release_integrity.write_release_lock_metadata(tmp_path, metadata)
+
+    for relative in release_integrity._LOCK_INPUTS:
+        (tmp_path / relative).write_bytes(b"first\nsecond\n")
+
+    release_integrity.verify_release_lock_metadata(tmp_path, metadata)
+
+
+def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
+    calls: list[str] = []
+
+    def fake_run(_exe, argument):
+        calls.append(argument)
+        if argument == "--lea-smoke-llama":
+            return subprocess.CompletedProcess(
+                [],
+                0,
+                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\nRUNTIME_MPL_PIL_OK=1\n",
+            stderr="RUNTIME_IO_STDERR_OK=1\n",
+        )
+
+    monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
+    output = release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+    assert calls == ["--lea-smoke-llama", "--lea-smoke-io"]
+    assert "RUNTIME_IO_RUN_LOG_OK=1" in output
+    assert "RUNTIME_MPL_PIL_OK=1" in output
+
+
+def test_frozen_smoke_requires_matplotlib_pil_marker(monkeypatch):
+    def fake_run(_exe, argument):
+        if argument == "--lea-smoke-llama":
+            return subprocess.CompletedProcess(
+                [],
+                0,
+                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\n",
+            stderr="RUNTIME_IO_STDERR_OK=1\n",
+        )
+
+    monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
+    with pytest.raises(RuntimeError, match="matplotlib/PIL"):
+        release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+
+
+def test_pyinstaller_spec_keeps_pillow_for_matplotlib():
+    spec = (BUILD_SCRIPTS / "CoreEnrich.spec").read_text(encoding="utf-8")
+    utils = (BUILD_SCRIPTS / "build_utils.py").read_text(encoding="utf-8")
+    assert '"PIL"' not in spec
+    assert '"Pillow"' not in spec
+    assert '"PIL"' in utils
+    assert '"PIL.Image"' in utils
+
+
+def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_run(_exe, argument, architecture=None):
+        calls.append((argument, architecture))
+        if argument == "--lea-smoke-llama":
+            return subprocess.CompletedProcess(
+                [],
+                0,
+                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\nRUNTIME_MPL_PIL_OK=1\n",
+            stderr="RUNTIME_IO_STDERR_OK=1\n",
+        )
+
+    monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
+    release_integrity.smoke_frozen_worker(
+        Path("CoreEnrich"), architecture="arm64"
+    )
+    assert calls == [
+        ("--lea-smoke-llama", "arm64"),
+        ("--lea-smoke-io", "arm64"),
+    ]
+
+
+def test_source_worker_io_smoke_emits_all_markers(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        lea_launcher._io_smoke_main()
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 0
+    assert "RUNTIME_IO_STDOUT_OK=1" in captured.out
+    assert "RUNTIME_IO_RUN_LOG_OK=1" in captured.out
+    assert "RUNTIME_MPL_PIL_OK=1" in captured.out
+    assert "RUNTIME_IO_STDERR_OK=1" in captured.err
+
+
+def test_frozen_runtime_uses_the_gui_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gui = tmp_path / "CoreEnrich.exe"
+    gui.write_bytes(b"gui")
+    monkeypatch.setattr(lea_paths, "is_pyinstaller_bundle", lambda: True)
+    monkeypatch.setattr(lea_paths.sys, "platform", "win32")
+    monkeypatch.setattr(lea_paths.sys, "executable", str(gui))
+    assert lea_paths.frozen_runtime_executable() == gui
+
+
+def test_foreign_qt_binaries_from_conda_path_are_dropped():
+    binaries = [
+        (r"C:\venv\Lib\site-packages\PySide6\Qt6Core.dll", "PySide6"),
+        (r"C:\venv\Lib\site-packages\PySide6\Qt6Widgets.dll", "PySide6"),
+        (r"C:\Users\me\anaconda3\Library\bin\Qt6Core.dll", "."),
+        (r"C:\Users\me\anaconda3\Library\bin\Qt6Gui.dll", "."),
+        (r"C:\venv\Lib\site-packages\shiboken6\shiboken6.abi3.dll", "shiboken6"),
+        ("/opt/conda/lib/libQt6Core.so.6", "."),
+        (
+            "/opt/venv/lib/python3.11/site-packages/PySide6/Qt/lib/libQt6Core.so.6",
+            "PySide6",
+        ),
+    ]
+    kept = build_utils._drop_foreign_qt_binaries(binaries)
+    assert kept == [
+        (r"C:\venv\Lib\site-packages\PySide6\Qt6Core.dll", "PySide6"),
+        (r"C:\venv\Lib\site-packages\PySide6\Qt6Widgets.dll", "PySide6"),
+        (r"C:\venv\Lib\site-packages\shiboken6\shiboken6.abi3.dll", "shiboken6"),
+        (
+            "/opt/venv/lib/python3.11/site-packages/PySide6/Qt/lib/libQt6Core.so.6",
+            "PySide6",
+        ),
+    ]
+
+
+def test_conda_prefix_binaries_are_dropped_from_pyinstaller_collection():
+    binaries = [
+        (r"C:\venv\Lib\site-packages\PySide6\icuuc.dll", "PySide6"),
+        (r"C:\Users\me\anaconda3\Library\bin\icuuc.dll", "."),
+        (r"C:\Users\me\anaconda3\Library\bin\MSVCP140.dll", "."),
+        (r"C:\Users\me\miniconda3\Library\bin\zlib.dll", "."),
+        (r"C:\venv\Scripts\python.exe", "."),
+    ]
+    kept = build_utils._drop_conda_sourced_binaries(binaries)
+    assert kept == [
+        (r"C:\venv\Lib\site-packages\PySide6\icuuc.dll", "PySide6"),
+        (r"C:\venv\Scripts\python.exe", "."),
+    ]
+
+
+def test_frozen_gui_smoke_timeout_includes_captured_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    def fake_run(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(
+            ["CoreEnrich.exe", "--lea-smoke-gui"],
+            120,
+            output="",
+            stderr="ImportError: DLL load failed while importing QtWidgets\n",
+        )
+
+    monkeypatch.setattr(release_integrity.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="QtWidgets") as exc_info:
+        release_integrity.smoke_frozen_gui(tmp_path / "CoreEnrich.exe")
+    assert "timed out" in str(exc_info.value)
+
+
+def test_release_workflows_build_both_platforms_and_publish_signed_only():
+    test_workflow = (
+        REPOSITORY_ROOT / ".github" / "workflows" / "pytest.yml"
+    ).read_text(encoding="utf-8")
+    build_workflow = (
+        REPOSITORY_ROOT / ".github" / "workflows" / "release-build.yml"
+    ).read_text(encoding="utf-8")
+    publish_workflow = (
+        REPOSITORY_ROOT / ".github" / "workflows" / "release-publish.yml"
+    ).read_text(encoding="utf-8")
+    assert "runs-on: windows-latest" in build_workflow
+    assert "runs-on: macos-15" in build_workflow
+    assert "build_release_windows.ps1" in build_workflow
+    assert "build_release_macos.sh" in build_workflow
+    assert "verify-manifest" in build_workflow
+    assert "attest-build-provenance@977bb373" in build_workflow
+    assert "actions/checkout@v" not in build_workflow
+    assert "actions/setup-python@v" not in build_workflow
+    assert "smoke-frozen" in (
+        BUILD_SCRIPTS / "build_release_windows.ps1"
+    ).read_text(encoding="utf-8")
+    assert "smoke-frozen" in (
+        BUILD_SCRIPTS / "build_release_macos.sh"
+    ).read_text(encoding="utf-8")
+    assert "WINDOWS_CERTIFICATE_PFX_BASE64" in publish_workflow
+    assert "APPLE_CERTIFICATE_P12_BASE64" in publish_workflow
+    assert "needs: [windows, macos]" in publish_workflow
+    assert "stage draft release, and publish" in publish_workflow
+    assert "gh release edit" in publish_workflow
+    assert "--draft=false" in publish_workflow
+    assert "already public; refusing" in publish_workflow
+    assert "Draft release already contains assets" in publish_workflow
+    assert "asset set is not exact" in publish_workflow
+    assert "persist-credentials: false" in publish_workflow
+    assert "smoke-frozen-gui" in publish_workflow
+    assert "verify-universal2" in publish_workflow
+    assert "actions/upload-artifact@v" not in publish_workflow
+    assert "actions/download-artifact@v" not in publish_workflow
+    assert "verify-lock-metadata" in test_workflow
+
+
+def test_pyinstaller_spec_builds_a_single_noconsole_gui():
+    spec = (BUILD_SCRIPTS / "CoreEnrich.spec").read_text(encoding="utf-8")
+    assert 'name="CoreEnrich"' in spec
+    assert "CoreEnrichWorker" not in spec
+    assert "console=False" in spec
+    assert "console=True" not in spec
+
+
+def test_signing_scripts_fail_closed_and_verify_signatures():
+    windows = (BUILD_SCRIPTS / "sign_release_windows.ps1").read_text(
+        encoding="utf-8"
+    )
+    macos = (BUILD_SCRIPTS / "sign_release_macos.sh").read_text(encoding="utf-8")
+    assert "refusing an unsigned release" in windows
+    assert "verify /pa /v" in windows.lower()
+    assert "refusing an unsigned release" in macos
+    assert "notarytool submit" in macos
+    assert "stapler staple" in macos
+    assert "spctl --assess" in macos
+
+
+def test_release_dependencies_and_native_source_are_hash_locked():
+    windows = (BUILD_SCRIPTS / "build_release_windows.ps1").read_text(
+        encoding="utf-8"
+    )
+    macos = (BUILD_SCRIPTS / "build_release_macos.sh").read_text(encoding="utf-8")
+    universal = (BUILD_SCRIPTS / "universal2_wheels.py").read_text(encoding="utf-8")
+    for relative in (
+        "requirements-release.lock",
+        "requirements-release-no-llama.lock",
+        "requirements-runtime-no-llama.lock",
+        "release-lock-metadata.json",
+    ):
+        assert (BUILD_SCRIPTS / relative).is_file()
+    assert "--require-hashes" in windows
+    assert "--no-build-isolation" in windows
+    assert "verify-lock-metadata" in windows
+    assert "MAX_PATH" in windows
+    assert "Initialize-ShortNativeBuildTemp" in windows
+    assert "Get-IsolatedWindowsPath" in windows
+    assert "--require-hashes" in macos
+    assert "verify-lock-metadata" in macos
+    assert "write-sbom" in windows
+    assert "write-sbom" in macos
+    assert "smoke-frozen-gui" in windows
+    assert "--architecture" in macos
+    assert "verify-universal2" in macos
+    assert "abetlen.github.io" not in universal
+    assert "verify_file_digest" in universal
+
+
+def test_universal2_llama_builds_use_architecture_native_pythons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config = universal2_wheels.Config(
+        project_root=tmp_path,
+        venv_python=tmp_path / "universal-python",
+        arm_python=tmp_path / "arm-python",
+        x86_python=tmp_path / "x86-python",
+        downloads=tmp_path / "downloads",
+        requirements_lock=tmp_path / "runtime.lock",
+        llama_version="0.3.34",
+        llama_filename="llama.tar.gz",
+        llama_url="https://example.invalid/llama.tar.gz",
+        llama_sha256="a" * 64,
+    )
+    builder = universal2_wheels.Universal2WheelBuilder(config)
+    source = tmp_path / "llama.tar.gz"
+    calls: list[tuple[Path, dict[str, str]]] = []
+
+    monkeypatch.setattr(builder, "_verified_llama_sdist", lambda: source)
+
+    def fake_run_pip(python: Path, *_args: str, env=None):
+        calls.append((python, env or {}))
+
+    monkeypatch.setattr(universal2_wheels, "run_pip", fake_run_pip)
+    builder._build_llama_arm()
+    builder._build_llama_x86()
+
+    assert [call[0] for call in calls] == [config.arm_python, config.x86_python]
+    assert "CMAKE_OSX_ARCHITECTURES=arm64" in calls[0][1]["CMAKE_ARGS"]
+    assert "CMAKE_OSX_ARCHITECTURES=x86_64" in calls[1][1]["CMAKE_ARGS"]

@@ -1,10 +1,20 @@
 """Token estimation helper using tiktoken with a safe fallback.
 
 Provides utilities to estimate token counts for system and user prompts.
+When a loaded llama.cpp client is available, prefer its GGUF tokenizer.
 """
-from typing import Optional, Dict
+from typing import Any, Optional, Dict
 
 _cached_encodings: Dict[str, object] = {}
+
+PROMPT_NCTX_OUTPUT_RESERVE = 512
+PROMPT_NCTX_TEMPLATE_OVERHEAD = 64
+PROMPT_NCTX_MARGIN = PROMPT_NCTX_OUTPUT_RESERVE + PROMPT_NCTX_TEMPLATE_OVERHEAD
+MIN_COMPLETION_TOKENS = 32
+
+
+class InsufficientContextError(ValueError):
+    """Raised when n_ctx cannot hold the prompt plus a minimum completion."""
 
 
 def _get_encoding(model: Optional[str] = None):
@@ -64,3 +74,137 @@ def estimate_prompt_tokens(system_prompt: str, user_prompt: str, model: Optional
     s = estimate_tokens(system_prompt or "", model=model)
     u = estimate_tokens(user_prompt or "", model=model)
     return {"system_tokens": int(s), "user_tokens": int(u), "total_tokens": int(s + u)}
+
+
+def _llama_tokenize(client: Any, text: str) -> list | None:
+    """Return token ids from a llama.cpp client, or None if unavailable."""
+    if client is None or not text:
+        return None
+    tokenize = getattr(client, "tokenize", None)
+    if not callable(tokenize):
+        inner = getattr(client, "_llm", None)
+        tokenize = getattr(inner, "tokenize", None) if inner is not None else None
+    if not callable(tokenize):
+        return None
+    data = text.encode("utf-8")
+    try:
+        try:
+            toks = tokenize(data, add_bos=False)
+        except TypeError:
+            toks = tokenize(data)
+        return list(toks)
+    except Exception:
+        return None
+
+
+def count_tokens_with_model(
+    text: str, client: Any = None, model: Optional[str] = None
+) -> int:
+    """Count tokens with the loaded GGUF tokenizer when present, else tiktoken."""
+    if not text:
+        return 0
+    toks = _llama_tokenize(client, text)
+    if toks is not None:
+        return len(toks)
+    return estimate_tokens(text, model=model)
+
+
+def _render_chat_prompt(
+    system_prompt: str,
+    user_prompt: str,
+    client: Any,
+    chat_template_kwargs: dict | None,
+) -> str | None:
+    """Render messages with an available model chat-template implementation."""
+    if client is None:
+        return None
+    messages = [
+        {"role": "system", "content": system_prompt or ""},
+        {"role": "user", "content": user_prompt or ""},
+    ]
+    targets = [client]
+    inner = getattr(client, "_llm", None)
+    if inner is not None and inner is not client:
+        targets.append(inner)
+    template_kwargs = dict(chat_template_kwargs or {})
+    for target in targets:
+        apply_template = getattr(target, "apply_chat_template", None)
+        if not callable(apply_template):
+            continue
+        attempts = [
+            {
+                "tokenize": False,
+                "add_generation_prompt": True,
+                **template_kwargs,
+            },
+            {"add_generation_prompt": True, **template_kwargs},
+            {"tokenize": False, "add_generation_prompt": True},
+            {"add_generation_prompt": True},
+        ]
+        for kwargs in attempts:
+            try:
+                rendered = apply_template(messages, **kwargs)
+            except (TypeError, ValueError):
+                continue
+            except Exception:
+                break
+            if isinstance(rendered, bytes):
+                return rendered.decode("utf-8", errors="replace")
+            if isinstance(rendered, str):
+                return rendered
+    return None
+
+
+def count_chat_prompt_tokens(
+    system_prompt: str,
+    user_prompt: str,
+    client: Any = None,
+    model: Optional[str] = None,
+    chat_template_kwargs: dict | None = None,
+) -> int:
+    """Count tokens for a system+user pair, including chat-template overhead."""
+    rendered = _render_chat_prompt(
+        system_prompt,
+        user_prompt,
+        client,
+        chat_template_kwargs,
+    )
+    if rendered is not None:
+        return count_tokens_with_model(rendered, client=client, model=model)
+
+    combined = f"{system_prompt or ''}\n{user_prompt or ''}"
+    counted = count_tokens_with_model(combined, client=client, model=model)
+    if client is not None and _llama_tokenize(client, combined) is not None:
+        return counted + PROMPT_NCTX_TEMPLATE_OVERHEAD
+    meta = estimate_prompt_tokens(system_prompt or "", user_prompt or "", model=model)
+    return int(meta["total_tokens"]) + PROMPT_NCTX_TEMPLATE_OVERHEAD
+
+
+def required_nctx_for_prompt_tokens(
+    prompt_tokens: int, reserve: int = PROMPT_NCTX_OUTPUT_RESERVE
+) -> int:
+    """Minimum n_ctx that can hold ``prompt_tokens`` plus a completion reserve.
+
+    ``prompt_tokens`` should already include chat-template overhead from
+    ``count_chat_prompt_tokens``.
+    """
+    return max(1, int(prompt_tokens) + int(reserve))
+
+
+def output_token_budget(
+    n_ctx: int,
+    prompt_tokens: int,
+    reserve: int = PROMPT_NCTX_OUTPUT_RESERVE,
+) -> int:
+    """Max generation tokens that still fit in ``n_ctx``.
+
+    ``prompt_tokens`` should already include chat-template overhead.
+    """
+    remaining = int(n_ctx) - int(prompt_tokens)
+    allowed = min(int(reserve), remaining)
+    if allowed < MIN_COMPLETION_TOKENS:
+        raise InsufficientContextError(
+            f"Prompt needs {int(prompt_tokens)} tokens plus at least "
+            f"{MIN_COMPLETION_TOKENS} completion tokens, but n_ctx is {int(n_ctx)}."
+        )
+    return allowed

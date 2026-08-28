@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "exceptions": [
+    {
+      "id": "PYSEC-2026-2447",
+      "package": "diskcache",
+      "affected": "<=5.6.3",
+      "expires": "2026-11-15",
+      "reason": "Transitive llama-cpp-python dependency with no fixed release. CoreEnrich does not import or call diskcache, does not accept a shared cache path, and stores app caches under the current user's writable root. Reassess when diskcache publishes a fix or before the expiry date."
+    }
+  ]
+}

@@ -13,8 +13,13 @@ from coreenrich.gsea_parse import (
     filter_gsea_results,
     find_edb_and_rnk,
     find_results_edb_zip_member,
+    GseaPairingError,
+    GmtParseError,
+    inspect_gsea_input,
     load_gsea_results_table,
     parse_edb_file,
+    parse_gmt_file,
+    validate_hit_indices,
 )
 
 
@@ -136,6 +141,146 @@ def test_find_edb_and_rnk(edb_tree: Path):
     assert edb is not None and edb.endswith("results.edb")
     assert rnk is not None and rnk.endswith(".rnk")
     assert "edb" in rnk.replace("\\", "/")
+
+
+def test_find_edb_and_rnk_does_not_pair_across_runs(tmp_path: Path):
+    run_a = tmp_path / "runA" / "edb"
+    run_b = tmp_path / "runB" / "edb"
+    run_a.mkdir(parents=True)
+    run_b.mkdir(parents=True)
+    (run_a / "results.edb").write_text(_EDB_XML, encoding="utf-8")
+    (run_b / "ranks.rnk").write_text("GENE\t1.0\n", encoding="utf-8")
+
+    edb, rnk = find_edb_and_rnk(str(tmp_path))
+    assert edb is not None and edb.endswith("results.edb")
+    assert "runA" in edb.replace("\\", "/")
+    assert rnk is None
+
+
+def test_find_edb_and_rnk_rejects_multiple_edb_files(tmp_path: Path):
+    for name in ("runA", "runB"):
+        edb_dir = tmp_path / name / "edb"
+        edb_dir.mkdir(parents=True)
+        (edb_dir / "results.edb").write_text(_EDB_XML, encoding="utf-8")
+        (edb_dir / "ranks.rnk").write_text("GENE\t1.0\n", encoding="utf-8")
+
+    with pytest.raises(GseaPairingError, match="Multiple results.edb"):
+        find_edb_and_rnk(str(tmp_path))
+
+
+def test_find_edb_and_rnk_rejects_multiple_rnk_files(tmp_path: Path):
+    edb_dir = tmp_path / "edb"
+    edb_dir.mkdir()
+    (edb_dir / "results.edb").write_text(_EDB_XML, encoding="utf-8")
+    (edb_dir / "a.rnk").write_text("GENE\t1.0\n", encoding="utf-8")
+    (edb_dir / "b.rnk").write_text("GENE\t2.0\n", encoding="utf-8")
+
+    with pytest.raises(GseaPairingError, match="Multiple .rnk"):
+        find_edb_and_rnk(str(tmp_path))
+
+
+def test_validate_hit_indices_rejects_out_of_range():
+    assert validate_hit_indices([0, 2], rnk_length=3, geneset="SET") == [0, 2]
+    with pytest.raises(GseaPairingError, match="outside ranked list"):
+        validate_hit_indices([0, 5], rnk_length=3, geneset="SET")
+
+
+def test_parse_gmt_splits_on_tabs_not_spaces(tmp_path: Path):
+    gmt = tmp_path / "sets.gmt"
+    gmt.write_text(
+        "SET_A\tDescription with spaces\tTP53\tBAX\n",
+        encoding="utf-8",
+    )
+    rows = parse_gmt_file(str(gmt))
+    assert rows == [("SET_A", "Description with spaces", ["TP53", "BAX"])]
+
+
+def test_parse_gmt_rejects_duplicates_and_whitespace_split_genes(tmp_path: Path):
+    gmt = tmp_path / "bad.gmt"
+    gmt.write_text(
+        "SET_A\tdesc\tTP53\nSET_A\tother\tBAX\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(GmtParseError, match="Duplicate gene-set name"):
+        parse_gmt_file(str(gmt))
+
+
+def test_parse_gmt_rejects_control_characters(tmp_path: Path):
+    gmt = tmp_path / "bad-control.gmt"
+    gmt.write_text("SET_A\tdesc\tTP53\u2028BAX\n", encoding="utf-8")
+    with pytest.raises(GmtParseError, match="control character"):
+        parse_gmt_file(str(gmt))
+
+
+def test_gsea_preflight_rejects_probability_outside_unit_interval(tmp_path: Path):
+    run = tmp_path / "run"
+    edb = run / "edb"
+    edb.mkdir(parents=True)
+    (edb / "results.edb").write_text(
+        '<EDB><DTG GENESET="C5#SET" NES="1.5" NP="-0.01" FDR="0.1" '
+        'HIT_INDICES="0 1" RANK_AT_ES="1" RANK_SCORE_AT_ES="0.5"/></EDB>',
+        encoding="utf-8",
+    )
+    (edb / "ranks.rnk").write_text("G0\t2\nG1\t1\n", encoding="utf-8")
+    with pytest.raises(GseaPairingError, match="NP"):
+        inspect_gsea_input(str(run))
+
+
+@pytest.mark.parametrize(
+    ("hits", "rank_at_es", "nes", "message"),
+    [
+        ("", "1", "1.5", "no HIT_INDICES"),
+        ("0 0", "1", "1.5", "duplicate HIT_INDICES"),
+        ("0", "3", "1.5", "outside ranked list"),
+        ("2", "1", "1.5", "no leading-edge hits"),
+        ("0", "1", "-1.5", "no leading-edge hits"),
+    ],
+)
+def test_gsea_preflight_rejects_inconsistent_leading_edge_metadata(
+    tmp_path: Path,
+    hits: str,
+    rank_at_es: str,
+    nes: str,
+    message: str,
+):
+    run = tmp_path / "run"
+    edb = run / "edb"
+    edb.mkdir(parents=True)
+    (edb / "results.edb").write_text(
+        '<EDB><DTG GENESET="C5#SET" '
+        f'NES="{nes}" NP="0.01" FDR="0.1" HIT_INDICES="{hits}" '
+        f'RANK_AT_ES="{rank_at_es}" RANK_SCORE_AT_ES="0.5"/></EDB>',
+        encoding="utf-8",
+    )
+    (edb / "ranks.rnk").write_text(
+        "G0\t3\nG1\t2\nG2\t1\n", encoding="utf-8"
+    )
+    with pytest.raises(GseaPairingError, match=message):
+        inspect_gsea_input(str(run))
+
+
+@pytest.mark.parametrize(
+    ("ranks", "message"),
+    [
+        ("TP53\t2\nTP53\t1\n", "duplicate gene identifier"),
+        ("TP53\tinf\nBAX\t1\n", "non-finite rank"),
+        ("TP53\tnot-a-number\nBAX\t1\n", "non-numeric rank"),
+    ],
+)
+def test_gsea_preflight_rejects_ambiguous_ranked_lists(
+    tmp_path: Path, ranks: str, message: str
+):
+    run = tmp_path / "run"
+    edb = run / "edb"
+    edb.mkdir(parents=True)
+    (edb / "results.edb").write_text(
+        '<EDB><DTG GENESET="C5#SET" NES="1.5" NP="0.01" FDR="0.1" '
+        'HIT_INDICES="0" RANK_AT_ES="0" RANK_SCORE_AT_ES="0.5"/></EDB>',
+        encoding="utf-8",
+    )
+    (edb / "ranks.rnk").write_text(ranks, encoding="utf-8")
+    with pytest.raises(GseaPairingError, match=message):
+        inspect_gsea_input(str(run))
 
 
 def test_parse_edb_file_direct(edb_tree: Path):

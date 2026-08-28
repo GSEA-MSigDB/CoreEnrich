@@ -50,6 +50,46 @@ _LAYER_IDX_PATTERN = re.compile(
 _SESSION_FIT_CACHE: dict[str, Any] = {}
 
 
+def hardware_fit_fingerprint() -> str:
+    """Coarse host fingerprint so persisted fit is not reused after hardware changes."""
+    mem = _get_system_memory_bytes() or 0
+    mem_bucket = mem // (256 * 1024 * 1024)
+    machine = ""
+    try:
+        import platform
+
+        machine = platform.machine() or ""
+    except Exception:
+        machine = ""
+    return f"{sys.platform}:{machine}:{mem_bucket}"
+
+
+def _fit_fingerprint_matches(entry: dict[str, Any]) -> bool:
+    stored = str(entry.get("hardware_fingerprint") or "")
+    return bool(stored) and stored == hardware_fit_fingerprint()
+
+
+def apply_manual_fit_overrides(
+    fit_params: dict[str, Any] | None,
+    *,
+    n_ctx: int | None = None,
+    n_gpu_layers: int | None = None,
+    model_compute: str | None = None,
+) -> dict[str, Any]:
+    """Merge advertised CLI compute overrides into a fit plan."""
+    fit = dict(fit_params or {})
+    compute = (model_compute or "automatic").strip().lower()
+    if compute == "cpu_only":
+        fit["n_gpu_layers"] = 0
+    elif compute == "gpu_only":
+        fit["n_gpu_layers"] = int(fit.get("n_gpu_layers") or 0) or 999
+    if n_gpu_layers is not None:
+        fit["n_gpu_layers"] = int(n_gpu_layers)
+    if n_ctx is not None:
+        fit["n_ctx"] = int(n_ctx)
+    return fit
+
+
 def default_user_fit_cache_path() -> Path:
     return get_model_fit_cache_path()
 
@@ -77,13 +117,22 @@ def save_model_fit(cache: dict[str, Any]) -> None:
 
 
 def get_cached_fit_for_model(key: str) -> dict[str, Any] | None:
-    return _SESSION_FIT_CACHE.get(key)
+    hit = _SESSION_FIT_CACHE.get(key)
+    if isinstance(hit, dict) and _fit_fingerprint_matches(hit):
+        return hit
+    disk = load_model_fit()
+    entry = disk.get(key)
+    if not isinstance(entry, dict) or not _fit_fingerprint_matches(entry):
+        return None
+    _SESSION_FIT_CACHE[key] = entry
+    return entry
 
 
 def set_cached_fit_for_model(key: str, params: dict[str, Any]) -> None:
-    _SESSION_FIT_CACHE[key] = params
+    payload = {**params, "hardware_fingerprint": hardware_fit_fingerprint()}
+    _SESSION_FIT_CACHE[key] = payload
     cache = load_model_fit()
-    cache[key] = {**params}
+    cache[key] = {**payload}
     save_model_fit(cache)
 
 
@@ -289,7 +338,33 @@ def _guess_kv_feature_size_from_tensors(tensors: list[dict], d_model: int) -> in
     return Counter(kv_sizes).most_common(1)[0][0] if kv_sizes else d_model
 
 
-def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes: int, kv_feature_size: int, kv_bytes_per_elem: int, overhead_frac: float, safety_margin: float, fixed_overhead_per_dev: int, system_mem: Optional[int]) -> dict:
+def cpu_layer_count(n_gpu_layers: int, n_layers: int) -> int:
+    """Return layers that remain on CPU after GPU offload."""
+    return max(0, int(n_layers) - int(n_gpu_layers))
+
+
+def clamp_context_to_budget(n_ctx_max, train_ctx: int, min_ctx: int) -> int:
+    """Return a viable n_ctx, or 0 when the device cannot meet ``min_ctx``.
+
+    Never inflate context above the estimated per-device budget.
+    """
+    if n_ctx_max is None:
+        return 0
+    try:
+        if n_ctx_max == float("inf"):
+            n_ctx_max = train_ctx
+        n_ctx_max = int(n_ctx_max)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if n_ctx_max <= 0 or train_ctx <= 0:
+        return 0
+    n_ctx = min(n_ctx_max, int(train_ctx))
+    if n_ctx < int(min_ctx):
+        return 0
+    return n_ctx
+
+
+def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes: int, kv_feature_size: int, kv_bytes_per_elem: int, overhead_frac: float, safety_margin: float, fixed_overhead_per_dev: int, system_mem: Optional[int], n_layers: int = 0) -> dict:
     metrics_list = []
     for c in candidates:
         if c["n_ctx"] <= 0:
@@ -308,7 +383,7 @@ def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes
             if frac > max_frac:
                 max_frac = frac
 
-        cpu_layers = max(0, len(c.get("per_device", [])) - c["n_gpu_layers"])
+        cpu_layers = cpu_layer_count(c["n_gpu_layers"], n_layers)
         if cpu_layers > 0 and system_mem and system_mem > 0:
             cpu_kv = 2 * kv_feature_size * kv_bytes_per_elem * cpu_layers
             overhead_cpu = max(
@@ -388,10 +463,15 @@ def estimate_fit_for_model(
         ) or [{"index": 0, "size": vram_bytes or 0, "name": None}]
 
     if not vram_bytes or vram_bytes <= 0:
+        n_ctx = _estimate_cpu_n_ctx(
+            total_bytes, kv_feature_size, L, C_train, min_ctx,
+            safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem,
+        )
         return {
             "n_gpu_layers": 0,
-            "n_ctx": _estimate_cpu_n_ctx(total_bytes, kv_feature_size, L, C_train, min_ctx, safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem),
-            "candidates": [], "model_meta": meta
+            "n_ctx": n_ctx,
+            "candidates": [{"n_gpu_layers": 0, "n_ctx": n_ctx}],
+            "model_meta": meta,
         }
 
     system_mem = _get_system_memory_bytes()
@@ -428,8 +508,7 @@ def estimate_fit_for_model(
 
         n_ctx_max = min([p["n_ctx_limit"] for p in per_dev_limits if p["n_ctx_limit"] != float(
             'inf')], default=C_train)
-        n_ctx_clamped = max(min_ctx, min(n_ctx_max, C_train)
-                            ) if n_ctx_max > 0 else 0
+        n_ctx_clamped = clamp_context_to_budget(n_ctx_max, C_train, min_ctx)
 
         cpu_weights = max(
             0, total_bytes - sum(s["weights"] for s in dev_state))
@@ -443,7 +522,7 @@ def estimate_fit_for_model(
                           "per_device": per_dev_limits, "cpu_weights": cpu_weights})
 
     choice = _cluster_candidates(candidates, devices, total_bytes, kv_feature_size,
-                                 kv_bytes_per_elem, overhead_frac, safety_margin, fixed_overhead_per_dev, system_mem)
+                                 kv_bytes_per_elem, overhead_frac, safety_margin, fixed_overhead_per_dev, system_mem, n_layers=L)
     if not choice:
         viable = sorted([c for c in candidates if c["n_ctx"] >= min_ctx], key=lambda x: (
             x["n_ctx"], x["n_gpu_layers"]), reverse=True)
@@ -473,23 +552,78 @@ def select_fallback_candidate(candidates: list[dict], required_nctx: int, cur_la
     return None
 
 
+def iter_load_candidates(
+    fit: dict | None, *, model_compute: str | None = None
+) -> list[dict[str, Any]]:
+    """Ordered llama.cpp constructor plans, primary first then step-downs.
+
+    Candidates with ``n_ctx <= 0`` are skipped except a final CPU autofit
+    plan (``n_ctx=0``, ``fit=True``). Plans with more GPU layers than the
+    primary estimate are not retried after that primary is listed.
+    """
+    if not fit:
+        if (model_compute or "automatic").strip().lower() == "gpu_only":
+            raise TemporaryNctxError(
+                "gpu_only was requested but no GPU-backed llama.cpp plan is available."
+            )
+        return [{"n_gpu_layers": 0, "n_ctx": 0, "fit": True}]
+
+    ordered: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, bool]] = set()
+
+    def add(n_gpu_layers, n_ctx, *, use_fit: bool = False) -> None:
+        layers = int(n_gpu_layers or 0)
+        ctx = int(n_ctx or 0)
+        key = (layers, ctx, use_fit)
+        if key in seen:
+            return
+        if ctx <= 0 and not use_fit:
+            return
+        seen.add(key)
+        plan: dict[str, Any] = {"n_gpu_layers": layers, "n_ctx": ctx}
+        if use_fit:
+            plan["fit"] = True
+        ordered.append(plan)
+
+    primary_layers = int(fit.get("n_gpu_layers") or 0)
+    primary_ctx = int(fit.get("n_ctx") or 0)
+    add(primary_layers, primary_ctx)
+
+    cands = [
+        c
+        for c in (fit.get("candidates") or [])
+        if isinstance(c, dict) and int(c.get("n_ctx") or 0) > 0
+    ]
+    cands.sort(
+        key=lambda c: (int(c.get("n_gpu_layers") or 0), int(c.get("n_ctx") or 0)),
+        reverse=True,
+    )
+    for cand in cands:
+        layers = int(cand.get("n_gpu_layers") or 0)
+        if primary_ctx > 0 and layers > primary_layers:
+            continue
+        add(layers, cand.get("n_ctx"))
+
+    compute = (model_compute or "automatic").strip().lower()
+    if compute != "gpu_only":
+        add(0, 0, use_fit=True)
+    gpu_plans = [plan for plan in ordered if int(plan.get("n_gpu_layers") or 0) > 0]
+    if compute == "gpu_only":
+        if not gpu_plans:
+            raise TemporaryNctxError(
+                "gpu_only was requested but no GPU-backed llama.cpp plan is available."
+            )
+        return gpu_plans
+    return ordered or [{"n_gpu_layers": 0, "n_ctx": 0, "fit": True}]
+
+
 def compute_and_log_fit_for_model(key: str, model_path: str) -> dict[str, Any]:
     try:
         res = estimate_fit_for_model(model_path)
-        try:
-            import llama_cpp
-            params = llama_cpp.llama_model_default_params()
-            params.n_gpu_layers = res["n_gpu_layers"]
-            params.n_ctx = res["n_ctx"]
-            model = llama_cpp.llama_model_load_from_file(
-                str(model_path).encode("utf-8"), params)
-            if model:
-                llama_cpp.llama_model_free(model)
-        except Exception as e:
-            diag(
-                f"Validation failed: {e}. Reverting to conservative parameters.")
-            res = estimate_fit_for_model(model_path)
-
+        # Construction-time validation happens in initialize_client by
+        # allocating a real llama.cpp context for each candidate. Do not
+        # assign n_ctx onto llama_model_default_params — that does not
+        # create a context and cannot prove the plan is viable.
         set_cached_fit_for_model(key, res)
         return res
     except Exception as e:

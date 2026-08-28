@@ -68,10 +68,206 @@ def test_remove_cached_model_clears_orphan_hf_blob_dir(
     )
     model_catalog.save_downloaded_model_path(repo_id, str(stale_snapshot))
 
-    assert model_has_cache_artifacts("gemma4-31b")
+    assert not model_has_cache_artifacts("gemma4-31b")
     removed, errors = remove_cached_model_artifacts("gemma4-31b")
     assert errors == []
     assert removed >= 1
     assert not repo_cache.exists()
     assert model_catalog.get_downloaded_model_path(repo_id) is None
     assert not model_has_cache_artifacts("gemma4-31b")
+
+
+def test_remove_cached_model_does_not_delete_other_repo_same_filename(
+    writable_root: Path,
+) -> None:
+    filename = "gemma-4-E2B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    own = (
+        cache_root
+        / "models--google--gemma-4-E2B-it-qat-q4_0-gguf"
+        / "snapshots"
+        / "abc"
+    )
+    other = cache_root / "models--owner--B" / "snapshots" / "xyz"
+    own.mkdir(parents=True)
+    other.mkdir(parents=True)
+    own_file = own / filename
+    other_file = other / filename
+    own_file.write_bytes(b"own")
+    other_file.write_bytes(b"other")
+
+    removed, errors = remove_cached_model_artifacts("gemma4-e2b")
+    assert errors == []
+    assert removed >= 1
+    assert not own_file.exists()
+    assert other_file.exists()
+    assert other_file.read_bytes() == b"other"
+
+
+def test_find_cached_gguf_is_repo_scoped(writable_root: Path) -> None:
+    from coreenrich.gguf_utils import find_cached_gguf_for_repo
+
+    cache_root = lea_paths.get_model_cache_dir()
+    owner_a = cache_root / "models--owner--A" / "snapshots" / "rev"
+    owner_a.mkdir(parents=True)
+    shared = owner_a / "shared.gguf"
+    shared.write_bytes(b"aaa")
+
+    found = find_cached_gguf_for_repo(
+        "owner/A", "shared.gguf", cache_dir=str(cache_root)
+    )
+    assert found is not None
+    assert Path(found).resolve() == shared.resolve()
+    assert (
+        find_cached_gguf_for_repo(
+            "owner/B", "shared.gguf", cache_dir=str(cache_root)
+        )
+        is None
+    )
+
+
+def test_mapped_path_outside_repo_cache_is_ignored(writable_root: Path) -> None:
+    from coreenrich.gguf_utils import find_cached_gguf_for_repo
+
+    cache_root = lea_paths.get_model_cache_dir()
+    other = cache_root / "models--owner--B" / "snapshots" / "rev"
+    other.mkdir(parents=True)
+    foreign = other / "shared.gguf"
+    foreign.write_bytes(b"bbb")
+    model_catalog.save_downloaded_model_path("owner/A", str(foreign))
+
+    assert (
+        find_cached_gguf_for_repo(
+            "owner/A", "shared.gguf", cache_dir=str(cache_root)
+        )
+        is None
+    )
+
+
+def test_leftover_hub_dir_without_gguf_is_not_cached(writable_root: Path) -> None:
+    from coreenrich.gguf_utils import find_cached_gguf_for_repo
+
+    repo_id = "google/gemma-4-E4B-it-qat-q4_0-gguf"
+    filename = "gemma-4-E4B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
+    blob = repo_cache / "blobs" / "partial"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"x" * 1024)
+    empty = repo_cache / "snapshots" / "rev" / filename
+    empty.parent.mkdir(parents=True)
+    empty.write_bytes(b"")
+    (repo_cache / "refs").mkdir(parents=True)
+    (repo_cache / "refs" / "main").write_text("rev", encoding="utf-8")
+
+    assert (
+        find_cached_gguf_for_repo(repo_id, filename, cache_dir=str(cache_root))
+        is None
+    )
+    assert not model_has_cache_artifacts("gemma4-e4b")
+
+
+def test_new_download_clears_leftover_hub_dir_before_retry(
+    writable_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreenrich.gguf_utils import ensure_model_available
+
+    repo_id = "google/gemma-4-E4B-it-qat-q4_0-gguf"
+    filename = "gemma-4-E4B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
+    leftover = repo_cache / "blobs" / "partial"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_bytes(b"stale")
+    seen: list[bool] = []
+
+    def fake_download(**kwargs):
+        seen.append(repo_cache.exists())
+        snapshot = repo_cache / "snapshots" / "abc123" / filename
+        snapshot.parent.mkdir(parents=True)
+        snapshot.write_bytes(b"complete-gguf")
+        (repo_cache / "refs").mkdir(parents=True)
+        (repo_cache / "refs" / "main").write_text("abc123", encoding="utf-8")
+        return str(snapshot)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    monkeypatch.setattr(
+        "huggingface_hub.utils.disable_progress_bars", lambda: None
+    )
+
+    found = ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
+    assert seen == [False]
+    assert Path(found).name == filename
+    assert model_has_cache_artifacts("gemma4-e4b")
+
+
+def test_failed_download_discards_incomplete_hub_cache(
+    writable_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreenrich.gguf_utils import ensure_model_available
+
+    repo_id = "google/gemma-4-E4B-it-qat-q4_0-gguf"
+    filename = "gemma-4-E4B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
+
+    def fake_download(**kwargs):
+        blob = repo_cache / "blobs" / "partial"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"interrupted-xet-chunk")
+        (repo_cache / "refs").mkdir(parents=True)
+        raise RuntimeError(
+            "File reconstruction error: CAS Client Error: connection interrupted"
+        )
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    monkeypatch.setattr(
+        "huggingface_hub.utils.disable_progress_bars", lambda: None
+    )
+
+    with pytest.raises(RuntimeError, match="reconstruction"):
+        ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
+
+    assert not repo_cache.exists()
+    assert not model_has_cache_artifacts("gemma4-e4b")
+    assert model_catalog.get_downloaded_model_path(repo_id) is None
+
+
+def test_failed_download_keeps_a_complete_cached_gguf(
+    writable_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreenrich.gguf_utils import ensure_model_available, find_cached_gguf_for_repo
+
+    repo_id = "google/gemma-4-E4B-it-qat-q4_0-gguf"
+    filename = "gemma-4-E4B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
+    snapshot = repo_cache / "snapshots" / "abc123" / filename
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"complete-gguf")
+    (repo_cache / "refs").mkdir(parents=True)
+    (repo_cache / "refs" / "main").write_text("abc123", encoding="utf-8")
+
+    def fail_if_called(**kwargs):
+        raise AssertionError("complete cache should not re-download")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fail_if_called)
+
+    found = ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
+    assert Path(found).resolve() == snapshot.resolve()
+    assert find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(cache_root)
+    )
+    assert model_has_cache_artifacts("gemma4-e4b")
+
+
+def test_cache_helpers_do_not_mutate_real_profile(
+    writable_root: Path,
+) -> None:
+    real_map = Path.home() / ".coreenrich" / "model_paths.json"
+    before = real_map.read_text(encoding="utf-8") if real_map.exists() else None
+    repo_id = "google/gemma-4-E2B-it-qat-q4_0-gguf"
+    model_catalog.save_downloaded_model_path(repo_id, str(writable_root / "x.gguf"))
+    model_catalog.remove_downloaded_model_path(repo_id)
+    after = real_map.read_text(encoding="utf-8") if real_map.exists() else None
+    assert after == before

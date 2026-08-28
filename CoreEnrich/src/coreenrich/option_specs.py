@@ -60,12 +60,179 @@ GENEINFO_SPEC = ChoiceOptionSpec(
     parser_default="full",
     gui_default="full",
     help=(
-        'Get gene descriptions using mygene.info api. Use "full" '
+        'Get gene descriptions from MyGene.info. Use "full" '
         "(descriptive gene names and functional summaries), "
         '"short" (descriptive gene names only), or "none" '
-        "(just gene symbols)."
+        "(gene symbols only; identifiers are not sent to MyGene.info)."
     ),
 )
+
+ORGANISM_SPEC = ChoiceOptionSpec(
+    label="Organism",
+    choices=("auto", "human", "mouse", "rat", "other"),
+    parser_default="auto",
+    gui_default="auto",
+    help=(
+        "Organism for gene annotation. auto infers human/mouse/rat from "
+        "identifier namespaces (ENSG/ENSMUSG/ENSRNOG, HGNC/MGI/RGD) and "
+        "otherwise from gene-symbol case (TP53 vs Tp53). Rat cannot be "
+        "separated from mouse by case alone; set rat explicitly. HumanNet "
+        "is used only for human."
+    ),
+)
+
+ORGANISM_TAXID = {
+    "human": 9606,
+    "mouse": 10090,
+    "rat": 10116,
+}
+
+OPENAI_KEY_ENV = "COREENRICH_OPENAI_KEY"
+HF_TOKEN_ENV = "COREENRICH_HF_TOKEN"
+
+
+def taxid_for_organism(organism: str | None) -> int | None:
+    """Return NCBI taxid for a known organism, or None to skip species filter."""
+    key = (organism or "human").strip().lower()
+    if key in ("auto", ""):
+        return 9606
+    if key == "other":
+        return None
+    return ORGANISM_TAXID.get(key, 9606)
+
+
+def organism_uses_humannet(organism: str | None) -> bool:
+    return (organism or "human").strip().lower() == "human"
+
+
+def geneinfo_fetches_annotations(geneinfo: str | None) -> bool:
+    """True when MyGene names (short) or names+summaries (full) are requested."""
+    return (geneinfo or "full").strip().lower() in ("full", "short")
+
+
+@dataclass(frozen=True)
+class OrganismInference:
+    organism: str
+    confidence: str
+    reason: str
+    ambiguous: bool = False
+
+
+_NAMESPACE_PREFIXES = (
+    ("ENSMUSG", "mouse"),
+    ("ENSRNOG", "rat"),
+    ("ENSG", "human"),
+    ("HGNC:", "human"),
+    ("MGI:", "mouse"),
+    ("RGD:", "rat"),
+)
+
+
+def classify_gene_identifier(symbol: str) -> str | None:
+    """Return organism for a known identifier namespace, else None."""
+    text = str(symbol or "").strip()
+    if not text:
+        return None
+    upper = text.upper()
+    for prefix, organism in _NAMESPACE_PREFIXES:
+        if upper.startswith(prefix):
+            return organism
+    return None
+
+
+def infer_organism_details(genes) -> OrganismInference:
+    """Infer organism with confidence from namespaces, then symbol case."""
+    namespace_votes: dict[str, int] = {}
+    human_case = 0
+    rodent_case = 0
+    for raw in genes or []:
+        symbol = str(raw).strip()
+        namespaced = classify_gene_identifier(symbol)
+        if namespaced:
+            namespace_votes[namespaced] = namespace_votes.get(namespaced, 0) + 1
+            continue
+        letters = [ch for ch in symbol if ch.isalpha()]
+        if not letters:
+            continue
+        if all(ch.isupper() for ch in letters):
+            human_case += 1
+        elif letters[0].isupper() and any(ch.islower() for ch in letters):
+            rodent_case += 1
+
+    if namespace_votes:
+        ranked = sorted(namespace_votes.items(), key=lambda item: item[1], reverse=True)
+        top_organism, top_count = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0
+        if second > 0 and second >= top_count:
+            return OrganismInference(
+                organism="human",
+                confidence="low",
+                reason="conflicting identifier namespaces",
+                ambiguous=True,
+            )
+        return OrganismInference(
+            organism=top_organism,
+            confidence="high",
+            reason=f"identifier namespace votes {dict(namespace_votes)}",
+            ambiguous=False,
+        )
+
+    if human_case == 0 and rodent_case == 0:
+        return OrganismInference(
+            organism="human",
+            confidence="low",
+            reason="no classifiable identifiers; defaulting to human",
+            ambiguous=True,
+        )
+    if rodent_case > human_case:
+        ambiguous = human_case > 0 and rodent_case < (human_case * 2)
+        return OrganismInference(
+            organism="mouse",
+            confidence="low" if ambiguous else "medium",
+            reason=(
+                "title-case majority treated as mouse; set --organism rat if needed"
+            ),
+            ambiguous=ambiguous,
+        )
+    ambiguous = rodent_case > 0 and human_case < (rodent_case * 2)
+    return OrganismInference(
+        organism="human",
+        confidence="low" if ambiguous else "medium",
+        reason="uppercase-majority gene symbols",
+        ambiguous=ambiguous,
+    )
+
+
+def infer_organism_from_symbols(genes) -> str:
+    """Infer human vs mouse/rat from identifier namespaces or symbol case."""
+    return infer_organism_details(genes).organism
+
+
+def ensure_organism(params, genes) -> str:
+    """Resolve ``params.organism``, inferring from ``genes`` when set to auto."""
+    current = (getattr(params, "organism", None) or "auto").strip().lower()
+    if current not in ("", "auto"):
+        return current
+    details = infer_organism_details(genes)
+    if details.ambiguous:
+        from coreenrich.workflow import InputValidationError
+
+        raise InputValidationError(
+            "Organism auto-detection is ambiguous "
+            f"({details.reason}). Pass --organism human, mouse, or rat."
+        )
+    params.organism = details.organism
+    try:
+        from coreenrich.lea_io import diag
+
+        diag(
+            f"Detected organism={details.organism} "
+            f"(confidence={details.confidence}; {details.reason})."
+        )
+    except Exception:
+        pass
+    return details.organism
+
 
 CLUSTER_METHOD_SPEC = ChoiceOptionSpec(
     label="Clustering method",
@@ -180,8 +347,8 @@ CLUSTER_MAX_SPEC = NumericOptionSpec(
     parser_default=100,
     gui_default=100,
     minimum=1,
-    maximum=10000,
-    help="Maximum number of clusters to consider during clustering.",
+    maximum=200,
+    help="Maximum number of clusters to consider during clustering (hard cap 200).",
 )
 
 SEED_SPEC = NumericOptionSpec(
@@ -215,11 +382,12 @@ SELF_ASSESS_SPEC = ToggleOptionSpec(
 )
 
 SAVE_MODEL_TO_CACHE_SPEC = ToggleOptionSpec(
-    label="Save Model to Cache",
+    label="Save model to cache",
     parser_default=True,
     gui_default=True,
     help=(
-        "Keep the used local model in the app model_cache folder after analysis exits."
+        "If this run has to download a local model, keep it after the run. "
+        "Models already in the Model Manager are left alone."
     ),
 )
 
@@ -252,9 +420,16 @@ POS_PHEN_LABEL = "Positive phenotype"
 
 NEG_PHEN_LABEL = "Negative phenotype"
 
-OPENAI_KEY_HELP = "API key for OpenAI models (required if using OpenAI models)."
+OPENAI_KEY_HELP = (
+    "API key for OpenAI models (required if using OpenAI models). "
+    "Prefer the COREENRICH_OPENAI_KEY or OPENAI_API_KEY environment variable "
+    "instead of passing --key on the command line."
+)
 
-HF_TOKEN_HELP = "Hugging Face token (optional)."
+HF_TOKEN_HELP = (
+    "Hugging Face token (optional). Prefer COREENRICH_HF_TOKEN or HF_TOKEN "
+    "instead of passing --hf_token on the command line."
+)
 
 ZIP_INPUT_HELP = (
     "ZIP archive of GSEA output, or path to an extracted GSEA output directory "

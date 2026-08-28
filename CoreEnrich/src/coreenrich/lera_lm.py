@@ -3,8 +3,6 @@
 import csv
 import json
 import os
-from coreenrich.lea_paths import get_output_dir
-_OUT_DIR = str(get_output_dir('lera'))
 import shutil
 
 import matplotlib
@@ -16,46 +14,161 @@ from coreenrich.gsea_parse import (
     count_by_nes_sign,
     filter_gsea_results,
     find_edb_and_rnk,
+    leading_edge_hit_indices,
     parse_edb_file,
+    validate_hit_indices,
+)
+from coreenrich.resource_limits import (
+    GCT_MAX_BYTES,
+    GCT_MAX_COLS,
+    GCT_MAX_ROWS,
+    LERA_MIN_GCT_COVERAGE,
+    ResourceLimitError,
+    enforce_file_size,
 )
 from coreenrich.lea_io import diag
+from coreenrich.lea_paths import get_output_dir
+from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
+from coreenrich.workflow import InputValidationError, WorkflowError
 from coreenrich.utils import (
     clean_and_prepare_data_kmeans,
     clean_gene_summaries,
-    get_gene_summaries,
+    get_gene_summaries_for_params,
     kmeans_clustering_with_elbow,
     prepare_gsea_results_workdir,
 )
 
 
+_SUPPORTED_GCT_VERSIONS = {"1.2", "1.3"}
+
+
 def parse_gct(file_path):
     """Read a GCT file and return its version, dimensions, and data frame.
 
-    Args:
-        file_path (str): Path to the GCT file.
-
-    Returns:
-        tuple: (version, dimensions, df) where `df` is a pandas DataFrame of the data.
+    Identifier and description columns are canonicalized to ``NAME`` and
+    ``Description``. Sample values are coerced to numeric. GCT 1.2 is fully
+    supported; GCT 1.3 is accepted only when it has no extra row/column ids.
     """
+    enforce_file_size(file_path, GCT_MAX_BYTES, "GCT file")
+    with open(file_path, "r", encoding="utf-8") as handle:
+        lines = handle.readlines()
+    if len(lines) < 3:
+        raise ValueError("GCT file is too short to contain a header and data.")
+
+    version = lines[0].strip()
+    dimensions = lines[1].strip()
+    version_key = version.lstrip("#").strip()
+    if version_key not in _SUPPORTED_GCT_VERSIONS:
+        raise ValueError(
+            f"Unsupported GCT version {version!r}; expected #1.2 or #1.3."
+        )
+
+    dim_parts = dimensions.split("\t")
+    expected_dim_fields = 2 if version_key == "1.2" else 4
+    if len(dim_parts) != expected_dim_fields:
+        raise ValueError(
+            f"GCT {version_key} dimensions line must contain exactly "
+            f"{expected_dim_fields} tab-separated integers."
+        )
+    try:
+        dimension_values = [int(value) for value in dim_parts]
+    except ValueError as exc:
+        raise ValueError("GCT dimension values must all be integers.") from exc
+    num_rows, num_columns = dimension_values[:2]
+    if num_rows < 1 or num_columns < 1:
+        raise ValueError("GCT row and column counts must both be positive.")
+    if num_rows > GCT_MAX_ROWS or num_columns > GCT_MAX_COLS:
+        raise ResourceLimitError(
+            f"GCT dimensions {num_rows}x{num_columns} exceed "
+            f"{GCT_MAX_ROWS} rows or {GCT_MAX_COLS} columns."
+        )
+    if version_key == "1.3" and any(value < 0 for value in dimension_values[2:]):
+        raise ValueError("GCT row and column metadata counts must not be negative.")
+    if version_key == "1.3" and any(dimension_values[2:]):
+        raise ValueError(
+            "GCT 1.3 files with extra row/column identifiers are not supported."
+        )
+
     df = pd.read_csv(file_path, sep="\t", skiprows=2)
+    header = lines[2].rstrip("\n\r").split("\t")
+    if len(header) == len(df.columns):
+        df.columns = header
+    if df.shape[1] < 2:
+        raise ValueError("GCT file must include identifier and description columns.")
+    if (
+        len(header) < 2
+        or header[0].strip().lower() != "name"
+        or header[1].strip().lower() != "description"
+    ):
+        raise ValueError(
+            "GCT header must begin with Name and Description columns."
+        )
+    columns = list(df.columns)
+    columns[0] = "NAME"
+    columns[1] = "Description"
+    df.columns = columns
 
-    with open(file_path, "r") as file:
-        lines = file.readlines()
-        version = lines[0].strip()
-        dimensions = lines[1].strip()
-
-    sample_names = lines[2].strip().split("\t")
-    df.columns = sample_names
-
-    num_rows, num_columns = map(int, dimensions.split("\t"))
-
-    # +2 accounts for the 'Name' and 'Description' columns
     if len(df) != num_rows or len(df.columns) != num_columns + 2:
         raise ValueError(
             "The data dimensions do not match the specified dimensions in the GCT file."
         )
 
+    sample_cols = [str(name).strip() for name in df.columns[2:]]
+    if any(not str(name).strip() for name in sample_cols):
+        raise ValueError("GCT sample column names must not be blank.")
+    if len(set(sample_cols)) != len(sample_cols):
+        raise ValueError("GCT sample column names must be unique.")
+    df.columns = ["NAME", "Description", *sample_cols]
+
+    raw_names = df["NAME"]
+    if raw_names.isna().any():
+        raise ValueError("GCT contains a missing gene identifier.")
+    df["NAME"] = raw_names.astype(str).str.strip()
+    if (df["NAME"] == "").any():
+        raise ValueError("GCT contains a blank gene identifier.")
+    duplicates = df.loc[df["NAME"].duplicated(keep=False), "NAME"].unique().tolist()
+    if duplicates:
+        preview = ", ".join(map(str, duplicates[:5]))
+        raise ValueError(f"GCT contains duplicate gene identifiers: {preview}.")
+
+    numeric_samples = df[sample_cols].apply(pd.to_numeric, errors="coerce")
+    if numeric_samples.isna().any().any():
+        raise ValueError("GCT expression values must all be numeric and non-missing.")
+    if not np.isfinite(numeric_samples.to_numpy(dtype=float)).all():
+        raise ValueError("GCT expression values must all be finite.")
+    df[sample_cols] = numeric_samples
+
     return version, dimensions, df
+
+
+def gct_identifier_coverage(genes, gct_data: pd.DataFrame) -> tuple[float, list[str]]:
+    """Return RNK/residual coverage against GCT NAME identifiers."""
+    if "NAME" not in gct_data.columns:
+        raise KeyError("GCT data is missing a NAME identifier column.")
+    names = {str(value) for value in gct_data["NAME"].tolist()}
+    gene_list = [str(gene) for gene in genes]
+    missing = [gene for gene in gene_list if gene not in names]
+    if not gene_list:
+        return 1.0, []
+    return (len(gene_list) - len(missing)) / len(gene_list), missing
+
+
+def residual_expression_for_genes(genes, gct_data: pd.DataFrame) -> pd.DataFrame:
+    """Return GCT sample columns indexed by residual gene identifiers."""
+    if "NAME" not in gct_data.columns:
+        raise KeyError("GCT data is missing a NAME identifier column.")
+    gene_list = list(genes)
+    sample_cols = list(gct_data.columns[2:])
+    out = pd.DataFrame(index=gene_list, columns=sample_cols, dtype=float)
+    if not gene_list or not sample_cols:
+        return out
+    if gct_data["NAME"].duplicated().any():
+        raise ValueError("GCT data contains duplicate NAME identifiers.")
+    indexed = gct_data.set_index("NAME")
+    present = [gene for gene in gene_list if gene in indexed.index]
+    if present:
+        out.loc[present, sample_cols] = indexed.loc[present, sample_cols].to_numpy()
+    return out
 
 
 def main(params):
@@ -67,34 +180,32 @@ def main(params):
     """
 
     if not params.zip:
-        diag(
-            "Error: Please provide the --zip argument to specify the ZIP file or GSEA output directory of GSEA results."
+        raise WorkflowError(
+            "Please provide the --zip argument to specify the ZIP file or GSEA output directory of GSEA results."
         )
-        return
 
     try:
         gsea_work_dir, remove_gsea_workdir = prepare_gsea_results_workdir(params.zip)
     except OSError as e:
-        diag(f"Error: {e}")
-        return
+        raise WorkflowError(str(e)) from e
 
     edb_file, rnk_file = find_edb_and_rnk(gsea_work_dir)
 
     if not edb_file:
         if remove_gsea_workdir:
             shutil.rmtree(gsea_work_dir, ignore_errors=True)
-        diag("Error: 'results.edb' file not found in the GSEA results directory tree.")
-        return
+        raise WorkflowError(
+            "'results.edb' file not found in the GSEA results directory tree."
+        )
 
     if not rnk_file:
         if remove_gsea_workdir:
             shutil.rmtree(gsea_work_dir, ignore_errors=True)
-        diag(
-            "Error: '.rnk' file not found in the 'edb' subdirectory of the GSEA results directory tree."
+        raise WorkflowError(
+            "'.rnk' file not found in the 'edb' subdirectory of the GSEA results directory tree."
         )
-        return
 
-    out_dir = getattr(params, "output_dir", None) or _OUT_DIR
+    out_dir = getattr(params, "output_dir", None) or str(get_output_dir("lera"))
     os.makedirs(out_dir, exist_ok=True)
 
     gsea_results = parse_edb_file(edb_file)
@@ -115,30 +226,24 @@ def main(params):
     )
 
     data_rnk = pd.read_csv(rnk_file, sep="\t", header=None, names=["Gene", "Rank"])
+    ensure_organism(params, data_rnk["Gene"].tolist())
+    rnk_length = len(data_rnk)
 
     hit_indices_dict = {}
     for geneset in passing_sets:
-        hit_indices = gsea_results_filtered.loc[geneset, "HIT_INDICES"].split(" ")
-        hit_indices_dict[geneset] = [int(i) for i in hit_indices]
+        raw_hits = str(gsea_results_filtered.loc[geneset, "HIT_INDICES"]).split()
+        hit_indices_dict[geneset] = validate_hit_indices(
+            [int(i) for i in raw_hits if i], rnk_length, str(geneset)
+        )
 
     relevant_indices_set = set()
 
     for geneset, indices in hit_indices_dict.items():
         rank_at_es = gsea_results_filtered.loc[geneset, "RANK_AT_ES"]
-
-        if gsea_results_filtered.loc[geneset, "RANK_SCORE_AT_ES"] >= 0:
-            # Positively enriched: keep hits up to and including the ES peak
-            relevant_indices_set.update(
-                index for index in indices if index <= rank_at_es
-            )
-        else:
-            # Negatively enriched: keep hits at or beyond the ES trough
-            closest_index = max((i for i in indices if i < rank_at_es), default=None)
-            relevant_indices_set.update(
-                index
-                for index in indices
-                if index == closest_index or index >= rank_at_es
-            )
+        nes = gsea_results_filtered.loc[geneset, "NES"]
+        relevant_indices_set.update(
+            leading_edge_hit_indices(indices, rank_at_es, nes)
+        )
 
     # Expand to include non-leading-edge genes that still rank above the upper quartile
     positive_values = data_rnk.iloc[list(relevant_indices_set)].loc[
@@ -165,23 +270,26 @@ def main(params):
     gct_file_path = params.gct
     _, _, gct_data = parse_gct(gct_file_path)
 
-    residual_positive_df = pd.DataFrame(
-        index=lera_genes_positive, columns=gct_data.columns[2:]
+    residual_genes = list(lera_genes_positive) + list(lera_genes_negative)
+    coverage, missing = gct_identifier_coverage(residual_genes, gct_data)
+    params.lera_gct_coverage = {
+        "coverage": coverage,
+        "missing_count": len(missing),
+        "missing_genes": missing[:50],
+    }
+    if residual_genes and coverage < LERA_MIN_GCT_COVERAGE:
+        raise InputValidationError(
+            "Fewer than "
+            f"{LERA_MIN_GCT_COVERAGE:.0%} of LERA residual genes are present "
+            f"in the GCT ({len(missing)} missing). Refusing a silently "
+            "truncated residual matrix."
+        )
+    residual_positive_df = residual_expression_for_genes(
+        lera_genes_positive, gct_data
     )
-    residual_negative_df = pd.DataFrame(
-        index=lera_genes_negative, columns=gct_data.columns[2:]
+    residual_negative_df = residual_expression_for_genes(
+        lera_genes_negative, gct_data
     )
-
-    for gene in lera_genes_positive:
-        if gene in gct_data["NAME"].values:
-            residual_positive_df.loc[gene] = (
-                gct_data.loc[gct_data["NAME"] == gene].iloc[:, 2:].values[0]
-            )
-    for gene in lera_genes_negative:
-        if gene in gct_data["NAME"].values:
-            residual_negative_df.loc[gene] = (
-                gct_data.loc[gct_data["NAME"] == gene].iloc[:, 2:].values[0]
-            )
 
     lera_genes_positive_filled = clean_and_prepare_data_kmeans(residual_positive_df)
 
@@ -333,39 +441,61 @@ def main(params):
         cluster_genes_neg = cluster_neg.index.values
         all_genes.update(cluster_genes_neg)
 
-    raw_summaries = get_gene_summaries(list(all_genes))
-    (
-        cleaned_summaries,
-        original_char_count,
-        filtered_char_count,
-        char_filtration_percentage,
-        original_sentence_count,
-        filtered_sentence_count,
-        sentence_filtration_percentage,
-    ) = clean_gene_summaries(raw_summaries, threshold=0.8)
-
-    diag(
-        f"Gene summary filtration: {sentence_filtration_percentage:.1f}% of sentences removed"
-    )
-
-    with open(f"{out_dir}/global_filtration_summary.log", "w") as log_file:
-        log_file.write(f"Original Character Count: {original_char_count}\n")
-        log_file.write(f"Filtered Character Count: {filtered_char_count}\n")
-        log_file.write("\n")
-        log_file.write(f"Original Sentence Count: {original_sentence_count}\n")
-        log_file.write(f"Filtered Sentence Count: {filtered_sentence_count}\n")
-        log_file.write("\n")
-        log_file.write(
-            f"Char Filtration Percentage: {char_filtration_percentage:.2f}%\n"
+    geneinfo_mode = (getattr(params, "geneinfo", "full") or "").strip().lower()
+    if geneinfo_fetches_annotations(geneinfo_mode):
+        raw_summaries = get_gene_summaries_for_params(list(all_genes), params)
+        (
+            cleaned_summaries,
+            original_char_count,
+            filtered_char_count,
+            char_filtration_percentage,
+            original_sentence_count,
+            filtered_sentence_count,
+            sentence_filtration_percentage,
+        ) = clean_gene_summaries(raw_summaries, threshold=0.8)
+        annotation_source = (
+            raw_summaries if geneinfo_mode == "short" else cleaned_summaries
         )
-        log_file.write(
-            f"Sentence Filtration Percentage: {sentence_filtration_percentage:.2f}%\n"
+        annotation_missing = (
+            "[annotation unavailable]"
+            if geneinfo_mode == "short"
+            else "[annotation unavailable]"
         )
 
-    with open(f"{out_dir}/raw_gene_summaries.json", "w") as raw_file:
-        json.dump(raw_summaries, raw_file, indent=4)
-    with open(f"{out_dir}/cleaned_gene_summaries.json", "w") as cleaned_file:
-        json.dump(cleaned_summaries, cleaned_file, indent=4)
+        diag(
+            f"Gene summary filtration: {sentence_filtration_percentage:.1f}% of sentences removed"
+        )
+
+        with open(f"{out_dir}/global_filtration_summary.log", "w") as log_file:
+            log_file.write(f"Original Character Count: {original_char_count}\n")
+            log_file.write(f"Filtered Character Count: {filtered_char_count}\n")
+            log_file.write("\n")
+            log_file.write(f"Original Sentence Count: {original_sentence_count}\n")
+            log_file.write(f"Filtered Sentence Count: {filtered_sentence_count}\n")
+            log_file.write("\n")
+            log_file.write(
+                f"Char Filtration Percentage: {char_filtration_percentage:.2f}%\n"
+            )
+            log_file.write(
+                f"Sentence Filtration Percentage: {sentence_filtration_percentage:.2f}%\n"
+            )
+
+        with open(f"{out_dir}/raw_gene_summaries.json", "w") as raw_file:
+            json.dump(raw_summaries, raw_file, indent=4)
+        with open(f"{out_dir}/cleaned_gene_summaries.json", "w") as cleaned_file:
+            json.dump(cleaned_summaries, cleaned_file, indent=4)
+    else:
+        raw_summaries = {}
+        cleaned_summaries = {}
+        annotation_source = {}
+        annotation_missing = ""
+        params.annotation_provenance = {
+            "service": "MyGene.info",
+            "status": "skipped",
+            "reason": "geneinfo=none",
+            "requested_genes": len(all_genes),
+        }
+        diag("Skipping MyGene.info annotation because geneinfo=none.")
 
     for cluster_id in relevant_clusters_pos:
         cluster_indices_pos = np.where(cluster_labels_pos == cluster_id)[0]
@@ -379,10 +509,10 @@ def main(params):
             "core_genes": {},
         }
 
-        if params.geneinfo == "full":
+        if geneinfo_fetches_annotations(params.geneinfo):
             for gene in set(cluster_genes_pos):
                 cluster_data_pos[cluster_id]["core_genes"][gene] = (
-                    cleaned_summaries.get(gene, "No Summary")
+                    annotation_source.get(gene, annotation_missing)
                 )
         else:
             cluster_data_pos[cluster_id]["core_genes"] = list(cluster_gene_sets_pos)
@@ -402,10 +532,10 @@ def main(params):
             "core_genes": {},
         }
 
-        if params.geneinfo == "full":
+        if geneinfo_fetches_annotations(params.geneinfo):
             for gene in set(cluster_genes_neg):
                 cluster_data_neg[cluster_id]["core_genes"][gene] = (
-                    cleaned_summaries.get(gene, "No Summary")
+                    annotation_source.get(gene, annotation_missing)
                 )
         else:
             cluster_data_neg[cluster_id]["core_genes"] = list(cluster_gene_sets_neg)
@@ -420,7 +550,7 @@ def main(params):
         writer.writerow(["Cluster_ID", "Gene"])
 
         for cluster_id, data in cluster_data_pos.items():
-            if params.geneinfo == "full":
+            if geneinfo_fetches_annotations(params.geneinfo):
                 for gene in data["core_genes"].keys():
                     writer.writerow([cluster_id, gene])
             else:
@@ -433,7 +563,7 @@ def main(params):
         writer.writerow(["Cluster_ID", "Gene"])
 
         for cluster_id, data in cluster_data_neg.items():
-            if params.geneinfo == "full":
+            if geneinfo_fetches_annotations(params.geneinfo):
                 for gene in data["core_genes"].keys():
                     writer.writerow([cluster_id, gene])
             else:
@@ -447,4 +577,6 @@ def main(params):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(
+        "lera_lm is not a standalone CLI; run runtime.py or the CoreEnrich GUI."
+    )

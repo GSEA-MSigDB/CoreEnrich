@@ -8,9 +8,40 @@ import os
 import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import BinaryIO
+from typing import BinaryIO, Iterable
 
 import pandas as pd
+
+
+from coreenrich.resource_limits import (
+    GMT_MAX_BYTES,
+    GMT_MAX_MEMBERS_PER_SET,
+    GMT_MAX_SETS,
+    RNK_MAX_BYTES,
+    RNK_MAX_ROWS,
+    ResourceLimitError,
+    enforce_file_size,
+    enforce_zip_limits,
+    parse_xml_tree,
+    read_zip_member_limited,
+)
+
+
+class GseaPairingError(ValueError):
+    """Raised when EDB/RNK discovery is ambiguous or hit indices are invalid."""
+
+
+class GmtParseError(ValueError):
+    """Raised when a GMT file is malformed or has colliding set names."""
+
+
+def _contains_unsafe_control(value: str) -> bool:
+    return any(
+        ord(char) < 32
+        or 127 <= ord(char) <= 159
+        or char in {"\u2028", "\u2029"}
+        for char in value
+    )
 
 
 def find_results_edb_in_dir(directory: str) -> str | None:
@@ -22,22 +53,140 @@ def find_results_edb_in_dir(directory: str) -> str | None:
 
 
 def find_edb_and_rnk(directory: str) -> tuple[str | None, str | None]:
-    """Locate ``results.edb`` and the edb-tree ``.rnk`` under ``directory``.
+    """Locate a unique ``results.edb`` and its sibling ``.rnk`` under ``directory``.
 
-    Walk order matches the historical LEA/LERA discovery loop: keep scanning until
-    both paths are found, then stop.
+    Pairing is directory-scoped: the ranked list must live next to ``results.edb``.
+    Multiple EDB files, or multiple RNK files in that folder, are rejected so a
+    leading-edge index is never applied to a different GSEA run.
     """
-    edb_file: str | None = None
-    rnk_file: str | None = None
-    for root, _, files in os.walk(directory):
-        for file in files:
-            if file == "results.edb":
-                edb_file = os.path.join(root, file)
-            elif file.endswith(".rnk") and "edb" in root:
-                rnk_file = os.path.join(root, file)
-        if edb_file and rnk_file:
-            break
-    return edb_file, rnk_file
+    edb_paths = [
+        os.path.abspath(os.path.join(root, "results.edb"))
+        for root, _, files in os.walk(directory)
+        if "results.edb" in files
+    ]
+    unique_edb = sorted(set(edb_paths))
+    if not unique_edb:
+        return None, None
+    if len(unique_edb) > 1:
+        listed = "\n".join(unique_edb)
+        raise GseaPairingError(
+            "Multiple results.edb files found; refusing to pair EDB/RNK "
+            f"across GSEA runs:\n{listed}"
+        )
+
+    edb_file = unique_edb[0]
+    edb_dir = os.path.dirname(edb_file)
+    rnk_files = sorted(
+        os.path.join(edb_dir, name)
+        for name in os.listdir(edb_dir)
+        if name.lower().endswith(".rnk")
+        and os.path.isfile(os.path.join(edb_dir, name))
+    )
+    if not rnk_files:
+        return edb_file, None
+    if len(rnk_files) > 1:
+        listed = "\n".join(rnk_files)
+        raise GseaPairingError(
+            f"Multiple .rnk files found next to {edb_file}; refusing "
+            f"ambiguous pairing:\n{listed}"
+        )
+    return edb_file, rnk_files[0]
+
+
+def validate_hit_indices(
+    hit_indices: Iterable[int], rnk_length: int, geneset: str
+) -> list[int]:
+    """Return integer hit indices after checking they fall inside the ranked list."""
+    indices = [int(i) for i in hit_indices]
+    if rnk_length <= 0:
+        raise GseaPairingError(
+            f"Ranked list is empty while validating hits for {geneset}."
+        )
+    bad = [i for i in indices if i < 0 or i >= rnk_length]
+    if bad:
+        raise GseaPairingError(
+            f"Gene set {geneset} has HIT_INDICES {bad} outside ranked list "
+            f"length {rnk_length}."
+        )
+    return indices
+
+
+def leading_edge_hit_indices(hit_indices, rank_at_es, nes) -> list[int]:
+    """Return ranked-list indices that belong to a gene set's leading edge.
+
+    Positive NES: hits at or before ``RANK_AT_ES`` (the ES peak).
+    Negative NES: hits at or after ``RANK_AT_ES`` (the reverse-peak / trough).
+    Sign comes from NES, not ``RANK_SCORE_AT_ES``.
+    """
+    indices = [int(i) for i in hit_indices]
+    peak = int(rank_at_es)
+    if float(nes) >= 0:
+        return [index for index in indices if index <= peak]
+    return [index for index in indices if index >= peak]
+
+
+def parse_gmt_file(path: str) -> list[tuple[str, str, list[str]]]:
+    """Parse a GMT file using strict tab splitting.
+
+    Each non-empty line must contain a set name, a description, and at least one
+    gene. Duplicate set names are rejected. Member lists are de-duplicated while
+    preserving order.
+    """
+    rows: list[tuple[str, str, list[str]]] = []
+    seen_names: dict[str, int] = {}
+    enforce_file_size(path, GMT_MAX_BYTES, "GMT file")
+    with open(path, "r", encoding="utf-8") as handle:
+        for lineno, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            parts = line.rstrip("\n\r").split("\t")
+            if len(parts) < 3:
+                raise GmtParseError(
+                    f"GMT line {lineno} must be tab-separated with a set name, "
+                    "description, and at least one gene."
+                )
+            set_name, description = parts[0], parts[1]
+            if (
+                not set_name.strip()
+                or _contains_unsafe_control(set_name)
+                or _contains_unsafe_control(description)
+            ):
+                raise GmtParseError(
+                    f"GMT line {lineno} contains an empty name or unsafe control character."
+                )
+            members: list[str] = []
+            seen_members: set[str] = set()
+            for gene in parts[2:]:
+                if _contains_unsafe_control(gene):
+                    raise GmtParseError(
+                        f"GMT line {lineno} contains an unsafe control character "
+                        "in a gene identifier."
+                    )
+                if not gene or gene in seen_members:
+                    continue
+                seen_members.add(gene)
+                members.append(gene)
+            if not members:
+                raise GmtParseError(
+                    f"GMT line {lineno} ({set_name!r}) has no gene members."
+                )
+            if len(members) > GMT_MAX_MEMBERS_PER_SET:
+                raise ResourceLimitError(
+                    f"GMT set {set_name!r} has {len(members)} members; "
+                    f"maximum is {GMT_MAX_MEMBERS_PER_SET}."
+                )
+            if set_name in seen_names:
+                raise GmtParseError(
+                    f"Duplicate gene-set name {set_name!r} on GMT lines "
+                    f"{seen_names[set_name]} and {lineno}."
+                )
+            seen_names[set_name] = lineno
+            rows.append((set_name, description, members))
+            if len(rows) > GMT_MAX_SETS:
+                raise ResourceLimitError(
+                    f"GMT has more than {GMT_MAX_SETS} gene sets."
+                )
+    return rows
 
 
 def find_results_edb_zip_member(zip_path: str) -> str | None:
@@ -86,25 +235,209 @@ def _dataframe_from_edb_root(root: ET.Element) -> pd.DataFrame:
 
     gsea_results["GENESET"] = gsea_results["GENESET"].str.split("#").str[1]
     gsea_results.set_index("GENESET", inplace=True)
-    gsea_results["NES"] = gsea_results["NES"].astype(float)
-    gsea_results["NP"] = gsea_results["NP"].astype(float)
-    gsea_results["FDR"] = gsea_results["FDR"].astype(float)
-    gsea_results["RANK_AT_ES"] = gsea_results["RANK_AT_ES"].astype(float)
-    gsea_results["RANK_AT_ES"] = gsea_results["RANK_AT_ES"].astype(int)
-    gsea_results["RANK_SCORE_AT_ES"] = gsea_results["RANK_SCORE_AT_ES"].astype(float)
+    for field in ("NES", "NP", "FDR", "RANK_SCORE_AT_ES"):
+        gsea_results[field] = pd.to_numeric(gsea_results[field], errors="coerce")
+    rank_at_es = pd.to_numeric(gsea_results["RANK_AT_ES"], errors="coerce")
+    if rank_at_es.isna().any() or not all(
+        math.isfinite(float(value)) and float(value).is_integer()
+        for value in rank_at_es
+    ):
+        raise GseaPairingError(
+            "results.edb contains a missing, non-finite, or non-integral "
+            "RANK_AT_ES value."
+        )
+    gsea_results["RANK_AT_ES"] = rank_at_es.astype(int)
     return gsea_results
 
 
 def parse_edb_file(edb_path: str) -> pd.DataFrame:
     """Parse a ``results.edb`` file path into the standard GSEA results table."""
-    tree = ET.parse(edb_path)
+    tree = parse_xml_tree(edb_path)
     return _dataframe_from_edb_root(tree.getroot())
 
 
 def parse_edb_stream(stream: BinaryIO) -> pd.DataFrame:
     """Parse ``results.edb`` XML from an open binary stream."""
-    tree = ET.parse(stream)
+    tree = parse_xml_tree(stream)
     return _dataframe_from_edb_root(tree.getroot())
+
+
+def _parse_rnk_stream(stream: BinaryIO, *, source: str) -> pd.DataFrame:
+    """Parse and validate a two-column ranked list without retaining extra data."""
+    try:
+        ranked = pd.read_csv(stream, sep="\t", header=None)
+    except pd.errors.EmptyDataError as exc:
+        raise GseaPairingError(f"Ranked list is empty: {source}") from exc
+    if ranked.empty:
+        raise GseaPairingError(f"Ranked list is empty: {source}")
+    if len(ranked) > RNK_MAX_ROWS:
+        raise ResourceLimitError(
+            f"Ranked list has {len(ranked)} rows; maximum is {RNK_MAX_ROWS}."
+        )
+    if ranked.shape[1] != 2:
+        raise GseaPairingError(
+            f"Ranked list must contain exactly two tab-separated columns: {source}"
+        )
+    ranked.columns = ["Gene", "Rank"]
+    ranked["Gene"] = ranked["Gene"].astype(str).str.strip()
+    if (ranked["Gene"] == "").any():
+        raise GseaPairingError(f"Ranked list contains an empty gene identifier: {source}")
+    if ranked["Gene"].duplicated().any():
+        duplicate = ranked.loc[ranked["Gene"].duplicated(), "Gene"].iloc[0]
+        raise GseaPairingError(
+            f"Ranked list contains duplicate gene identifier {duplicate!r}: {source}"
+        )
+    numeric = pd.to_numeric(ranked["Rank"], errors="coerce")
+    if numeric.isna().any():
+        raise GseaPairingError(f"Ranked list contains a non-numeric rank: {source}")
+    if not all(math.isfinite(float(value)) for value in numeric):
+        raise GseaPairingError(f"Ranked list contains a non-finite rank: {source}")
+    ranked["Rank"] = numeric
+    return ranked
+
+
+def _validate_results_against_ranks(results: pd.DataFrame, rank_length: int) -> None:
+    if results.empty:
+        raise GseaPairingError("results.edb contains no gene-set results.")
+    if results.index.hasnans or results.index.duplicated().any():
+        raise GseaPairingError(
+            "results.edb contains missing or duplicate gene-set identifiers."
+        )
+    for geneset, row in results.iterrows():
+        for field in ("NES", "NP", "FDR", "RANK_SCORE_AT_ES"):
+            try:
+                value = float(row.get(field))
+            except (TypeError, ValueError) as exc:
+                raise GseaPairingError(
+                    f"Gene set {geneset} has invalid numeric field {field}."
+                ) from exc
+            if not math.isfinite(value):
+                raise GseaPairingError(
+                    f"Gene set {geneset} has non-finite numeric field {field}."
+                )
+            if field in ("NP", "FDR") and not 0.0 <= value <= 1.0:
+                raise GseaPairingError(
+                    f"Gene set {geneset} has {field} {value} outside [0, 1]."
+                )
+        raw_hits = str(row.get("HIT_INDICES") or "").split()
+        try:
+            hits = [int(value) for value in raw_hits if value]
+        except ValueError as exc:
+            raise GseaPairingError(
+                f"Gene set {geneset} contains a non-integer HIT_INDICES value."
+            ) from exc
+        if not hits:
+            raise GseaPairingError(
+                f"Gene set {geneset} contains no HIT_INDICES values."
+            )
+        if len(set(hits)) != len(hits):
+            raise GseaPairingError(
+                f"Gene set {geneset} contains duplicate HIT_INDICES values."
+            )
+        validated_hits = validate_hit_indices(hits, rank_length, str(geneset))
+        try:
+            peak_value = float(row.get("RANK_AT_ES"))
+        except (TypeError, ValueError) as exc:
+            raise GseaPairingError(
+                f"Gene set {geneset} has an invalid RANK_AT_ES value."
+            ) from exc
+        if not math.isfinite(peak_value) or not peak_value.is_integer():
+            raise GseaPairingError(
+                f"Gene set {geneset} has a non-integral RANK_AT_ES value."
+            )
+        peak = int(peak_value)
+        if peak < 0 or peak >= rank_length:
+            raise GseaPairingError(
+                f"Gene set {geneset} has RANK_AT_ES {peak} outside ranked "
+                f"list length {rank_length}."
+            )
+        if not leading_edge_hit_indices(validated_hits, peak, row.get("NES")):
+            raise GseaPairingError(
+                f"Gene set {geneset} has no leading-edge hits consistent with "
+                "its NES direction and RANK_AT_ES."
+            )
+
+
+def _zip_edb_rnk_members(zip_path: str) -> tuple[str, str]:
+    """Return a unique results.edb member and its unique sibling RNK member."""
+    with enforce_zip_limits(zip_path) as zf:
+        names = [
+            info.filename
+            for info in zf.infolist()
+            if not info.is_dir() and not info.filename.endswith("/")
+        ]
+    edb_members = sorted(
+        name for name in names if posixpath.basename(name) == "results.edb"
+    )
+    if not edb_members:
+        raise GseaPairingError(
+            "results.edb file not found in the GSEA results ZIP archive."
+        )
+    if len(edb_members) != 1:
+        raise GseaPairingError(
+            "Multiple results.edb files found in the ZIP; refusing ambiguous "
+            "EDB/RNK pairing:\n" + "\n".join(edb_members)
+        )
+    edb_member = edb_members[0]
+    edb_dir = posixpath.dirname(edb_member)
+    rnk_members = sorted(
+        name
+        for name in names
+        if posixpath.dirname(name) == edb_dir and name.lower().endswith(".rnk")
+    )
+    if not rnk_members:
+        raise GseaPairingError(
+            f"No .rnk file found next to ZIP member {edb_member!r}."
+        )
+    if len(rnk_members) != 1:
+        raise GseaPairingError(
+            f"Multiple .rnk files found next to {edb_member!r}; refusing "
+            "ambiguous pairing:\n" + "\n".join(rnk_members)
+        )
+    return edb_member, rnk_members[0]
+
+
+def inspect_gsea_input(zip_or_dir: str) -> dict:
+    """Fully validate GSEA EDB/RNK structure without extracting an archive."""
+    path = os.path.abspath(os.path.normpath(os.path.expanduser(zip_or_dir)))
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"GSEA path not found: {zip_or_dir}")
+
+    if os.path.isdir(path):
+        edb_path, rnk_path = find_edb_and_rnk(path)
+        if not edb_path:
+            raise GseaPairingError(
+                "results.edb file not found in the GSEA results directory tree."
+            )
+        if not rnk_path:
+            raise GseaPairingError(f"No .rnk file found next to {edb_path}.")
+        enforce_file_size(rnk_path, RNK_MAX_BYTES, "Ranked list")
+        results = parse_edb_file(edb_path)
+        with open(rnk_path, "rb") as handle:
+            ranked = _parse_rnk_stream(handle, source=rnk_path)
+        components = [edb_path, rnk_path]
+    elif os.path.isfile(path):
+        edb_member, rnk_member = _zip_edb_rnk_members(path)
+        results = parse_edb_stream(
+            io.BytesIO(read_zip_member_limited(path, edb_member))
+        )
+        ranked = _parse_rnk_stream(
+            io.BytesIO(
+                read_zip_member_limited(path, rnk_member, max_bytes=RNK_MAX_BYTES)
+            ),
+            source=f"{path}!/{rnk_member}",
+        )
+        components = [f"{path}!/{edb_member}", f"{path}!/{rnk_member}"]
+    else:
+        raise FileNotFoundError(f"GSEA path is not a file or directory: {zip_or_dir}")
+
+    _validate_results_against_ranks(results, len(ranked))
+    return {
+        "results": results,
+        "genes": ranked["Gene"].tolist(),
+        "rank_length": int(len(ranked)),
+        "input_components": components,
+    }
 
 
 def load_gsea_results_table(zip_or_dir: str) -> pd.DataFrame:
@@ -137,10 +470,7 @@ def load_gsea_results_table(zip_or_dir: str) -> pd.DataFrame:
             raise FileNotFoundError(
                 "results.edb file not found in the GSEA results ZIP archive."
             )
-        with zipfile.ZipFile(p, "r") as zf:
-            # Buffer into BytesIO so ElementTree always gets a seekable stream
-            # without extracting the archive to disk.
-            return parse_edb_stream(io.BytesIO(zf.read(member)))
+        return parse_edb_stream(io.BytesIO(read_zip_member_limited(p, member)))
 
     raise FileNotFoundError(f"GSEA path is not a file or directory: {zip_or_dir}")
 

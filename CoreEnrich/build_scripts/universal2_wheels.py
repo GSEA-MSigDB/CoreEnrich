@@ -11,33 +11,36 @@ import os
 import shutil
 import subprocess
 import sys
-import tomllib
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 from packaging.tags import Tag
 from packaging.utils import parse_wheel_filename
+from release_integrity import load_release_pins, verify_file_digest
 
 LLAMA_PKG = "llama-cpp-python"
-DEFAULT_PLATFORMS_X86 = ("macosx_12_0_x86_64",)
-DEFAULT_PLATFORMS_ARM = ("macosx_12_0_arm64",)
-DEFAULT_LLAMA_METAL_INDEX = (
-    "https://abetlen.github.io/llama-cpp-python/whl/metal"
-)
+DEFAULT_PLATFORMS_X86 = ("macosx_13_0_x86_64",)
+DEFAULT_PLATFORMS_ARM = ("macosx_13_0_arm64",)
 
 
 @dataclass(frozen=True)
 class Config:
     project_root: Path
     venv_python: Path
+    arm_python: Path
     x86_python: Path
     downloads: Path
+    requirements_lock: Path
+    llama_version: str
+    llama_filename: str
+    llama_url: str
+    llama_sha256: str
     platforms_x86: tuple[str, ...] = DEFAULT_PLATFORMS_X86
     platforms_arm: tuple[str, ...] = DEFAULT_PLATFORMS_ARM
-    llama_metal_index: str = DEFAULT_LLAMA_METAL_INDEX
     sdkroot: str | None = None
-    macosx_deployment_target: str = "12.0"
+    macosx_deployment_target: str = "13.0"
 
     @property
     def w_arm(self) -> Path:
@@ -50,28 +53,6 @@ class Config:
     @property
     def w_fat(self) -> Path:
         return self.downloads / "w_fat"
-
-
-def load_project_dependencies(project_root: Path) -> list[str]:
-    pyproject = project_root / "pyproject.toml"
-    with pyproject.open("rb") as fh:
-        data = tomllib.load(fh)
-    deps = data.get("project", {}).get("dependencies", [])
-    if not isinstance(deps, list):
-        raise SystemExit(f"Invalid dependencies in {pyproject}")
-    return [str(dep) for dep in deps]
-
-
-def split_llama_dependency(dependencies: list[str]) -> tuple[list[str], str | None]:
-    bulk: list[str] = []
-    llama_spec: str | None = None
-    for dep in dependencies:
-        base = dep.split("[")[0].strip().lower()
-        if base.startswith(LLAMA_PKG):
-            llama_spec = dep
-        else:
-            bulk.append(dep)
-    return bulk, llama_spec
 
 
 def pkg_key(name: str) -> str:
@@ -107,13 +88,6 @@ def run_pip(python: Path, *args: str, env: dict[str, str] | None = None) -> None
     subprocess.run([str(python), "-m", "pip", *args], check=True, env=env)
 
 
-def pip_succeeded(python: Path, *args: str) -> bool:
-    return subprocess.run(
-        [str(python), "-m", "pip", *args],
-        capture_output=True,
-    ).returncode == 0
-
-
 class Universal2WheelBuilder:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -121,17 +95,15 @@ class Universal2WheelBuilder:
 
     def build(self) -> None:
         self._prepare_directories()
-        all_dependencies = load_project_dependencies(self.config.project_root)
-        bulk_dependencies, llama_spec = split_llama_dependency(all_dependencies)
-        requirements = self._write_requirements(all_dependencies)
+        self._ensure_arch_python(self.config.arm_python, "arm64")
+        self._ensure_arch_python(self.config.x86_python, "x86_64")
 
-        print("Downloading arm64 wheels (resolves full dependency tree)...")
-        self._download_arm_wheels(bulk_dependencies, requirements)
-        self._download_llama_arm(llama_spec)
-        self._ensure_x86_python()
+        print("Downloading hash-locked arm64 runtime wheels...")
+        self._download_arm_wheels(self.config.requirements_lock)
+        self._build_llama_arm()
+        self._download_x86_wheels(self.config.requirements_lock)
 
-        if self._find_llama_wheel(self.config.w_arm) is not None:
-            self._build_llama_x86()
+        self._build_llama_x86()
 
         print("Ensuring x86_64 wheels for each native arm64 dependency...")
         for arm_wheel in sorted(self.config.w_arm.glob("*.whl"), key=lambda p: p.name):
@@ -153,71 +125,101 @@ class Universal2WheelBuilder:
             shutil.rmtree(directory, ignore_errors=True)
             directory.mkdir(parents=True)
 
-    def _write_requirements(self, dependencies: list[str]) -> Path:
-        requirements = self.config.downloads / "wheel_requirements.txt"
-        requirements.write_text("\n".join(dependencies) + "\n", encoding="utf-8")
-        return requirements
-
-    def _download_arm_wheels(
-        self,
-        bulk_dependencies: list[str],
-        constraints: Path,
-    ) -> None:
-        if not bulk_dependencies:
-            return
-        bulk_requirements = self.config.downloads / "wheel_requirements_bulk.txt"
-        bulk_requirements.write_text(
-            "\n".join(bulk_dependencies) + "\n",
-            encoding="utf-8",
-        )
+    def _download_arm_wheels(self, requirements: Path) -> None:
+        if not requirements.is_file():
+            raise SystemExit(f"ERROR: Runtime lock file is missing: {requirements}")
         run_pip(
-            self.config.venv_python,
+            self.config.arm_python,
             "download",
             "-r",
-            str(bulk_requirements),
+            str(requirements),
+            "--require-hashes",
             "--only-binary=:all:",
             "--no-cache-dir",
-            "--constraint",
-            str(constraints),
             "-d",
             str(self.config.w_arm),
+            "--implementation",
+            "cp",
+            "--python-version",
+            "311",
+            "--abi",
+            "cp311",
             *platform_args(self.config.platforms_arm),
         )
 
-    def _download_llama_arm(self, llama_spec: str | None) -> None:
-        if llama_spec is None:
-            raise SystemExit(
-                f"ERROR: {LLAMA_PKG} dependency not found in pyproject.toml"
-            )
-        print(f"Downloading {LLAMA_PKG} arm64 Metal wheel ({llama_spec})...")
-        if not pip_succeeded(
-            self.config.venv_python,
+    def _download_x86_wheels(self, requirements: Path) -> None:
+        run_pip(
+            self.config.x86_python,
             "download",
-            "--no-deps",
+            "-r",
+            str(requirements),
+            "--require-hashes",
             "--only-binary=:all:",
             "--no-cache-dir",
-            "--extra-index-url",
-            self.config.llama_metal_index,
             "-d",
-            str(self.config.w_arm),
-            *platform_args(self.config.platforms_arm),
-            llama_spec,
-        ):
-            raise SystemExit(
-                f"ERROR: No arm64 Metal wheel for {LLAMA_PKG}.\n"
-                f"  Spec: {llama_spec}\n"
-                f"  Index: {self.config.llama_metal_index}"
-            )
+            str(self.config.w_x86),
+            "--implementation",
+            "cp",
+            "--python-version",
+            "311",
+            "--abi",
+            "cp311",
+            *platform_args(self.config.platforms_x86),
+        )
 
-    def _ensure_x86_python(self) -> None:
-        if not self.config.x86_python.exists():
+    def _verified_llama_sdist(self) -> Path:
+        target = self.config.downloads / self.config.llama_filename
+        if not target.is_file():
+            partial = target.with_suffix(target.suffix + ".part")
+            partial.unlink(missing_ok=True)
+            print(f"Downloading pinned {LLAMA_PKG} source archive...")
+            with urllib.request.urlopen(self.config.llama_url, timeout=120) as response:
+                with partial.open("wb") as handle:
+                    shutil.copyfileobj(response, handle)
+            os.replace(partial, target)
+        verify_file_digest(target, self.config.llama_sha256)
+        return target
+
+    def _llama_build_env(self, architecture: str) -> dict[str, str]:
+        env = os.environ.copy()
+        env["FORCE_CMAKE"] = "1"
+        sdkroot = self.config.sdkroot or ""
+        env["CMAKE_ARGS"] = (
+            f"-DCMAKE_OSX_ARCHITECTURES={architecture} "
+            f"-DCMAKE_OSX_SYSROOT={sdkroot} "
+            "-DGGML_METAL=ON -DGGML_NATIVE=OFF"
+        )
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", self.config.macosx_deployment_target)
+        return env
+
+    def _build_llama_arm(self) -> None:
+        source = self._verified_llama_sdist()
+        print(
+            f"Building pinned {LLAMA_PKG} {self.config.llama_version} for arm64..."
+        )
+        run_pip(
+            self.config.arm_python,
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "--no-cache-dir",
+            "-w",
+            str(self.config.w_arm),
+            str(source),
+            env=self._llama_build_env("arm64"),
+        )
+
+    @staticmethod
+    def _ensure_arch_python(python: Path, architecture: str) -> None:
+        if not python.exists():
             raise SystemExit(
-                f"ERROR: x86_64 Python not found at {self.config.x86_python}"
+                f"ERROR: {architecture} Python not found at {python}"
             )
-        if subprocess.run([str(self.config.x86_python), "-c", "pass"]).returncode:
+        if subprocess.run([str(python), "-c", "pass"]).returncode:
             raise SystemExit(
-                "ERROR: Cannot run x86_64 Python (required for Intel Mac support).\n"
-                "  Run this build on an Intel Mac or install Rosetta on Apple Silicon."
+                f"ERROR: Cannot run {architecture} Python required for "
+                "the universal2 build. Install Rosetta when building the "
+                "x86_64 slice on Apple Silicon."
             )
 
     def _acquire_x86_wheel(self, name: str, version: str) -> Path:
@@ -225,78 +227,47 @@ class Universal2WheelBuilder:
         if existing:
             return existing
 
-        spec = f"{name}=={version}"
-        download_cmd = [
-            "download",
-            spec,
-            "--only-binary=:all:",
-            "--no-deps",
-            "--no-cache-dir",
-            "-d",
-            str(self.config.w_x86),
-            *platform_args(self.config.platforms_x86),
-        ]
-        if pip_succeeded(self.config.venv_python, *download_cmd):
-            found = find_wheel(self.config.w_x86, name, version)
-            if found:
-                return found
-
-        print(f"No x86_64 wheel for {spec}; building from source...")
-        build_env = os.environ.copy()
-        build_env.setdefault("MACOSX_DEPLOYMENT_TARGET", self.config.macosx_deployment_target)
-        run_pip(
-            self.config.x86_python,
-            "wheel",
-            spec,
-            "--no-deps",
-            "--no-cache-dir",
-            "-w",
-            str(self.config.w_x86),
-            env=build_env,
+        raise SystemExit(
+            "ERROR: The hash-locked runtime export did not provide an x86_64 "
+            f"wheel for {name}=={version}; refusing an unhashed source fallback."
         )
-
-        found = find_wheel(self.config.w_x86, name, version)
-        if not found:
-            raise SystemExit(f"ERROR: Failed to produce x86_64 wheel for {spec}")
-        return found
 
     def _build_llama_x86(self) -> None:
-        llama_wheel = self._find_llama_wheel(self.config.w_arm)
-        if llama_wheel is None:
-            raise SystemExit(
-                "ERROR: llama-cpp-python arm64 wheel missing after download.\n"
-                f"  Metal index: {self.config.llama_metal_index}"
-            )
-
-        _name, version, _tags = parse_wheel(llama_wheel)
-        spec = f"{LLAMA_PKG}=={version}"
-        print(f"Building llama-cpp-python x86_64 wheel from source ({spec})...")
-        build_env = os.environ.copy()
-        build_env["FORCE_CMAKE"] = "1"
-        sdkroot = self.config.sdkroot or ""
-        build_env["CMAKE_ARGS"] = (
-            f"-DCMAKE_OSX_SYSROOT={sdkroot} -DGGML_METAL=ON -DGGML_NATIVE=OFF"
+        source = self._verified_llama_sdist()
+        print(
+            f"Building pinned {LLAMA_PKG} {self.config.llama_version} for x86_64..."
         )
         run_pip(
             self.config.x86_python,
             "wheel",
             "--no-deps",
+            "--no-build-isolation",
             "--no-cache-dir",
-            "--no-binary",
-            LLAMA_PKG,
             "-w",
             str(self.config.w_x86),
-            spec,
-            env=build_env,
+            str(source),
+            env=self._llama_build_env("x86_64"),
         )
 
-    def _find_llama_wheel(self, directory: Path) -> Path | None:
+    def _find_llama_wheel(
+        self, directory: Path, required_architecture: str
+    ) -> Path | None:
         wheels = sorted(
             whl
             for whl in directory.glob("llama_cpp_python-*.whl")
             if "none-any" not in whl.name
         )
-        return wheels[0] if wheels else None
+        for wheel in wheels:
+            _name, version, tags = parse_wheel(wheel)
+            if version != self.config.llama_version:
+                continue
+            if any(
+                "universal2" in tag.platform
+                or required_architecture in tag.platform
+                for tag in tags
+            ):
+                return wheel
+        return None
 
     def _merge_wheel_pair(self, x86_wheel: Path, arm_wheel: Path) -> None:
         _name_x, ver_x, _ = parse_wheel(x86_wheel)
@@ -327,10 +298,17 @@ class Universal2WheelBuilder:
         )
 
     def _merge_llama(self) -> None:
-        llama_x86 = self._find_llama_wheel(self.config.w_x86)
-        llama_arm = self._find_llama_wheel(self.config.w_arm)
+        llama_x86 = self._find_llama_wheel(self.config.w_x86, "x86_64")
+        llama_arm = self._find_llama_wheel(self.config.w_arm, "arm64")
         if llama_x86 is None or llama_arm is None:
             raise SystemExit("ERROR: llama-cpp-python x86_64/arm64 wheels missing.")
+        for wheel in (llama_x86, llama_arm):
+            _name, version, _tags = parse_wheel(wheel)
+            if version != self.config.llama_version:
+                raise SystemExit(
+                    f"ERROR: Expected {LLAMA_PKG} {self.config.llama_version}, "
+                    f"got {wheel.name}."
+                )
         print(f"Merging llama-cpp-python: {llama_x86.name} + {llama_arm.name}")
         self._merge_wheel_pair(llama_x86, llama_arm)
 
@@ -382,13 +360,12 @@ def parse_args(argv: list[str] | None = None) -> Config:
     )
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--venv-python", type=Path, required=True)
+    parser.add_argument("--arm-python", type=Path, required=True)
     parser.add_argument("--x86-python", type=Path, required=True)
     parser.add_argument("--downloads", type=Path, required=True)
+    parser.add_argument("--requirements-lock", type=Path, required=True)
+    parser.add_argument("--pins", type=Path, required=True)
     parser.add_argument("--sdkroot", default=os.environ.get("SDKROOT"))
-    parser.add_argument(
-        "--llama-metal-index",
-        default=DEFAULT_LLAMA_METAL_INDEX,
-    )
     parser.add_argument(
         "--platforms-x86",
         nargs="+",
@@ -401,17 +378,27 @@ def parse_args(argv: list[str] | None = None) -> Config:
     )
     parser.add_argument(
         "--macosx-deployment-target",
-        default="12.0",
+        default="13.0",
     )
     args = parser.parse_args(argv)
+    pins = load_release_pins(args.pins)
+    llama = pins.get("llama_cpp_python") or {}
+    required_pin_fields = ("version", "filename", "url", "sha256")
+    if not isinstance(llama, dict) or not all(llama.get(key) for key in required_pin_fields):
+        parser.error("release pins contain no complete llama_cpp_python source pin")
     return Config(
         project_root=args.project_root.resolve(),
         venv_python=args.venv_python.resolve(),
+        arm_python=args.arm_python.resolve(),
         x86_python=args.x86_python.resolve(),
         downloads=args.downloads.resolve(),
+        requirements_lock=args.requirements_lock.resolve(),
+        llama_version=str(llama["version"]),
+        llama_filename=str(llama["filename"]),
+        llama_url=str(llama["url"]),
+        llama_sha256=str(llama["sha256"]),
         platforms_x86=tuple(args.platforms_x86),
         platforms_arm=tuple(args.platforms_arm),
-        llama_metal_index=args.llama_metal_index,
         sdkroot=args.sdkroot,
         macosx_deployment_target=args.macosx_deployment_target,
     )

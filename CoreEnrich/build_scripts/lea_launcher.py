@@ -8,6 +8,13 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+from pathlib import Path
+
+# Hugging Face reads these at import. Copy-based cache on Windows is expected
+# without Developer Mode or an elevated process.
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 
 def _extend_path_for_llama_cpp():
@@ -26,10 +33,44 @@ def _extend_path_for_llama_cpp():
         pass
 
 
+def _prefer_bundled_native_libs() -> None:
+    """Search bundled PySide6/shiboken6 before PATH copies (conda, Vulkan SDK)."""
+    if not getattr(sys, "frozen", False):
+        return
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return
+    dirs = [
+        os.path.join(meipass, "PySide6"),
+        os.path.join(meipass, "shiboken6"),
+        meipass,
+    ]
+    add_dll_directory = getattr(os, "add_dll_directory", None)
+    for directory in dirs:
+        if not os.path.isdir(directory):
+            continue
+        if add_dll_directory is not None:
+            try:
+                add_dll_directory(directory)
+            except OSError:
+                pass
+    for directory in reversed(dirs):
+        if not os.path.isdir(directory):
+            continue
+        os.environ["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
+
+
+_prefer_bundled_native_libs()
 _extend_path_for_llama_cpp()
 
 
 def _llama_smoke_main() -> None:
+    try:
+        from coreenrich.lea_io import ensure_stdio_streams
+
+        ensure_stdio_streams()
+    except Exception:
+        pass
     try:
         import coreenrich.llama_env as llama_env
 
@@ -53,16 +94,85 @@ def _llama_smoke_main() -> None:
     raise SystemExit(0)
 
 
+def _io_smoke_main() -> None:
+    """Verify frozen worker stdout, stderr, and run.log plumbing."""
+    from coreenrich.lea_io import (
+        begin_run_log,
+        clear_run_log,
+        diag,
+        ensure_stdio_streams,
+        transcript,
+    )
+
+    ensure_stdio_streams()
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt  # noqa: F401
+        from PIL import Image  # noqa: F401
+    except Exception as exc:
+        diag(f"RUNTIME_MPL_PIL_OK=0 ERR={exc!r}")
+        raise SystemExit(1) from exc
+    try:
+        with tempfile.TemporaryDirectory(prefix="coreenrich-io-smoke-") as temp_dir:
+            log_path = begin_run_log(Path(temp_dir))
+            transcript("RUNTIME_IO_STDOUT_OK=1")
+            diag("RUNTIME_IO_STDERR_OK=1")
+            transcript("RUNTIME_MPL_PIL_OK=1")
+            log_text = log_path.read_text(encoding="utf-8")
+            required = (
+                "CoreEnrich run log",
+                "RUNTIME_IO_STDOUT_OK=1",
+                "RUNTIME_IO_STDERR_OK=1",
+                "RUNTIME_MPL_PIL_OK=1",
+            )
+            missing = [marker for marker in required if marker not in log_text]
+            if missing:
+                diag(f"RUNTIME_IO_RUN_LOG_OK=0 missing={missing}")
+                raise SystemExit(1)
+            transcript("RUNTIME_IO_RUN_LOG_OK=1")
+    finally:
+        clear_run_log()
+    raise SystemExit(0)
+
+
+def _gui_smoke_main() -> None:
+    """Construct and close the packaged main window using an offscreen backend."""
+    marker = os.environ.get("COREENRICH_GUI_SMOKE_MARKER", "").strip()
+    if not marker:
+        raise SystemExit(2)
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from coreenrich.lea_gui import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    app.processEvents()
+    window.close()
+    Path(marker).write_text("GUI_STARTUP_OK=1\n", encoding="utf-8")
+    raise SystemExit(0)
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if argv and argv[0] == "--lea-runtime":
         sys.argv = [sys.argv[0]] + argv[1:]
+        from coreenrich.lea_io import ensure_stdio_streams
         from coreenrich import runtime
 
+        ensure_stdio_streams()
         runtime.run_with_cleanup()
         return
     if argv and argv[0] == "--lea-smoke-llama":
         _llama_smoke_main()
+        return
+    if argv and argv[0] == "--lea-smoke-io":
+        _io_smoke_main()
+        return
+    if argv and argv[0] == "--lea-smoke-gui":
+        _gui_smoke_main()
         return
 
     from coreenrich.lea_gui import main as gui_main

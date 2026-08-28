@@ -1,15 +1,15 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools==84.0.0", "wheel==0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "coreenrich"
-version = "0.0.1"
+version = "0.1"
 description = "CoreEnrich Project"
 authors = [
     {name = "ACastanza"}
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.12"
 dependencies = [
     # Data Science & ML Core
     "numpy>=1.26.4,<2",
@@ -39,6 +39,7 @@ dependencies = [
     
     # Web & Templating
     "requests>=2.32.0",
+    "certifi>=2024.0.0",
     "jinja2>=3.1.0",
     "markdown2>=2.5.0",
     
@@ -53,12 +54,17 @@ dev = [
     "isort==5.13.0",
     "flake8==6.1.0",
     "pytest==7.4.0",
-    "pre-commit==3.4.0"
+    "pre-commit==3.4.0",
+    "mypy>=1.17.0",
+    "pip-audit>=2.9.0",
+    "pytest-cov>=6.2.0",
+    "ruff>=0.12.0"
 ]
 build = [
     "pyinstaller>=6.3",
     "scikit-build-core>=0.10",
     "cmake",
+    "delocate>=0.13; sys_platform == 'darwin'",
     "ninja",
     "packaging",
     "setuptools",
@@ -67,3 +73,29 @@ build = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "skip"
+check_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.coverage.run]
+source = ["coreenrich"]
+
+[tool.coverage.report]
+fail_under = 35
+skip_covered = true

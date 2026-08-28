@@ -7,6 +7,8 @@ import os
 import sys
 from pathlib import Path
 
+os.environ.setdefault("MPLBACKEND", "Agg")
+
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
@@ -33,13 +35,12 @@ _DARWIN = sys.platform == "darwin"
 sys.path.insert(0, str(_SPEC_DIR))
 try:
     from build_utils import get_pyinstaller_assets
-
-    datas, binaries, hiddenimports = get_pyinstaller_assets(_SPEC_DIR, _PROJECT_ROOT, _INTERNALS_DIR)
 except Exception as e:
-    print(f"WARNING: build_utils import failed: {e}; falling back to empty assets")
-    datas = []
-    binaries = []
-    hiddenimports = []
+    raise RuntimeError(f"Failed to import build_utils from {_SPEC_DIR}: {e}") from e
+
+datas, binaries, hiddenimports = get_pyinstaller_assets(_SPEC_DIR, _PROJECT_ROOT, _INTERNALS_DIR)
+if not hiddenimports:
+    raise RuntimeError("PyInstaller asset collection returned no hiddenimports; refusing to freeze an empty bundle.")
 
 a = Analysis(
     ["lea_launcher.py"],
@@ -48,12 +49,12 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[str(_SPEC_DIR / "hooks")],
-    hooksconfig={},
+    hooksconfig={"matplotlib": {"backends": ["Agg"]}},
     runtime_hooks=[],
+    # Do not exclude PIL/Pillow: matplotlib.colors imports PIL at module load.
     excludes=[
         "torch", "pytest", "dask", "numba", "cupy", "tkinter", "PyQt5", "PyQt6", "IPython", "wx",
         "pyarrow", "boto3", "botocore", "h5py", "openpyxl", "notebook", "jupyter",
-        "PIL", "Pillow",
         "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtNetwork",
         "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
         "PySide6.QtWebChannel", "PySide6.QtWebSockets",
@@ -78,7 +79,7 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
-exe = EXE(
+gui_exe = EXE(
     pyz,
     a.scripts,
     [],
@@ -97,7 +98,7 @@ exe = EXE(
 )
 
 coll = COLLECT(
-    exe,
+    gui_exe,
     a.binaries,
     a.zipfiles,
     a.datas,

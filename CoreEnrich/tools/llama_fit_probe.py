@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Simple test runner to print llama_fit detection and estimation results.
-Usage: python tools/test_llama_fit.py [MODEL_PATH]
+Usage: python tools/llama_fit_probe.py [MODEL_PATH]
 If no MODEL_PATH is given, this searches `model_cache/` for the first *.gguf file.
 """
 from __future__ import annotations
@@ -13,10 +13,11 @@ import argparse
 import atexit
 from datetime import datetime
 
-# Ensure repo root is importable
+# Ensure src/ is importable
 repo_root = Path(__file__).resolve().parents[1]
-if str(repo_root) not in sys.path:
-    sys.path.insert(0, str(repo_root))
+src = repo_root / "src"
+if str(src) not in sys.path:
+    sys.path.insert(0, str(src))
 
 from coreenrich import llama_fit
 

@@ -14,16 +14,42 @@ import coreenrich.lea_paths as lea_paths
 import coreenrich.lea_io as lea_io
 import coreenrich.model_catalog as model_catalog
 import coreenrich.option_specs as option_specs
+from coreenrich.secret_store import (
+    SecretStoreError,
+    clear_token_state,
+    load_token_state,
+    save_token_state,
+    secure_storage_backend,
+)
 from coreenrich.gguf_utils import (
+    configure_huggingface_hub_env,
     ensure_model_available,
+    list_cached_files_for_repo,
     model_has_cache_artifacts,
     remove_cached_model_artifacts,
+)
+from coreenrich.gui_run import (
+    ActiveRun,
+    CloseCoordinator,
+    RunArbiter,
+    SharedCredentials,
+    STOP_KILL_WAIT_MS,
+    STOP_TERMINATE_WAIT_MS,
+    classify_run_outcome,
+    credentials_from_source,
+    find_report_in_output_dir,
+    find_reports_in_output_dir,
+    parse_output_directory_marker,
+    parse_workflow_error_marker,
 )
 from coreenrich.gsea_parse import (
     count_by_nes_sign,
     filter_gsea_results,
     load_gsea_results_table,
 )
+from coreenrich.html_safety import is_safe_external_url, sanitize_markdown_html
+from coreenrich.workflow import CONTROL_TOKEN_ENV
+from coreenrich.resource_limits import CANCEL_REQUEST_FILENAME
 from PySide6.QtCore import (
     QByteArray,
     QProcess,
@@ -37,7 +63,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QDesktopServices, QFont, QImageReader, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -48,6 +74,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -66,8 +93,15 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTabWidget,
     QTextBrowser,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+)
+from coreenrich.gui_style import (
+    apply_app_stylesheet,
+    install_app_theme,
+    report_viewer_styles,
+    result_view_empty_html,
 )
 
 from coreenrich.version import __version__ as COREENRICH_VERSION
@@ -133,7 +167,18 @@ def _qprocess_environment_for_children() -> QProcessEnvironment:
     if mpl:
         env.insert("MPLCONFIGDIR", mpl)
     env.insert("MPLBACKEND", "Agg")
+    env.insert("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    env.insert("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     return env
+
+
+def _insert_secret_env(
+    env: QProcessEnvironment, openai_key: str, hf_token: str
+) -> None:
+    if openai_key.strip():
+        env.insert(option_specs.OPENAI_KEY_ENV, openai_key.strip())
+    if hf_token.strip():
+        env.insert(option_specs.HF_TOKEN_ENV, hf_token.strip())
 
 
 _BACKEND_LOG_ANSI_RE = re.compile(r"(?:\x1b[@-Z\\-_]|\x1b\[[0-?]*[ -/]*[@-~])")
@@ -164,17 +209,156 @@ class GseaLoadThread(QThread):
     finished_ok = Signal(object, str)
     finished_err = Signal(str, str)
 
-    def __init__(self, zip_or_dir: str):
-        super().__init__()
+    def __init__(self, zip_or_dir: str, parent=None):
+        super().__init__(parent)
         self.zip_or_dir = zip_or_dir
 
     def run(self):
         path = self.zip_or_dir
+        if self.isInterruptionRequested():
+            return
         try:
             df = load_gsea_results_table(path)
+            if self.isInterruptionRequested():
+                return
             self.finished_ok.emit(df, path)
         except Exception as e:
+            if self.isInterruptionRequested():
+                return
             self.finished_err.emit(str(e), path)
+
+
+class HubDownloadProgress:
+    """tqdm-compatible bar for ``hf_hub_download`` HTTP chunks and Xet transfers.
+
+    Hugging Face Xet reports network bytes via ``update_transfer`` and disk
+    reconstruction via ``update``. Older adapters only implemented ``update``,
+    so the GUI bar stayed on "Fetching size…" during Xet downloads.
+    """
+
+    def __init__(self, *, on_progress, authoritative_size=None, state=None, **kwargs):
+        t = kwargs.get("total")
+        self._http_total: int | None = int(t) if t is not None else None
+        init = kwargs.get("initial", 0)
+        self._initial: int = int(init) if init is not None else 0
+        self._n: int = self._initial
+        self._transfer_n: int = 0
+        self._authoritative = (
+            int(authoritative_size)
+            if authoritative_size is not None and int(authoritative_size) > 0
+            else None
+        )
+        self._on_progress = on_progress
+        self._state = state if state is not None else {
+            "base": 0, "last_n": 0, "part": 0}
+        self._state["base"] += max(0, int(self._state["last_n"]))
+        self._state["last_n"] = 0
+        self._state["part"] += 1
+        self._part_no: int = int(self._state["part"])
+        self._last_emit = 0.0
+        self._last_emitted_n = 0
+        self._emit(force=True)
+
+    @property
+    def n(self) -> int:
+        return self._n
+
+    @n.setter
+    def n(self, value: int) -> None:
+        self._n = max(0, int(value))
+
+    @property
+    def total(self) -> int | None:
+        total = self._effective_total()
+        return total if total > 0 else self._http_total
+
+    @total.setter
+    def total(self, value: int | None) -> None:
+        if value is None:
+            return
+        self._http_total = max(self._http_total or 0, int(value))
+        self._emit()
+
+    def _display_n(self) -> int:
+        return max(self._n, self._transfer_n)
+
+    def _effective_total(self) -> int:
+        if self._authoritative and self._authoritative > 0:
+            return self._authoritative
+        ht = self._http_total or 0
+        if ht <= 0:
+            return 0
+        if self._initial > 0 and ht < self._initial:
+            return max(self._initial + ht, self._display_n())
+        displayed = self._display_n()
+        if displayed > ht:
+            return displayed
+        return ht
+
+    def _progress_delta(self, n: object, *, none_means: int) -> int:
+        if n is None:
+            return none_means
+        return int(n)
+
+    def _emit(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        displayed = self._display_n()
+        part_total = self._effective_total()
+        # Init paints 0/total. Keep the 50ms UI throttle, but never hide the
+        # first bytes, a retry rollback, or the final catch-up to 100%.
+        if not force and (now - self._last_emit) < 0.05:
+            first_bytes = self._last_emitted_n <= 0 and displayed > 0
+            went_backwards = displayed < self._last_emitted_n
+            reached_end = part_total > 0 and displayed >= part_total
+            if not first_bytes and not went_backwards and not reached_end:
+                return
+        self._last_emit = now
+        self._last_emitted_n = displayed
+        self._state["last_n"] = max(int(self._state["last_n"]), displayed)
+        overall_done = int(self._state["base"]) + displayed
+        overall_total = 0
+        if self._authoritative and self._authoritative > 0:
+            overall_total = int(self._authoritative)
+        elif part_total > 0:
+            overall_total = int(self._state["base"]) + part_total
+        phase = "Downloading" if self._transfer_n >= self._n else f"Part {self._part_no}"
+        self._on_progress(
+            overall_done,
+            overall_total,
+            displayed,
+            part_total,
+            phase,
+        )
+
+    def __enter__(self) -> "HubDownloadProgress":
+        self._emit(force=True)
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._emit(force=True)
+        return None
+
+    def update(self, n: int | float | None = 1) -> None:
+        self._n = max(0, self._n + self._progress_delta(n, none_means=1))
+        self._emit()
+
+    def update_transfer(self, n: int | float | None = 1) -> None:
+        self._transfer_n = max(
+            0, self._transfer_n + self._progress_delta(n, none_means=0)
+        )
+        self._emit()
+
+    def set_postfix_str(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def set_transfer_postfix_str(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def refresh(self) -> None:
+        self._emit(force=True)
+
+    def close(self) -> None:
+        self._emit(force=True)
 
 
 class ModelDownloadThread(QThread):
@@ -201,7 +385,7 @@ class ModelDownloadThread(QThread):
 
     def run(self):
         try:
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+            configure_huggingface_hub_env()
             from huggingface_hub import (
                 get_hf_file_metadata,
                 hf_hub_url,
@@ -230,70 +414,14 @@ class ModelDownloadThread(QThread):
             progress_state: dict[str, int] = {
                 "base": 0, "last_n": 0, "part": 0}
 
-            class _HfQtProgress:
-                """tqdm-compatible bar; Hugging Face http_get total can be wrong for 206 w/o Content-Range."""
-
+            class _HfQtProgress(HubDownloadProgress):
                 def __init__(self, **kwargs: object) -> None:
-                    t = kwargs.get("total")
-                    self._http_total: int | None = int(
-                        t) if t is not None else None
-                    init = kwargs.get("initial", 0)
-                    self._initial: int = int(init) if init is not None else 0
-                    self._n: int = self._initial
-                    self._authoritative = authoritative_size
-                    progress_state["base"] += max(0,
-                                                  int(progress_state["last_n"]))
-                    progress_state["last_n"] = 0
-                    progress_state["part"] += 1
-                    self._part_no: int = int(progress_state["part"])
-
-                def _emit(self) -> None:
-                    progress_state["last_n"] = max(
-                        int(progress_state["last_n"]), self._n
+                    super().__init__(
+                        on_progress=worker.progress.emit,
+                        authoritative_size=authoritative_size,
+                        state=progress_state,
+                        **kwargs,
                     )
-                    part_total = self._effective_total()
-                    overall_done = int(progress_state["base"]) + self._n
-                    overall_total = 0
-                    if self._authoritative and self._authoritative > 0:
-                        overall_total = int(self._authoritative)
-                    elif part_total > 0:
-                        overall_total = int(
-                            progress_state["base"]) + part_total
-                    worker.progress.emit(
-                        overall_done,
-                        overall_total,
-                        self._n,
-                        part_total,
-                        f"Part {self._part_no}",
-                    )
-
-                def _effective_total(self) -> int:
-                    if self._authoritative and self._authoritative > 0:
-                        return self._authoritative
-                    ht = self._http_total or 0
-                    if ht <= 0:
-                        return 0
-                    # Resume without Content-Range: Content-Length is often only this segment.
-                    if self._initial > 0 and ht < self._initial:
-                        return max(self._initial + ht, self._n)
-                    if self._n > ht:
-                        return self._n
-                    return ht
-
-                def __enter__(self) -> "_HfQtProgress":
-                    self._emit()
-                    return self
-
-                def __exit__(self, *_args: object) -> None:
-                    self._emit()
-                    return None
-
-                def update(self, n: int = 1) -> None:
-                    self._n += int(n)
-                    self._emit()
-
-                def close(self) -> None:
-                    pass
 
             cache = Path(self._cache_dir).expanduser().resolve()
             cache.mkdir(parents=True, exist_ok=True)
@@ -321,6 +449,7 @@ class HfListRepoFilesThread(QThread):
 
     def run(self):
         try:
+            configure_huggingface_hub_env()
             from huggingface_hub import HfApi
 
             self.finished_ok.emit(HfApi().list_repo_files(self._repo_id))
@@ -329,47 +458,13 @@ class HfListRepoFilesThread(QThread):
 
 
 _REPORT_VIEWER_BASE_PT = 10  # ~14px; use pt (not CSS px) so QTextBrowser zoomIn scales body text
+_RESULT_FILE_MAX_BYTES = 64 * 1024 * 1024
+_RESULT_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+_RESULT_IMAGE_MAX_PIXELS = 40_000_000
 
 
-_REPORT_VIEWER_STYLES = """
-<style>
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.55; color: #1a1a1a; background: #eef1f4; margin: 0; padding: 16px 20px 40px; }
-.wrap { max-width: 960px; margin: 0 auto; }
-h1 { font-size: 1.4rem; font-weight: 650; margin: 0 0 8px; color: #0d47a1; }
-h2 { font-size: 1.18rem; margin: 22px 0 10px; padding-bottom: 6px; border-bottom: 2px solid #1976d2; color: #1565c0; }
-h3 { font-size: 1.03rem; margin: 14px 0 8px; color: #37474f; }
-.card { background: #fff; border-radius: 10px; padding: 14px 18px; margin-bottom: 14px;
-  box-shadow: 0 1px 3px rgba(0,0,0,.08); border: 1px solid #e0e0e0; }
-.cluster h2 { border-color: #7b1fa2; color: #6a1b9a; }
-.meta { color: #546e7a; font-size: 0.92rem; margin: 6px 0; }
-.md p { margin: 0.65em 0; }
-.md ul, .md ol { margin: 0.5em 0 0.5em 1.2em; }
-.md h1, .md h2, .md h3 { border: none; margin-top: 1em; }
-.md pre { background: #263238; color: #eceff1; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 0.84rem; }
-.md code { background: #eceff1; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }
-.md pre code { background: transparent; padding: 0; color: inherit; }
-.md table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.92rem; }
-.md th, .md td { border: 1px solid #cfd8dc; padding: 8px 10px; text-align: left; vertical-align: top; }
-.md th { background: #eceff1; }
-details { margin: 10px 0; border: 1px solid #e0e0e0; border-radius: 8px; background: #fafafa; }
-details.sub { margin-left: 6px; background: #fff; }
-details.genes-block { background: #fff; }
-summary { padding: 10px 12px; cursor: pointer; font-weight: 600; background: linear-gradient(180deg,#f5f5f5,#eee);
-  border-radius: 7px 7px 0 0; list-style: none; }
-details[open] > summary { border-bottom: 1px solid #e0e0e0; border-radius: 7px 7px 0 0; }
-.details-body { padding: 12px 14px 14px; }
-.chips { margin: 8px 0; }
-.chip { display: inline-block; background: #e3f2fd; color: #0d47a1; padding: 4px 11px; border-radius: 999px;
-  font-size: 0.82rem; margin: 2px 6px 2px 0; border: 1px solid #bbdefb; }
-dl.genes dt { font-weight: 600; color: #37474f; margin-top: 10px; }
-dl.genes dd { margin: 4px 0 8px 1rem; color: #455a64; font-size: 0.88rem; line-height: 1.45; }
-.proposed { font-size: 1.06rem; font-weight: 600; color: #2e7d32; margin: 10px 0; padding: 8px 12px;
-  background: #e8f5e9; border-radius: 8px; border: 1px solid #c8e6c9; }
-figure { margin: 14px 0; text-align: center; }
-figure img { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid #cfd8dc; box-shadow: 0 1px 4px rgba(0,0,0,.1); }
-</style>
-"""
+def _report_viewer_styles() -> str:
+    return report_viewer_styles()
 
 
 def _md_to_html(text: str | None) -> str:
@@ -379,10 +474,11 @@ def _md_to_html(text: str | None) -> str:
     try:
         import markdown2
 
-        return markdown2.markdown(
-            raw,
+        rendered = markdown2.markdown(
+            html_module.escape(raw, quote=False),
             extras=["fenced-code-blocks", "tables", "break-on-newline"],
         )
+        return sanitize_markdown_html(rendered)
     except Exception:
         paras = raw.split("\n\n")
         return "\n".join(
@@ -456,13 +552,38 @@ def _string_field_sections(block: dict, *, skip: set[str] | None = None) -> str:
     return "\n".join(out)
 
 
-def _network_image_html(path_val: str | None) -> str:
+def _network_image_html(path_val: str | None, report_root: Path) -> str:
     if not path_val or not str(path_val).strip():
         return ""
-    p = str(Path(str(path_val).strip()).expanduser().absolute())
-    if not os.path.isfile(p):
-        return f'<p class="meta">Network image path not found: {html_module.escape(path_val)}</p>'
-    uri = Path(p).as_uri()
+    blocked = (
+        '<p class="meta">Network image was blocked because it is unavailable, '
+        "unsafe, or outside the report directory.</p>"
+    )
+    try:
+        root = Path(report_root).resolve(strict=True)
+        supplied = Path(str(path_val).strip()).expanduser()
+        candidate = supplied if supplied.is_absolute() else root / supplied
+        image = candidate.resolve(strict=True)
+        image.relative_to(root)
+        if (
+            not image.is_file()
+            or image.suffix.lower() != ".png"
+            or image.stat().st_size > _RESULT_IMAGE_MAX_BYTES
+        ):
+            return blocked
+        reader = QImageReader(str(image))
+        reader.setDecideFormatFromContent(True)
+        size = reader.size()
+        if (
+            not size.isValid()
+            or size.width() <= 0
+            or size.height() <= 0
+            or size.width() * size.height() > _RESULT_IMAGE_MAX_PIXELS
+        ):
+            return blocked
+    except (OSError, ValueError):
+        return blocked
+    uri = image.as_uri()
     return (
         f'<figure><img src="{html_module.escape(uri)}" alt="Network figure" /></figure>'
     )
@@ -497,7 +618,9 @@ def _subclusters_html(subs: dict) -> str:
     return "\n".join(parts)
 
 
-def _analysis_cluster_html(cluster_key: str, block: object) -> str:
+def _analysis_cluster_html(
+    cluster_key: str, block: object, *, report_root: Path
+) -> str:
     if not isinstance(block, dict):
         return (
             f'<details class="card cluster"><summary>{html_module.escape(str(cluster_key))}</summary>'
@@ -523,7 +646,9 @@ def _analysis_cluster_html(cluster_key: str, block: object) -> str:
     if isinstance(block.get("gene_count"), int):
         parts.append(f'<p class="meta">Gene count: {block["gene_count"]}</p>')
     parts.append(_render_core_genes_html(block.get("core_genes") or {}))
-    parts.append(_network_image_html(block.get("network_image_path")))
+    parts.append(
+        _network_image_html(block.get("network_image_path"), report_root)
+    )
     parts.append(_string_field_sections(block, skip=skip_fields))
     parts.append(_self_assessment_html(block))
     parts.append(_subclusters_html(block.get("subclusters") or {}))
@@ -532,6 +657,7 @@ def _analysis_cluster_html(cluster_key: str, block: object) -> str:
 
 
 def _json_results_to_html_document(data: dict, source_path: str) -> str:
+    report_root = Path(source_path).resolve().parent
     body_parts = ['<div class="wrap">']
     body_parts.append(f"<h1>{html_module.escape(Path(source_path).name)}</h1>")
     body_parts.append(
@@ -566,7 +692,11 @@ def _json_results_to_html_document(data: dict, source_path: str) -> str:
             '<div class="details-body" style="padding-top:4px">'
         )
         for ck in sorted(analysis.keys(), key=lambda x: str(x)):
-            body_parts.append(_analysis_cluster_html(ck, analysis[ck]))
+            body_parts.append(
+                _analysis_cluster_html(
+                    ck, analysis[ck], report_root=report_root
+                )
+            )
         body_parts.append("</div></details>")
     elif isinstance(analysis, dict):
         body_parts.append(
@@ -575,7 +705,7 @@ def _json_results_to_html_document(data: dict, source_path: str) -> str:
     body = "\n".join(body_parts)
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        + _REPORT_VIEWER_STYLES
+        + _report_viewer_styles()
         + "</head><body>"
         + body
         + "</body></html>"
@@ -583,24 +713,19 @@ def _json_results_to_html_document(data: dict, source_path: str) -> str:
 
 
 def _result_view_empty_html(message: str) -> str:
-    t = html_module.escape(message)
-    return (
-        '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        "<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;}"
-        "body{line-height:1.55;background:#eef1f4;margin:0;padding:20px 24px 40px;color:#607d8b;}"
-        f"</style></head><body><p>{t}</p></body></html>"
-    )
+    return result_view_empty_html(message)
 
 
 _RESULT_VIEW_EMPTY_PROP = "lea_rv_empty"
 _RESULT_VIEW_ZOOM_PROP = "lea_rv_zoom_steps"
+_RESULT_VIEW_PATH_PROP = "lea_rv_path"
 _RESULT_VIEW_ABOUT_BLANK = QUrl("about:blank")
 
 
 def _result_plain_text_document(text: str) -> str:
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
-        + _REPORT_VIEWER_STYLES
+        + _report_viewer_styles()
         + '</head><body><div class="wrap"><pre class="md">'
         + html_module.escape(text)
         + "</pre></div></body></html>"
@@ -635,6 +760,18 @@ def _set_result_widget_text(widget, text: str) -> None:
         widget.setPlainText(text)
 
 
+def _read_result_text(path: str | Path) -> str:
+    """Read one UTF-8 result without allowing an unbounded GUI allocation."""
+    target = Path(path)
+    with target.open("rb") as handle:
+        data = handle.read(_RESULT_FILE_MAX_BYTES + 1)
+    if len(data) > _RESULT_FILE_MAX_BYTES:
+        raise ValueError(
+            f"Result file exceeds the {_RESULT_FILE_MAX_BYTES} byte display limit."
+        )
+    return data.decode("utf-8")
+
+
 def _load_path_into_result_view(result_widget, file_path: str) -> bool:
     """Load a result file into the Results tab (QTextBrowser). Returns True on success."""
     path = str(Path(file_path).expanduser().absolute())
@@ -645,43 +782,58 @@ def _load_path_into_result_view(result_widget, file_path: str) -> bool:
         return False
     try:
         if path.lower().endswith((".html", ".htm")):
-            if is_web:
-                result_widget.load(QUrl.fromLocalFile(path))
+            json_sibling = Path(path).with_suffix(".json")
+            data = None
+            if json_sibling.is_file():
+                candidate = json.loads(_read_result_text(json_sibling))
+                if isinstance(candidate, dict) and (
+                    "analysis" in candidate
+                    or "themes" in candidate
+                    or "themes_reasoning" in candidate
+                ):
+                    data = candidate
+            if data is not None:
+                doc = _json_results_to_html_document(data, str(json_sibling))
             else:
-                with open(path, "r", encoding="utf-8") as f:
-                    doc = f.read()
-                _set_result_widget_html(
-                    result_widget,
-                    doc,
-                    QUrl.fromLocalFile(
-                        str(Path(path).resolve().parent) + os.sep),
+                raw_doc = _read_result_text(path)
+                safe_fragment = sanitize_markdown_html(raw_doc)
+                doc = (
+                    '<!DOCTYPE html><html><head><meta charset="utf-8">'
+                    + _report_viewer_styles()
+                    + '</head><body><div class="wrap">'
+                    + safe_fragment
+                    + "</div></body></html>"
                 )
+            # Never give report HTML a local/remote base URL. This prevents
+            # QTextDocument from resolving active file: or network resources.
+            _set_result_widget_html(result_widget, doc, _RESULT_VIEW_ABOUT_BLANK)
             _set_result_widget_empty_state(result_widget, False)
+            result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
             return True
         if path.lower().endswith(".json"):
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = json.loads(_read_result_text(path))
             if isinstance(data, dict) and (
                 "analysis" in data or "themes" in data or "themes_reasoning" in data
             ):
                 doc = _json_results_to_html_document(data, path)
-                base = QUrl.fromLocalFile(
-                    str(Path(path).resolve().parent) + os.sep)
+                base = _RESULT_VIEW_ABOUT_BLANK
             else:
                 doc = _result_plain_text_document(json.dumps(data, indent=2))
                 base = None
             _set_result_widget_html(result_widget, doc, base)
             _set_result_widget_empty_state(result_widget, False)
+            result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
             return True
-        with open(path, "r", encoding="utf-8") as f:
-            raw = f.read()
+        raw = _read_result_text(path)
         _set_result_widget_text(result_widget, raw)
         _set_result_widget_empty_state(result_widget, False)
+        result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
         return True
     except Exception as e:
         msg = f"Failed to load file: {e}"
         _set_result_widget_text(result_widget, msg)
         _set_result_widget_empty_state(result_widget, False)
+        result_widget.setProperty(_RESULT_VIEW_PATH_PROP, "")
         return False
 
 
@@ -689,7 +841,7 @@ class ResultsViewer(QWidget):
     """Holds a tab for each open result; new analyses open a new tab."""
 
     _EMPTY_TAB_PLACEHOLDER_TEXT = (
-        "No results loaded. Run an analysis, or Browse Results File(s) to load a previous result; "
+        "No results loaded. Run an analysis, or browse a previous report; "
         "each completed run opens a new tab automatically."
     )
     _ZOOM_MIN = 50
@@ -704,6 +856,7 @@ class ResultsViewer(QWidget):
         self._tab_widget.setTabsClosable(True)
         self._tab_widget.setMovable(True)
         self._tab_widget.setDocumentMode(True)
+        self._tab_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._tab_widget.tabCloseRequested.connect(
             self._on_tab_close_requested)
         self._tab_widget.currentChanged.connect(self._on_tab_changed)
@@ -714,8 +867,8 @@ class ResultsViewer(QWidget):
         zoom_row = QHBoxLayout()
         zoom_row.setContentsMargins(4, 4, 8, 4)
         zoom_row.addStretch()
-        zoom_row.addWidget(QLabel("Font Size:", self))
-        self._zoom_down_btn = QPushButton("-", self)
+        zoom_row.addWidget(QLabel("Font size:", self))
+        self._zoom_down_btn = QPushButton("−", self)
         self._zoom_down_btn.setFixedSize(28, 24)
         self._zoom_down_btn.setToolTip("Decrease font size")
         self._zoom_down_btn.clicked.connect(self._zoom_out)
@@ -733,6 +886,19 @@ class ResultsViewer(QWidget):
         self._refresh_zoom_controls()
 
         self._add_placeholder_tab(mak_current=True)
+
+    def refresh_theme(self) -> None:
+        """Reload open reports so in-app HTML follows the current palette."""
+        for i in range(self._tab_widget.count()):
+            widget = self._tab_widget.widget(i)
+            if widget is None:
+                continue
+            path = widget.property(_RESULT_VIEW_PATH_PROP)
+            if path:
+                _load_path_into_result_view(widget, str(path))
+                self._sync_browser_zoom(widget)
+            elif self._result_view_shows_empty_placeholder(widget):
+                self._reset_result_tab_to_placeholder(widget)
 
     def _refresh_zoom_controls(self) -> None:
         self._zoom_pct_label.setText(f"{self._zoom_pct}%")
@@ -800,6 +966,7 @@ class ResultsViewer(QWidget):
             w.clear()
             w.setPlaceholderText(self._EMPTY_TAB_PLACEHOLDER_TEXT)
         _set_result_widget_empty_state(w, True)
+        w.setProperty(_RESULT_VIEW_PATH_PROP, "")
 
     def _make_result_browser(self):
         if _QWEB_RESULT_VIEW and _ReportQWebPage:
@@ -813,12 +980,32 @@ class ResultsViewer(QWidget):
             return wv
         br = QTextBrowser(self)
         br.setReadOnly(True)
-        br.setOpenExternalLinks(True)
+        br.setOpenExternalLinks(False)
+        br.setOpenLinks(False)
+        br.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        br.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
+        br.anchorClicked.connect(
+            lambda url, browser=br: self._open_safe_result_link(browser, url)
+        )
         br.setPlaceholderText("No file loaded in this tab.")
         _configure_result_text_browser(br)
         br.setProperty(_RESULT_VIEW_ZOOM_PROP, 0)
         _set_result_widget_empty_state(br, True)
         return br
+
+    def _open_safe_result_link(self, browser: QTextBrowser, url: QUrl) -> None:
+        if not url.scheme() and url.fragment():
+            browser.scrollToAnchor(url.fragment())
+            return
+        target = url.toString()
+        if is_safe_external_url(target):
+            QDesktopServices.openUrl(url)
+            return
+        QMessageBox.warning(
+            self,
+            "Blocked Link",
+            "CoreEnrich blocked a non-HTTP(S) link in this report.",
+        )
 
     def _default_tab_label(self) -> str:
         n = self._next_tab_id
@@ -927,6 +1114,7 @@ class CoreEnrichTab(QWidget):
         self._gsea_results_df = None
         self._gsea_load_path = ""
         self._gsea_load_thread: GseaLoadThread | None = None
+        self._gsea_load_threads: list[GseaLoadThread] = []
         self._gsea_load_generation = 0
         self._filter_preview_timer = QTimer(self)
         self._filter_preview_timer.setSingleShot(True)
@@ -938,17 +1126,18 @@ class CoreEnrichTab(QWidget):
         self._path_load_timer.timeout.connect(self._load_gsea_results_for_path)
 
         param_layout = QVBoxLayout(self)
-        param_layout.setContentsMargins(8, 8, 8, 8)
-        param_layout.setSpacing(12)
+        param_layout.setContentsMargins(12, 12, 12, 12)
+        param_layout.setSpacing(14)
 
         files_group, self._core_files_form = MainWindow._make_group_form(
-            "Input Files")
+            "Input files")
         self.zip_path = QLineEdit(self)
         self._zip_picker_row = MainWindow._make_picker_row(
             self.zip_path,
-            "Browse .zip / folder",
+            "Browse…",
             controller.browse_zip,
             placeholder=option_specs.CORE_ZIP_PICKER_PLACEHOLDER,
+            button_tooltip="Choose a GSEA results ZIP or extracted folder.",
         )
         MainWindow._add_labeled_row(
             self._core_files_form,
@@ -962,9 +1151,10 @@ class CoreEnrichTab(QWidget):
         self.gct_path = QLineEdit(self)
         self._gct_picker_row = MainWindow._make_picker_row(
             self.gct_path,
-            "Browse .gct",
+            "Browse…",
             controller.browse_gct,
             placeholder=option_specs.CORE_GCT_PICKER_PLACEHOLDER,
+            button_tooltip="Choose a GCT file (required for LERA).",
         )
         MainWindow._add_labeled_row(
             self._core_files_form,
@@ -975,7 +1165,7 @@ class CoreEnrichTab(QWidget):
         param_layout.addWidget(files_group)
 
         analysis_group, self._core_analysis_form = MainWindow._make_group_form(
-            "Analysis Settings"
+            "Analysis settings"
         )
         self.method = QComboBox(self)
         MainWindow._configure_choice_widget(
@@ -997,6 +1187,16 @@ class CoreEnrichTab(QWidget):
             option_specs.GENEINFO_SPEC.label,
             self.geneinfo,
             option_specs.GENEINFO_SPEC.help,
+        )
+
+        self.organism = QComboBox(self)
+        MainWindow._configure_choice_widget(
+            self.organism, option_specs.ORGANISM_SPEC)
+        MainWindow._add_labeled_row(
+            self._core_analysis_form,
+            option_specs.ORGANISM_SPEC.label,
+            self.organism,
+            option_specs.ORGANISM_SPEC.help,
         )
 
         self.nes_mode = QComboBox(self)
@@ -1051,6 +1251,7 @@ class CoreEnrichTab(QWidget):
         )
 
         self.filter_preview = QLabel(self._FILTER_PREVIEW_EMPTY, self)
+        self.filter_preview.setObjectName("statusHint")
         self.filter_preview.setWordWrap(True)
         MainWindow._add_widget_row(
             self._core_analysis_form,
@@ -1101,7 +1302,7 @@ class CoreEnrichTab(QWidget):
         param_layout.addWidget(analysis_group)
 
         runtime_group, self._core_runtime_form = MainWindow._make_group_form(
-            "Model And Runtime"
+            "Model and runtime"
         )
         self.model = QComboBox(self)
         MainWindow._set_widget_help(
@@ -1134,43 +1335,52 @@ class CoreEnrichTab(QWidget):
             option_specs.HF_TOKEN_HELP,
         )
 
-        self.remember_tokens = QCheckBox("Remember API Keys/Tokens", self)
+        self.remember_tokens = QCheckBox("Remember API keys/tokens", self)
         self.remember_tokens.setChecked(False)
         self.remember_tokens.toggled.connect(
             controller.on_remember_tokens_toggled)
-        MainWindow._add_widget_row(
-            self._core_runtime_form,
-            self.remember_tokens,
-            "Persist the current API key and token fields for future sessions.",
-        )
-
         self.clear_saved_tokens_btn = QPushButton(
-            "Clear Saved Keys/Tokens", self)
+            "Clear saved keys/tokens", self)
         self.clear_saved_tokens_btn.clicked.connect(
             controller.clear_saved_tokens)
+        token_actions = MainWindow._make_inline_row(
+            self.remember_tokens, self.clear_saved_tokens_btn
+        )
         MainWindow._add_widget_row(
             self._core_runtime_form,
-            self.clear_saved_tokens_btn,
-            "Delete any saved API key and token values from the local cache.",
+            token_actions,
+            "Persist credentials for future sessions using Windows DPAPI or "
+            "the macOS Keychain. Plaintext persistence is not used.",
+            accessible_name="Remember API keys/tokens",
         )
+        MainWindow._set_widget_help(
+            self.clear_saved_tokens_btn,
+            "Delete API credentials from secure OS-backed storage.",
+            accessible_name="Clear saved keys/tokens",
+        )
+        param_layout.addWidget(runtime_group)
 
+        advanced_section, self._core_advanced_form = MainWindow._make_collapsible_section(
+            "Advanced"
+        )
+        self._advanced_section = advanced_section
         self.self_assess = QCheckBox("Run self-assessment", self)
         self.self_assess.setChecked(option_specs.SELF_ASSESS_SPEC.gui_default)
         self.self_assess.toggled.connect(controller.on_self_assess_toggled)
         MainWindow._add_widget_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             self.self_assess,
             option_specs.SELF_ASSESS_SPEC.help,
         )
 
-        self.save_model_to_cache = QCheckBox("Save Model to Cache", self)
+        self.save_model_to_cache = QCheckBox("Save model to cache", self)
         self.save_model_to_cache.setChecked(
             option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default)
         self.save_model_to_cache.toggled.connect(
             controller.on_save_model_to_cache_toggled
         )
         MainWindow._add_widget_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             self.save_model_to_cache,
             option_specs.SAVE_MODEL_TO_CACHE_SPEC.help,
         )
@@ -1178,7 +1388,7 @@ class CoreEnrichTab(QWidget):
         self.seed = QSpinBox(self)
         MainWindow._configure_numeric_widget(self.seed, option_specs.SEED_SPEC)
         MainWindow._add_labeled_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             option_specs.SEED_SPEC.label,
             self.seed,
             option_specs.SEED_SPEC.help,
@@ -1187,7 +1397,7 @@ class CoreEnrichTab(QWidget):
         self.temp = QDoubleSpinBox(self)
         MainWindow._configure_numeric_widget(self.temp, option_specs.TEMP_SPEC)
         MainWindow._add_labeled_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             option_specs.TEMP_SPEC.label,
             self.temp,
             option_specs.TEMP_SPEC.help,
@@ -1195,7 +1405,7 @@ class CoreEnrichTab(QWidget):
 
         self.pos_phen = QLineEdit(self)
         MainWindow._add_labeled_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             option_specs.POS_PHEN_LABEL,
             self.pos_phen,
             option_specs.POS_PHEN_HELP,
@@ -1203,21 +1413,19 @@ class CoreEnrichTab(QWidget):
 
         self.neg_phen = QLineEdit(self)
         MainWindow._add_labeled_row(
-            self._core_runtime_form,
+            self._core_advanced_form,
             option_specs.NEG_PHEN_LABEL,
             self.neg_phen,
             option_specs.NEG_PHEN_HELP,
         )
-        param_layout.addWidget(runtime_group)
+        param_layout.addWidget(advanced_section)
+        param_layout.addStretch(1)
+        self._advanced_toggle = advanced_section.findChild(QToolButton)
 
-        action_row = QHBoxLayout()
-        action_row.addStretch(1)
-        self._run_label = "Run LEA"
+        self._run_label = "Run Analysis"
         self.run_btn = QPushButton(self._run_label, self)
         self.run_btn.clicked.connect(controller.toggle_coreenrich_run)
-        action_row.addWidget(self.run_btn)
-        param_layout.addLayout(action_row)
-        param_layout.addStretch(1)
+        self.action_bar = MainWindow._make_action_bar(self.run_btn)
 
     def current_method(self) -> str:
         return self.method.currentText()
@@ -1264,8 +1472,21 @@ class CoreEnrichTab(QWidget):
         thread = self.sender()
         if thread is self._gsea_load_thread:
             self._gsea_load_thread = None
-        if thread is not None:
+        if isinstance(thread, GseaLoadThread):
+            if thread in self._gsea_load_threads:
+                self._gsea_load_threads.remove(thread)
             thread.deleteLater()
+
+    def has_background_loads(self) -> bool:
+        return any(thread.isRunning() for thread in self._gsea_load_threads)
+
+    def stop_background_loads(self, wait_ms: int = 1500) -> bool:
+        idle = True
+        for thread in list(self._gsea_load_threads):
+            thread.requestInterruption()
+            if thread.isRunning() and not thread.wait(wait_ms):
+                idle = False
+        return idle
 
     def _load_gsea_results_for_path(self) -> None:
         self._path_load_timer.stop()
@@ -1288,11 +1509,16 @@ class CoreEnrichTab(QWidget):
             )
             return
 
+        old = self._gsea_load_thread
+        if old is not None and old.isRunning() and old.zip_or_dir != path:
+            old.requestInterruption()
+
         self._gsea_load_generation += 1
         generation = self._gsea_load_generation
         self.filter_preview.setText("Loading GSEA results…")
 
-        thread = GseaLoadThread(path)
+        thread = GseaLoadThread(path, parent=self)
+        self._gsea_load_threads.append(thread)
         self._gsea_load_thread = thread
 
         def _on_ok(df, loaded_path: str, gen: int = generation) -> None:
@@ -1357,11 +1583,8 @@ class CoreEnrichTab(QWidget):
         cli_args += ["--cluster_max", str(self.cluster_max.value())]
         cli_args += ["--method", self.method.currentText()]
         cli_args += ["--model", self.model.currentText()]
-        if self.key.text():
-            cli_args += ["--key", self.key.text()]
-        if self.hf_token.text():
-            cli_args += ["--hf_token", self.hf_token.text()]
         cli_args += ["--geneinfo", self.geneinfo.currentText()]
+        cli_args += ["--organism", self.organism.currentText()]
         cli_args += ["--cluster_method", self.cluster_method.currentText()]
         cli_args += ["--lea_core", self.lea_core.currentText()]
         cli_args += ["--self_assess", str(self.self_assess.isChecked())]
@@ -1380,17 +1603,18 @@ class ResultsTab(QWidget):
     def __init__(self, controller, parent=None):
         super().__init__(parent)
         results_layout = QVBoxLayout(self)
-        results_layout.setContentsMargins(8, 8, 8, 8)
+        results_layout.setContentsMargins(12, 12, 12, 12)
         results_layout.setSpacing(12)
 
         controls_group, controls_form = MainWindow._make_group_form(
-            "Saved Reports")
+            "Saved reports")
         self.results_file = QLineEdit(self)
         self._results_picker_row = MainWindow._make_picker_row(
             self.results_file,
-            "Browse Results File",
+            "Browse…",
             controller.browse_results,
             placeholder=option_specs.RESULTS_FILE_PLACEHOLDER,
+            button_tooltip="Choose a saved CoreEnrich .json or .html report.",
         )
         MainWindow._add_labeled_row(
             controls_form,
@@ -1399,9 +1623,9 @@ class ResultsTab(QWidget):
             option_specs.RESULTS_FILE_HELP,
         )
 
-        self.load_results_btn = QPushButton("Load Results", self)
+        self.load_results_btn = QPushButton("Load results", self)
         self.load_results_btn.setToolTip(
-            "Load the selected results file into the Results Viewer."
+            "Load the selected results file into the Results tab."
         )
         self.load_results_btn.clicked.connect(controller.load_results)
         MainWindow._add_widget_row(
@@ -1422,16 +1646,17 @@ class AnnotateTab(QWidget):
     def __init__(self, controller, parent=None):
         super().__init__(parent)
         annotate_layout = QVBoxLayout(self)
-        annotate_layout.setContentsMargins(8, 8, 8, 8)
-        annotate_layout.setSpacing(12)
+        annotate_layout.setContentsMargins(12, 12, 12, 12)
+        annotate_layout.setSpacing(14)
 
-        source_group, source_form = MainWindow._make_group_form("Input Set")
+        source_group, source_form = MainWindow._make_group_form("Input set")
         self.annotate_gmt_path = QLineEdit(self)
         self._annotate_gmt_picker_row = MainWindow._make_picker_row(
             self.annotate_gmt_path,
-            "Browse .gmt",
+            "Browse…",
             controller.browse_annotate_gmt,
             placeholder=option_specs.ANNOTATE_GMT_PLACEHOLDER,
+            button_tooltip="Choose a GMT file instead of pasting genes.",
         )
         MainWindow._add_labeled_row(
             source_form,
@@ -1463,7 +1688,7 @@ class AnnotateTab(QWidget):
         annotate_layout.addWidget(source_group)
 
         annotate_runtime_group, annotate_runtime_form = MainWindow._make_group_form(
-            "Model And Runtime"
+            "Model and runtime"
         )
         self.annotate_model = QComboBox(self)
         MainWindow._set_widget_help(
@@ -1497,28 +1722,33 @@ class AnnotateTab(QWidget):
         )
 
         self.annotate_remember_tokens = QCheckBox(
-            "Remember API Keys/Tokens", self
+            "Remember API keys/tokens", self
         )
         self.annotate_remember_tokens.setChecked(False)
         self.annotate_remember_tokens.toggled.connect(
             controller.on_annotate_remember_tokens_toggled
         )
-        MainWindow._add_widget_row(
-            annotate_runtime_form,
-            self.annotate_remember_tokens,
-            "Persist the current API key and token fields for future sessions.",
-        )
-
         self.annotate_clear_saved_tokens_btn = QPushButton(
-            "Clear Saved Keys/Tokens", self
+            "Clear saved keys/tokens", self
         )
         self.annotate_clear_saved_tokens_btn.clicked.connect(
             controller.clear_saved_tokens
         )
+        token_actions = MainWindow._make_inline_row(
+            self.annotate_remember_tokens,
+            self.annotate_clear_saved_tokens_btn,
+        )
         MainWindow._add_widget_row(
             annotate_runtime_form,
+            token_actions,
+            "Persist credentials for future sessions using Windows DPAPI or "
+            "the macOS Keychain. Plaintext persistence is not used.",
+            accessible_name="Remember API keys/tokens",
+        )
+        MainWindow._set_widget_help(
             self.annotate_clear_saved_tokens_btn,
-            "Delete any saved API key and token values from the local cache.",
+            "Delete API credentials from secure OS-backed storage.",
+            accessible_name="Clear saved keys/tokens",
         )
 
         self.annotate_geneinfo = QComboBox(self)
@@ -1532,11 +1762,27 @@ class AnnotateTab(QWidget):
             option_specs.GENEINFO_SPEC.help,
         )
 
+        self.annotate_organism = QComboBox(self)
+        MainWindow._configure_choice_widget(
+            self.annotate_organism, option_specs.ORGANISM_SPEC
+        )
+        MainWindow._add_labeled_row(
+            annotate_runtime_form,
+            option_specs.ORGANISM_SPEC.label,
+            self.annotate_organism,
+            option_specs.ORGANISM_SPEC.help,
+        )
+        annotate_layout.addWidget(annotate_runtime_group)
+
+        annotate_advanced, annotate_advanced_form = MainWindow._make_collapsible_section(
+            "Advanced"
+        )
+        self._annotate_advanced_section = annotate_advanced
         self.annotate_seed = QSpinBox(self)
         MainWindow._configure_numeric_widget(
             self.annotate_seed, option_specs.SEED_SPEC)
         MainWindow._add_labeled_row(
-            annotate_runtime_form,
+            annotate_advanced_form,
             option_specs.SEED_SPEC.label,
             self.annotate_seed,
             option_specs.SEED_SPEC.help,
@@ -1546,7 +1792,7 @@ class AnnotateTab(QWidget):
         MainWindow._configure_numeric_widget(
             self.annotate_temp, option_specs.TEMP_SPEC)
         MainWindow._add_labeled_row(
-            annotate_runtime_form,
+            annotate_advanced_form,
             option_specs.TEMP_SPEC.label,
             self.annotate_temp,
             option_specs.TEMP_SPEC.help,
@@ -1559,13 +1805,13 @@ class AnnotateTab(QWidget):
             controller.on_annotate_self_assess_toggled
         )
         MainWindow._add_widget_row(
-            annotate_runtime_form,
+            annotate_advanced_form,
             self.annotate_self_assess,
             option_specs.SELF_ASSESS_SPEC.help,
         )
 
         self.annotate_save_model_to_cache = QCheckBox(
-            "Save Model to Cache", self)
+            "Save model to cache", self)
         self.annotate_save_model_to_cache.setChecked(
             option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default
         )
@@ -1573,20 +1819,18 @@ class AnnotateTab(QWidget):
             controller.on_annotate_save_model_to_cache_toggled
         )
         MainWindow._add_widget_row(
-            annotate_runtime_form,
+            annotate_advanced_form,
             self.annotate_save_model_to_cache,
             option_specs.SAVE_MODEL_TO_CACHE_SPEC.help,
         )
-        annotate_layout.addWidget(annotate_runtime_group)
+        annotate_layout.addWidget(annotate_advanced)
+        annotate_layout.addStretch(1)
+        self._annotate_advanced_toggle = annotate_advanced.findChild(QToolButton)
 
-        annotate_btn_row = QHBoxLayout()
-        annotate_btn_row.addStretch(1)
-        self._run_label = "Annotate Set"
+        self._run_label = "Annotate set"
         self.run_btn = QPushButton(self._run_label, self)
         self.run_btn.clicked.connect(controller.toggle_annotate_run)
-        annotate_btn_row.addWidget(self.run_btn)
-        annotate_layout.addLayout(annotate_btn_row)
-        annotate_layout.addStretch(1)
+        self.action_bar = MainWindow._make_action_bar(self.run_btn)
 
     def selected_model(self) -> str:
         return self.annotate_model.currentText()
@@ -1603,6 +1847,7 @@ class AnnotateTab(QWidget):
         cli_args = ["--method", "annotate", "--zip", gmt_path]
         cli_args += ["--model", self.annotate_model.currentText()]
         cli_args += ["--geneinfo", self.annotate_geneinfo.currentText()]
+        cli_args += ["--organism", self.annotate_organism.currentText()]
         cli_args += ["--self_assess",
                      str(self.annotate_self_assess.isChecked())]
         cli_args += [
@@ -1611,10 +1856,6 @@ class AnnotateTab(QWidget):
         ]
         cli_args += ["--seed", str(self.annotate_seed.value())]
         cli_args += ["--temp", str(self.annotate_temp.value())]
-        if self.annotate_key.text():
-            cli_args += ["--key", self.annotate_key.text()]
-        if self.annotate_hf_token.text():
-            cli_args += ["--hf_token", self.annotate_hf_token.text()]
         return cli_args
 
 
@@ -1624,8 +1865,98 @@ class MainWindow(QMainWindow):
     def _make_scrollable_tab(content: QWidget) -> QScrollArea:
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         scroll.setWidget(content)
         return scroll
+
+    @staticmethod
+    def _make_scrollable_tab_with_actions(
+        content: QWidget, action_bar: QWidget
+    ) -> QWidget:
+        wrap = QWidget()
+        layout = QVBoxLayout(wrap)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(MainWindow._make_scrollable_tab(content), 1)
+        action_bar.setParent(wrap)
+        layout.addWidget(action_bar)
+        return wrap
+
+    @staticmethod
+    def _make_action_bar(run_btn: QPushButton) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("actionBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.addStretch(1)
+        MainWindow._style_run_button(run_btn, running=False)
+        run_btn.setDefault(True)
+        run_btn.setAutoDefault(True)
+        layout.addWidget(run_btn)
+        return bar
+
+    @staticmethod
+    def _style_run_button(button: QPushButton, *, running: bool) -> None:
+        button.setObjectName("dangerAction" if running else "primaryAction")
+        style = button.style()
+        if style is not None:
+            style.unpolish(button)
+            style.polish(button)
+        button.update()
+
+    @staticmethod
+    def _make_collapsible_section(
+        title: str, *, start_open: bool = False
+    ) -> tuple[QWidget, QFormLayout]:
+        section = QWidget()
+        section.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        outer = QVBoxLayout(section)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+
+        toggle = QToolButton(section)
+        toggle.setObjectName("sectionToggle")
+        toggle.setCheckable(True)
+        toggle.setChecked(start_open)
+        toggle.setText(title)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toggle.setArrowType(
+            Qt.ArrowType.DownArrow if start_open else Qt.ArrowType.RightArrow
+        )
+        toggle.setAutoRaise(True)
+        toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        section.setProperty("lea_section_toggle", toggle)
+
+        body = QWidget(section)
+        body.setObjectName("collapsibleBody")
+        form = QFormLayout(body)
+        form.setContentsMargins(8, 4, 8, 8)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        body.setVisible(start_open)
+
+        def _on_toggled(checked: bool) -> None:
+            body.setVisible(checked)
+            toggle.setArrowType(
+                Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow
+            )
+
+        toggle.toggled.connect(_on_toggled)
+        outer.addWidget(toggle)
+        outer.addWidget(body)
+        return section, form
 
     def _restore_window_geometry(self) -> bool:
         settings = QSettings("MSigDB", "CoreEnrich")
@@ -1645,22 +1976,49 @@ class MainWindow(QMainWindow):
             return
 
         geo = screen.availableGeometry()
-        max_size = QSize(max(420, int(geo.width() * 0.55)),
+        max_size = QSize(max(520, int(geo.width() * 0.62)),
                          max(560, int(geo.height() * 0.92)))
-        preferred_size = QSize(min(520, max_size.width()),
-                               min(780, max_size.height()))
+        preferred_size = QSize(min(820, max_size.width()),
+                               min(880, max_size.height()))
         target_size = self.sizeHint().expandedTo(preferred_size).boundedTo(max_size)
         self.resize(target_size)
 
     @staticmethod
     def _make_group_form(title: str) -> tuple[QGroupBox, QFormLayout]:
         group = QGroupBox(title)
+        group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         form = QFormLayout(group)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        form.setContentsMargins(12, 16, 12, 12)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft |
                                Qt.AlignmentFlag.AlignTop)
         form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
         return group, form
+
+    @staticmethod
+    def _configure_form_field(field: QWidget) -> None:
+        """Let labeled fields fill extra width and shrink instead of clipping."""
+        if isinstance(field, QComboBox):
+            field.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            field.setMinimumContentsLength(12)
+            field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            view = field.view()
+            if view is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+            return
+        if isinstance(field, (QLineEdit, QSpinBox, QDoubleSpinBox)):
+            field.setMinimumWidth(80)
+            field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            return
+        if isinstance(field, QPlainTextEdit):
+            field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            return
+        field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
     @staticmethod
     def _set_widget_help(
@@ -1692,6 +2050,7 @@ class MainWindow(QMainWindow):
         help_text: str = "",
     ) -> None:
         form.addRow(f"{label_text}:", field)
+        MainWindow._configure_form_field(field)
         focus_target = field.focusProxy() or field
         MainWindow._set_widget_help(
             field, help_text, accessible_name=label_text)
@@ -1705,6 +2064,9 @@ class MainWindow(QMainWindow):
                 label.setBuddy(focus_target)
             except Exception:
                 pass
+            if isinstance(label, QLabel):
+                label.setWordWrap(True)
+                label.setMinimumWidth(132)
             MainWindow._set_widget_help(
                 label, help_text, accessible_name=label_text)
 
@@ -1729,6 +2091,20 @@ class MainWindow(QMainWindow):
             help_text,
             accessible_name=accessible_name,
         )
+
+    @staticmethod
+    def _make_inline_row(*widgets: QWidget) -> QWidget:
+        row = QWidget()
+        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        for widget in widgets:
+            layout.addWidget(widget)
+        layout.addStretch(1)
+        if widgets:
+            row.setFocusProxy(widgets[0])
+        return row
 
     @staticmethod
     def _configure_choice_widget(
@@ -1761,12 +2137,22 @@ class MainWindow(QMainWindow):
         callback,
         *,
         placeholder: str | None = None,
+        button_tooltip: str | None = None,
     ) -> QWidget:
         if placeholder:
             line_edit.setPlaceholderText(placeholder)
+        line_edit.setMinimumWidth(80)
+        line_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         button = QPushButton(button_text)
+        button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        style = QApplication.style()
+        if style is not None:
+            button.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        if button_tooltip:
+            button.setToolTip(button_tooltip)
         button.clicked.connect(callback)
         row = QWidget()
+        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         row.setFocusProxy(line_edit)
@@ -1800,12 +2186,15 @@ class MainWindow(QMainWindow):
         self._act_backend_log = None
         self._act_analysis_output = None
         self._models_menu = None
+        self._help_menu = None
         self._act_manage_model_cache = None
         self._act_about = None
 
         self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
         self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        main_layout.addWidget(self.tabs)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.addWidget(self.tabs, 1)
 
         self.analysis_process = QProcess(self)
         self.analysis_process.readyReadStandardOutput.connect(
@@ -1828,6 +2217,16 @@ class MainWindow(QMainWindow):
         self.annotate_temp_gmt_path = None
         self._active_run_log_path: Path | None = None
         self._pending_run_log_mirror: list[str] = []
+        self._last_workflow_error: dict | None = None
+        self._stderr_control_buffers = {"coreenrich": "", "annotate": ""}
+        self._run_arbiter = RunArbiter()
+        self._close_coordinator = CloseCoordinator()
+        self._stop_escalate_timer = QTimer(self)
+        self._stop_escalate_timer.setSingleShot(True)
+        self._stop_escalate_timer.timeout.connect(self._escalate_process_kill)
+        self._close_poll_timer = QTimer(self)
+        self._close_poll_timer.setInterval(200)
+        self._close_poll_timer.timeout.connect(self._poll_graceful_close)
 
         self._model_cache_index: dict[str, list[Path]] | None = None
         self._ui_append_pending: dict[QPlainTextEdit, list[str]] = {}
@@ -1835,7 +2234,6 @@ class MainWindow(QMainWindow):
         self._ui_append_timer.setSingleShot(True)
         self._ui_append_timer.timeout.connect(self._flush_ui_append_buffers)
         self._ui_append_chunk_chars = 32768
-        self.token_cache_path = lea_paths.get_token_cache_path()
         self._tray_icon = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray_icon = QSystemTrayIcon(self)
@@ -1848,6 +2246,7 @@ class MainWindow(QMainWindow):
     def _setup_menus(self) -> None:
         self._view_menu = self.menuBar().addMenu("&View")
         self._models_menu = self.menuBar().addMenu("&Model Manager")
+        self._help_menu = self.menuBar().addMenu("&Help")
         self._act_manage_model_cache = self._models_menu.addAction(
             "Manage Cached Models…"
         )
@@ -1856,17 +2255,19 @@ class MainWindow(QMainWindow):
 
     def _setup_coreenrich_tab(self) -> None:
         self.coreenrich_tab = CoreEnrichTab(self, self)
-        self.tabs.addTab(self._make_scrollable_tab(
-            self.coreenrich_tab), "CoreEnrich")
+        self.tabs.addTab(self._make_scrollable_tab_with_actions(
+            self.coreenrich_tab, self.coreenrich_tab.action_bar
+        ), "CoreEnrich")
 
     def _setup_results_tab(self) -> None:
         self.results_tab = ResultsTab(self, self)
-        self.tabs.addTab(self.results_tab, "Results Viewer")
+        self.tabs.addTab(self.results_tab, "Results")
 
     def _setup_annotate_tab(self) -> None:
         self.annotate_tab = AnnotateTab(self, self)
-        self.tabs.addTab(self._make_scrollable_tab(
-            self.annotate_tab), "Annotate")
+        self.tabs.addTab(self._make_scrollable_tab_with_actions(
+            self.annotate_tab, self.annotate_tab.action_bar
+        ), "Annotate")
 
     def _setup_output_docks(self) -> None:
         # --- Live run output (CoreEnrich + Annotate stdout): dock above Backend log (vertical stack at bottom)
@@ -1884,7 +2285,7 @@ class MainWindow(QMainWindow):
         analysis_toolbar = QHBoxLayout()
         _btn_clear_analysis = QPushButton("Clear")
         _btn_clear_analysis.clicked.connect(self.analysis_output.clear)
-        self._btn_pop_analysis = QPushButton("Pop out…")
+        self._btn_pop_analysis = QPushButton("Pop out")
         self._btn_pop_analysis.setToolTip("Float and focus this panel.")
         self._btn_pop_analysis.clicked.connect(
             self._toggle_analysis_output_dock)
@@ -1923,9 +2324,9 @@ class MainWindow(QMainWindow):
         _lf.setStyleHint(QFont.StyleHint.Monospace)
         self.app_log.setFont(_lf)
         log_toolbar = QHBoxLayout()
-        _btn_clear_log = QPushButton("Clear log")
+        _btn_clear_log = QPushButton("Clear")
         _btn_clear_log.clicked.connect(self.app_log.clear)
-        self._btn_pop_log = QPushButton("Pop out…")
+        self._btn_pop_log = QPushButton("Pop out")
         self._btn_pop_log.setToolTip("Float and focus the backend log window.")
         self._btn_pop_log.clicked.connect(self._toggle_backend_log_dock)
         log_toolbar.addWidget(_btn_clear_log)
@@ -1956,6 +2357,11 @@ class MainWindow(QMainWindow):
         self._dock_backend_log.topLevelChanged.connect(
             self._on_backend_log_floating_changed
         )
+        self.resizeDocks(
+            [self._dock_analysis_output, self._dock_backend_log],
+            [150, 120],
+            Qt.Orientation.Vertical,
+        )
 
         self._view_menu.addSeparator()
         # toggleViewAction() mirrors Qt's dock close button (show/close), unlike
@@ -1968,28 +2374,33 @@ class MainWindow(QMainWindow):
         self._act_backend_log.setText("Backend &log")
         self._view_menu.addAction(self._act_backend_log)
 
-        self._view_menu.addSeparator()
-        self._act_about = self._view_menu.addAction("&About")
+        self._act_about = self._help_menu.addAction("&About")
         self._act_about.triggered.connect(self._show_about_dialog)
 
     def _restore_saved_token_state(self) -> None:
         try:
-            if self.token_cache_path.exists():
-                with open(self.token_cache_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-                if isinstance(payload, dict):
-                    openai = payload.get("openai_key", "") or ""
-                    hf = payload.get("hf_token", "") or ""
-                    save_cache = bool(payload.get(
-                        "save_model_to_cache", False))
-                    remember = bool(payload.get("remember_tokens", False))
-                    self.coreenrich_tab.key.setText(openai)
-                    self.coreenrich_tab.hf_token.setText(hf)
-                    self.coreenrich_tab.save_model_to_cache.setChecked(
-                        save_cache)
-                    with QSignalBlocker(self.coreenrich_tab.remember_tokens):
-                        self.coreenrich_tab.remember_tokens.setChecked(remember)
-                    self._sync_token_fields_from_main()
+            payload = load_token_state()
+            if isinstance(payload, dict):
+                creds = SharedCredentials(
+                    openai_key=str(payload.get("openai_key") or ""),
+                    hf_token=str(payload.get("hf_token") or ""),
+                    save_model_to_cache=self.coreenrich_tab.save_model_to_cache.isChecked(),
+                    remember_tokens=bool(payload.get("remember_tokens", False)),
+                    self_assess=self.coreenrich_tab.self_assess.isChecked(),
+                )
+                self._apply_credentials_to_tabs(creds)
+                if creds.remember_tokens:
+                    self._append_app_log(
+                        "Restored API credentials from "
+                        f"{secure_storage_backend()} secure storage.\n"
+                    )
+        except SecretStoreError as e:
+            QMessageBox.warning(
+                self,
+                "Secure Credential Storage",
+                str(e),
+            )
+            self._append_app_log(f"Failed to load secure credentials: {e}\n")
         except Exception as e:
             try:
                 self._append_app_log(f"Failed to load token cache: {e}\n")
@@ -2033,9 +2444,14 @@ class MainWindow(QMainWindow):
     def _finalize_initial_ui_state(self) -> None:
         self._refresh_model_dropdowns()
         self._restore_saved_token_state()
+        self._wire_shared_credential_fields()
         self._update_coreenrich_method_state()
         if not self._restore_window_geometry():
             self._apply_initial_window_size()
+
+    def _on_palette_changed(self, *_args) -> None:
+        apply_app_stylesheet()
+        self.results_tab.results_viewer.refresh_theme()
 
     def __init__(self):
         super().__init__()
@@ -2046,15 +2462,61 @@ class MainWindow(QMainWindow):
         self._setup_results_tab()
         self._setup_output_docks()
         self._finalize_initial_ui_state()
+        app = QApplication.instance()
+        if app is not None:
+            app.paletteChanged.connect(self._on_palette_changed)
+
+    def _is_any_run_active(self) -> bool:
+        return (
+            self._run_arbiter.busy()
+            or self._is_coreenrich_running()
+            or self._is_annotate_running()
+        )
+
+    def _has_background_workers(self) -> bool:
+        return self.coreenrich_tab.has_background_loads()
 
     def closeEvent(self, event):
+        busy = self._is_any_run_active() or self._has_background_workers()
+        decision = self._close_coordinator.request_close(busy=busy)
+        if decision == "defer":
+            event.ignore()
+            self._begin_graceful_close()
+            return
+        if decision == "ignore":
+            event.ignore()
+            return
+        self._finalize_close_resources()
+        super().closeEvent(event)
+
+    def _begin_graceful_close(self) -> None:
+        self._append_app_log("Closing: stopping active work…\n")
+        self.coreenrich_tab.run_btn.setEnabled(False)
+        self.annotate_tab.run_btn.setEnabled(False)
+        self._request_stop_active_run()
+        self.coreenrich_tab.stop_background_loads(wait_ms=0)
+        if not self._close_poll_timer.isActive():
+            self._close_poll_timer.start()
+
+    def _poll_graceful_close(self) -> None:
+        if self._is_any_run_active() or self._has_background_workers():
+            return
+        self._close_poll_timer.stop()
+        if self._stop_escalate_timer.isActive():
+            self._stop_escalate_timer.stop()
+        if self._close_coordinator.mark_idle():
+            self.close()
+
+    def _finalize_close_resources(self) -> None:
+        self._close_poll_timer.stop()
+        self._stop_escalate_timer.stop()
+        self.coreenrich_tab.stop_background_loads()
         self._cleanup_annotate_temp_file()
         if self._ui_append_timer.isActive():
             self._flush_ui_append_buffers()
         settings = QSettings("MSigDB", "CoreEnrich")
         settings.setValue("mainWindow/geometry", self.saveGeometry())
         settings.setValue("mainWindow/state", self.saveState())
-        super().closeEvent(event)
 
     def _toggle_dock_float(self, dock: QDockWidget) -> None:
         """Toggle a dock between floating and last docked position (any side or tab)."""
@@ -2083,22 +2545,22 @@ class MainWindow(QMainWindow):
 
     def _update_pop_log_button(self):
         if self._dock_backend_log.isFloating():
-            self._btn_pop_log.setText("Pop In")
+            self._btn_pop_log.setText("Pop in")
             self._btn_pop_log.setToolTip(
                 "Dock the backend log to its previous position."
             )
         else:
-            self._btn_pop_log.setText("Pop out…")
+            self._btn_pop_log.setText("Pop out")
             self._btn_pop_log.setToolTip("Float the backend log window.")
 
     def _update_pop_analysis_button(self):
         if self._dock_analysis_output.isFloating():
-            self._btn_pop_analysis.setText("Pop In")
+            self._btn_pop_analysis.setText("Pop in")
             self._btn_pop_analysis.setToolTip(
                 "Dock the live run output to its previous position."
             )
         else:
-            self._btn_pop_analysis.setText("Pop out…")
+            self._btn_pop_analysis.setText("Pop out")
             self._btn_pop_analysis.setToolTip(
                 "Float the live run output window.")
 
@@ -2123,52 +2585,122 @@ class MainWindow(QMainWindow):
                 option_specs.MODEL_DEFAULT)
 
 
-    def _sync_token_fields_from_main(self):
-        self.annotate_tab.annotate_key.setText(self.coreenrich_tab.key.text())
-        self.annotate_tab.annotate_hf_token.setText(
-            self.coreenrich_tab.hf_token.text())
-        self.annotate_tab.annotate_save_model_to_cache.setChecked(
-            self.coreenrich_tab.save_model_to_cache.isChecked()
+    def _credentials_from_tab(self, source: str) -> SharedCredentials:
+        if source == "annotate":
+            tab = self.annotate_tab
+            return SharedCredentials(
+                openai_key=tab.annotate_key.text(),
+                hf_token=tab.annotate_hf_token.text(),
+                save_model_to_cache=tab.annotate_save_model_to_cache.isChecked(),
+                remember_tokens=tab.annotate_remember_tokens.isChecked(),
+                self_assess=tab.annotate_self_assess.isChecked(),
+            )
+        tab = self.coreenrich_tab
+        return SharedCredentials(
+            openai_key=tab.key.text(),
+            hf_token=tab.hf_token.text(),
+            save_model_to_cache=tab.save_model_to_cache.isChecked(),
+            remember_tokens=tab.remember_tokens.isChecked(),
+            self_assess=tab.self_assess.isChecked(),
         )
-        with QSignalBlocker(self.annotate_tab.annotate_self_assess):
-            self.annotate_tab.annotate_self_assess.setChecked(
-                self.coreenrich_tab.self_assess.isChecked())
+
+    def _apply_credentials_to_tabs(self, creds: SharedCredentials) -> None:
+        core = self.coreenrich_tab
+        ann = self.annotate_tab
+        _blockers = (
+            QSignalBlocker(core.key),
+            QSignalBlocker(core.hf_token),
+            QSignalBlocker(core.save_model_to_cache),
+            QSignalBlocker(core.remember_tokens),
+            QSignalBlocker(core.self_assess),
+            QSignalBlocker(ann.annotate_key),
+            QSignalBlocker(ann.annotate_hf_token),
+            QSignalBlocker(ann.annotate_save_model_to_cache),
+            QSignalBlocker(ann.annotate_remember_tokens),
+            QSignalBlocker(ann.annotate_self_assess),
+        )
+        core.key.setText(creds.openai_key)
+        core.hf_token.setText(creds.hf_token)
+        core.save_model_to_cache.setChecked(creds.save_model_to_cache)
+        core.remember_tokens.setChecked(creds.remember_tokens)
+        core.self_assess.setChecked(creds.self_assess)
+        ann.annotate_key.setText(creds.openai_key)
+        ann.annotate_hf_token.setText(creds.hf_token)
+        ann.annotate_save_model_to_cache.setChecked(creds.save_model_to_cache)
+        ann.annotate_remember_tokens.setChecked(creds.remember_tokens)
+        ann.annotate_self_assess.setChecked(creds.self_assess)
+
+    def _sync_credentials_from(self, source: str) -> SharedCredentials:
+        creds = credentials_from_source(
+            self._credentials_from_tab("core"),
+            self._credentials_from_tab("annotate"),
+            source,
+        )
+        self._apply_credentials_to_tabs(creds)
+        return creds
+
+    def _wire_shared_credential_fields(self) -> None:
+        self.coreenrich_tab.key.textChanged.connect(
+            lambda text: self._mirror_line_edit(
+                self.annotate_tab.annotate_key, text
+            )
+        )
+        self.annotate_tab.annotate_key.textChanged.connect(
+            lambda text: self._mirror_line_edit(self.coreenrich_tab.key, text)
+        )
+        self.coreenrich_tab.hf_token.textChanged.connect(
+            lambda text: self._mirror_line_edit(
+                self.annotate_tab.annotate_hf_token, text
+            )
+        )
+        self.annotate_tab.annotate_hf_token.textChanged.connect(
+            lambda text: self._mirror_line_edit(
+                self.coreenrich_tab.hf_token, text
+            )
+        )
+
+    @staticmethod
+    def _mirror_line_edit(target: QLineEdit, text: str) -> None:
+        if target.text() == text:
+            return
+        with QSignalBlocker(target):
+            target.setText(text)
+
+    def _sync_token_fields_from_main(self):
+        self._sync_credentials_from("core")
 
     def _sync_token_fields_to_main(self):
-        self.coreenrich_tab.key.setText(self.annotate_tab.annotate_key.text())
-        self.coreenrich_tab.hf_token.setText(
-            self.annotate_tab.annotate_hf_token.text())
-        self.coreenrich_tab.save_model_to_cache.setChecked(
-            self.annotate_tab.annotate_save_model_to_cache.isChecked()
-        )
-        with QSignalBlocker(self.coreenrich_tab.self_assess):
-            self.coreenrich_tab.self_assess.setChecked(
-                self.annotate_tab.annotate_self_assess.isChecked())
+        self._sync_credentials_from("annotate")
 
     def save_token_cache(self):
         try:
-            self.token_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "openai_key": self.coreenrich_tab.key.text().strip(),
-                "hf_token": self.coreenrich_tab.hf_token.text().strip(),
-                "save_model_to_cache": bool(self.coreenrich_tab.save_model_to_cache.isChecked()),
-                "remember_tokens": bool(self.coreenrich_tab.remember_tokens.isChecked()),
-            }
-            with open(self.token_cache_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-        except Exception as e:
-            QMessageBox.warning(self, "Token Cache",
-                                f"Failed to save token cache: {e}")
+            save_token_state(
+                openai_key=self.coreenrich_tab.key.text(),
+                hf_token=self.coreenrich_tab.hf_token.text(),
+                remember_tokens=bool(
+                    self.coreenrich_tab.remember_tokens.isChecked()
+                ),
+            )
+        except SecretStoreError as e:
+            with QSignalBlocker(
+                self.coreenrich_tab.remember_tokens
+            ), QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
+                self.coreenrich_tab.remember_tokens.setChecked(False)
+                self.annotate_tab.annotate_remember_tokens.setChecked(False)
+            QMessageBox.warning(
+                self,
+                "Secure Credential Storage",
+                f"Credentials were not persisted: {e}",
+            )
 
     def clear_saved_tokens(self, wipe_fields=True, notify=True):
-        if self.token_cache_path.exists():
-            try:
-                self.token_cache_path.unlink()
-            except Exception as e:
-                QMessageBox.warning(
-                    self, "Token Cache", f"Failed to clear saved tokens: {e}"
-                )
-                return
+        try:
+            clear_token_state()
+        except SecretStoreError as e:
+            QMessageBox.warning(
+                self, "Secure Credential Storage", f"Failed to clear credentials: {e}"
+            )
+            return
         if wipe_fields:
             self.coreenrich_tab.key.clear()
             self.coreenrich_tab.hf_token.clear()
@@ -2181,7 +2713,7 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
             self.annotate_tab.annotate_remember_tokens.setChecked(checked)
         if checked:
-            self._sync_token_fields_to_main()
+            self._sync_credentials_from("core")
             self.save_token_cache()
         else:
             self.clear_saved_tokens(wipe_fields=False, notify=False)
@@ -2190,7 +2722,7 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.coreenrich_tab.remember_tokens):
             self.coreenrich_tab.remember_tokens.setChecked(checked)
         if checked:
-            self._sync_token_fields_to_main()
+            self._sync_credentials_from("annotate")
             self.save_token_cache()
         else:
             self.clear_saved_tokens(wipe_fields=False, notify=False)
@@ -2198,20 +2730,10 @@ class MainWindow(QMainWindow):
     def on_save_model_to_cache_toggled(self, checked):
         with QSignalBlocker(self.annotate_tab.annotate_save_model_to_cache):
             self.annotate_tab.annotate_save_model_to_cache.setChecked(checked)
-        if (
-            self.coreenrich_tab.remember_tokens.isChecked()
-            or self.annotate_tab.annotate_remember_tokens.isChecked()
-        ):
-            self.save_token_cache()
 
     def on_annotate_save_model_to_cache_toggled(self, checked):
         with QSignalBlocker(self.coreenrich_tab.save_model_to_cache):
             self.coreenrich_tab.save_model_to_cache.setChecked(checked)
-        if (
-            self.coreenrich_tab.remember_tokens.isChecked()
-            or self.annotate_tab.annotate_remember_tokens.isChecked()
-        ):
-            self.save_token_cache()
 
     def on_self_assess_toggled(self, checked):
         with QSignalBlocker(self.annotate_tab.annotate_self_assess):
@@ -2246,9 +2768,10 @@ class MainWindow(QMainWindow):
     def _find_cached_files_for_model(self, canonical_model_name: str) -> list[Path]:
         cfg = model_catalog.LLAMACPP_MODELS.get(canonical_model_name) or {}
         filename = cfg.get("filename")
-        if not filename:
+        repo_id = str(cfg.get("repo_id") or "").strip()
+        if not filename or not repo_id:
             return []
-        return list(self._get_model_cache_index().get(str(filename).lower(), []))
+        return list_cached_files_for_repo(repo_id, str(filename))
 
     def _delete_cached_model_files(
         self, canonical_model_name: str
@@ -2297,11 +2820,25 @@ class MainWindow(QMainWindow):
             })
 
         for row in rows:
-            status = "Cached" if row["count"] > 0 else "Not Cached"
-            label = f"{row['canonical']} ({status})\nRepo: {row['repo_id']}\nFile: {row['filename']}"
+            status = "Cached" if row["count"] > 0 else "Not cached"
+            label = (
+                f"{row['canonical']}\n"
+                f"{status} · {row['repo_id']}\n"
+                f"{row['filename']}"
+            )
 
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, row["canonical"])
+            palette = list_widget.palette()
+            if row["count"] > 0:
+                item.setForeground(palette.color(QPalette.ColorRole.WindowText))
+            else:
+                item.setForeground(
+                    palette.color(
+                        QPalette.ColorGroup.Disabled,
+                        QPalette.ColorRole.WindowText,
+                    )
+                )
             list_widget.addItem(item)
 
     def open_model_cache_manager(self):
@@ -2315,27 +2852,27 @@ class MainWindow(QMainWindow):
             "download_last_log_pct": -1,
         }
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("API key and token settings:"))
-
-        token_row = QHBoxLayout()
+        credentials_group, credentials_form = self._make_group_form("API credentials")
         model_manager_key = QLineEdit(dlg)
         model_manager_key.setEchoMode(QLineEdit.Password)
         model_manager_key.setText(self.coreenrich_tab.key.text())
-        token_row.addWidget(QLabel("OpenAI API Key (if needed):"))
-        token_row.addWidget(model_manager_key)
-        lay.addLayout(token_row)
-
-        hf_row = QHBoxLayout()
+        self._add_labeled_row(
+            credentials_form,
+            option_specs.OPENAI_KEY_LABEL,
+            model_manager_key,
+            option_specs.OPENAI_KEY_HELP,
+        )
         model_manager_hf_token = QLineEdit(dlg)
         model_manager_hf_token.setEchoMode(QLineEdit.Password)
         model_manager_hf_token.setText(self.coreenrich_tab.hf_token.text())
-        hf_row.addWidget(QLabel("Hugging Face Token (optional):"))
-        hf_row.addWidget(model_manager_hf_token)
-        lay.addLayout(hf_row)
-
-        remember_row = QHBoxLayout()
+        self._add_labeled_row(
+            credentials_form,
+            option_specs.HF_TOKEN_LABEL,
+            model_manager_hf_token,
+            option_specs.HF_TOKEN_HELP,
+        )
         model_manager_remember_tokens = QCheckBox(
-            "Remember API Keys/Tokens", dlg)
+            "Remember API keys/tokens", dlg)
         model_manager_remember_tokens.setChecked(
             bool(
                 self.coreenrich_tab.remember_tokens.isChecked()
@@ -2343,21 +2880,32 @@ class MainWindow(QMainWindow):
             )
         )
         model_manager_clear_saved_tokens_btn = QPushButton(
-            "Clear Saved Keys/Tokens", dlg
+            "Clear saved keys/tokens", dlg
         )
-        remember_row.addWidget(model_manager_remember_tokens)
-        remember_row.addWidget(model_manager_clear_saved_tokens_btn)
-        remember_row.addStretch(1)
-        lay.addLayout(remember_row)
+        token_actions = self._make_inline_row(
+            model_manager_remember_tokens,
+            model_manager_clear_saved_tokens_btn,
+        )
+        self._add_widget_row(
+            credentials_form,
+            token_actions,
+            "Persist credentials for future sessions using Windows DPAPI or "
+            "the macOS Keychain. Plaintext persistence is not used.",
+            accessible_name="Remember API keys/tokens",
+        )
+        lay.addWidget(credentials_group)
 
         lay.addWidget(
             QLabel(
-                "Select one or more cached local models to remove from ./model_cache:"
+                "Select a local model to download or remove from the model cache:"
             )
         )
 
         list_widget = QListWidget(dlg)
+        list_widget.setObjectName("modelCacheList")
         list_widget.setSelectionMode(QAbstractItemView.SingleSelection)
+        list_widget.setSpacing(2)
+        list_widget.setAlternatingRowColors(True)
         lay.addWidget(list_widget)
 
         # Download progress host
@@ -2374,7 +2922,8 @@ class MainWindow(QMainWindow):
         download_progress.setValue(0)
         download_progress.setTextVisible(False)
         download_status_label = QLabel("", _download_progress_host)
-        download_status_label.setStyleSheet("color:#555;font-size:11px;")
+        download_status_label.setObjectName("statusHint")
+        download_status_label.setWordWrap(True)
         download_status_label.setMinimumHeight(16)
         progress_col.addWidget(download_progress)
         progress_col.addWidget(download_status_label)
@@ -2558,6 +3107,8 @@ class MainWindow(QMainWindow):
                 self._append_app_log(
                     f"Model manager: failed to download '{model_name}': {message}\n"
                 )
+                self._invalidate_model_cache_index()
+                _do_refresh()
                 _reset_download_progress()
                 QMessageBox.warning(
                     dlg,
@@ -2941,37 +3492,71 @@ class MainWindow(QMainWindow):
             self.results_tab.results_viewer.add_result_tab(
                 path, replace_if_placeholder=True)
 
-    def _resolve_default_report_path_for_last_analysis(self) -> str | None:
-        method = (
-            (
-                getattr(self, "_last_analysis_method", None)
-                or (self.coreenrich_tab.method.currentText() or "")
-            )
-            .lower()
-            .strip()
-        )
-        if method not in lea_paths.METHOD_REPORT_PATTERNS:
-            return None
-        latest = lea_paths.find_latest_report(method)
-        return str(latest) if latest is not None else None
+    def _resolve_report_for_run(self, run: ActiveRun | None) -> str | None:
+        if run is not None and run.output_dir is not None:
+            latest = find_report_in_output_dir(run.method, run.output_dir)
+            return str(latest) if latest is not None else None
+        return None
 
     def _reset_run_log_mirror(self) -> None:
         self._active_run_log_path = None
         self._pending_run_log_mirror = []
+        self._last_workflow_error = None
+        self._stderr_control_buffers = {"coreenrich": "", "annotate": ""}
 
-    def _capture_run_log_path_from_stderr(self, data: str) -> None:
-        for line in data.splitlines():
-            marker = " output directory: "
-            if marker not in line:
-                continue
-            output_dir = line.split(marker, 1)[1].strip()
-            if not output_dir:
-                continue
-            self._active_run_log_path = Path(output_dir) / lea_io.RUN_LOG_FILENAME
-            pending = self._pending_run_log_mirror
-            self._pending_run_log_mirror = []
+    def _capture_run_log_path_from_stderr(self, kind: str, data: str) -> None:
+        run = self._run_arbiter.active
+        if run is None or run.kind != kind:
+            return
+        output_dir = parse_output_directory_marker(
+            data, expected_token=run.control_token
+        )
+        if not output_dir:
+            return
+        if not run.bind_output_dir(output_dir):
+            self._append_app_log(
+                "Ignored a conflicting worker output-directory marker.\n",
+                mirror_to_run_log=False,
+            )
+            return
+        self._active_run_log_path = run.log_path
+        pending = self._pending_run_log_mirror
+        self._pending_run_log_mirror = []
+        if self._active_run_log_path is not None:
             for chunk in pending:
                 lea_io.append_run_log_at(self._active_run_log_path, chunk)
+
+    def _append_worker_stderr(
+        self, kind: str, text: str, *, final: bool = False
+    ) -> None:
+        buffered = self._stderr_control_buffers.get(kind, "") + (text or "")
+        lines = buffered.splitlines(keepends=True)
+        remainder = ""
+        if (
+            lines
+            and not final
+            and not lines[-1].endswith(("\n", "\r", "\u2028", "\u2029"))
+        ):
+            remainder = lines.pop()
+        self._stderr_control_buffers[kind] = "" if final else remainder
+        framed = "".join(lines)
+        if final and remainder:
+            framed += remainder
+
+        run = self._run_arbiter.active
+        expected_token = (
+            run.control_token if run is not None and run.kind == kind else None
+        )
+        if framed and expected_token is not None:
+            self._capture_run_log_path_from_stderr(kind, framed)
+            parsed_error = parse_workflow_error_marker(
+                framed, expected_token=expected_token
+            )
+            if parsed_error:
+                self._last_workflow_error = parsed_error
+        if text:
+            # The worker already tees stderr into run.log.
+            self._append_app_log(text, mirror_to_run_log=False)
 
     def _mirror_app_log_to_file(self, text: str) -> None:
         if not text:
@@ -3016,7 +3601,8 @@ class MainWindow(QMainWindow):
             '<a href="https://docs.gsea-msigdb.org/#Contact/">Contact Us</a>', dlg
         )
         contact.setTextFormat(Qt.RichText)
-        contact.setOpenExternalLinks(True)
+        contact.setOpenExternalLinks(False)
+        contact.linkActivated.connect(self._open_safe_about_link)
         lay.addWidget(contact)
 
         btn_row = QHBoxLayout()
@@ -3027,6 +3613,16 @@ class MainWindow(QMainWindow):
         lay.addLayout(btn_row)
 
         dlg.exec()
+
+    def _open_safe_about_link(self, target: str) -> None:
+        if is_safe_external_url(target):
+            QDesktopServices.openUrl(QUrl(target))
+            return
+        QMessageBox.warning(
+            self,
+            "Blocked Link",
+            "CoreEnrich blocked a non-HTTP(S) link.",
+        )
 
     def _append_textedit_plain(self, te: QPlainTextEdit, text: str):
         self._queue_text_append(te, text)
@@ -3052,7 +3648,11 @@ class MainWindow(QMainWindow):
                 out_parts.append(piece)
                 total += len(piece)
             if out_parts:
-                widget.appendPlainText("".join(out_parts))
+                cursor = widget.textCursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                cursor.insertText("".join(out_parts))
+                widget.setTextCursor(cursor)
+                widget.ensureCursorVisible()
             if chunks:
                 has_more = True
             else:
@@ -3076,15 +3676,14 @@ class MainWindow(QMainWindow):
             "utf-8", errors="replace"
         )
         if data:
-            self._capture_run_log_path_from_stderr(data)
-            self._append_app_log(data, mirror_to_run_log=False)
+            self._append_worker_stderr("coreenrich", data)
 
     @staticmethod
     def _apply_run_stop_button(
         button: QPushButton, run_label: str, *, running: bool
     ) -> None:
         button.setText("Stop" if running else run_label)
-        button.setEnabled(True)
+        MainWindow._style_run_button(button, running=running)
 
     def _is_coreenrich_running(self) -> bool:
         return self.analysis_process.state() != QProcess.NotRunning
@@ -3092,56 +3691,138 @@ class MainWindow(QMainWindow):
     def _is_annotate_running(self) -> bool:
         return self.annotate_process.state() != QProcess.NotRunning
 
-    def _set_coreenrich_run_button(self, *, running: bool) -> None:
+    def _refresh_run_controls(self) -> None:
+        active = self._run_arbiter.active
+        core_busy = active is not None and active.kind == "coreenrich"
+        ann_busy = active is not None and active.kind == "annotate"
+        stopping = bool(active and active.stopping)
         self._apply_run_stop_button(
             self.coreenrich_tab.run_btn,
             self.coreenrich_tab._run_label,
-            running=running,
+            running=core_busy,
         )
-
-    def _set_annotate_run_button(self, *, running: bool) -> None:
         self._apply_run_stop_button(
             self.annotate_tab.run_btn,
             self.annotate_tab._run_label,
-            running=running,
+            running=ann_busy,
         )
+        if stopping or self._close_coordinator.state == "cancelling":
+            self.coreenrich_tab.run_btn.setEnabled(False)
+            self.annotate_tab.run_btn.setEnabled(False)
+            return
+        self.coreenrich_tab.run_btn.setEnabled(active is None or core_busy)
+        self.annotate_tab.run_btn.setEnabled(active is None or ann_busy)
+
+    def _set_coreenrich_run_button(self, *, running: bool) -> None:
+        self._refresh_run_controls()
+
+    def _set_annotate_run_button(self, *, running: bool) -> None:
+        self._refresh_run_controls()
 
     def toggle_coreenrich_run(self) -> None:
-        if self._is_coreenrich_running():
+        active = self._run_arbiter.active
+        if self._is_coreenrich_running() or (
+            active is not None and active.kind == "coreenrich"
+        ):
             self.stop_analysis()
         else:
             self.run_analysis()
 
     def toggle_annotate_run(self) -> None:
-        if self._is_annotate_running():
+        active = self._run_arbiter.active
+        if self._is_annotate_running() or (
+            active is not None and active.kind == "annotate"
+        ):
             self.stop_annotate_live()
         else:
             self.run_annotate_live()
 
+    def _warn_run_busy(self) -> None:
+        QMessageBox.warning(
+            self,
+            "Busy",
+            "A CoreEnrich or Annotate run is already in progress.",
+        )
+
+    def _stop_qprocess_cooperative(self, proc: QProcess) -> None:
+        if proc.state() == QProcess.NotRunning:
+            return
+        proc.terminate()
+        if not self._stop_escalate_timer.isActive():
+            self._stop_escalate_timer.start(STOP_TERMINATE_WAIT_MS)
+
+    def _escalate_process_kill(self) -> None:
+        for proc in (self.analysis_process, self.annotate_process):
+            if proc.state() != QProcess.NotRunning:
+                proc.kill()
+                proc.waitForFinished(STOP_KILL_WAIT_MS)
+
+    def _request_stop_active_run(self) -> None:
+        run = self._run_arbiter.active
+        if run is None:
+            return
+        run.stopping = True
+        self._refresh_run_controls()
+        proc = (
+            self.analysis_process
+            if run.kind == "coreenrich"
+            else self.annotate_process
+        )
+        if run.output_dir is not None:
+            try:
+                (run.output_dir / CANCEL_REQUEST_FILENAME).write_text(
+                    "cancel\n", encoding="utf-8"
+                )
+                self._append_app_log(
+                    "Cancellation requested; waiting for the worker to stop safely.\n"
+                )
+                if not self._stop_escalate_timer.isActive():
+                    self._stop_escalate_timer.start(STOP_TERMINATE_WAIT_MS)
+                return
+            except OSError as exc:
+                self._append_app_log(
+                    f"Could not write the cooperative cancellation request: {exc}\n"
+                )
+        self._stop_qprocess_cooperative(proc)
+
+    def _finish_active_run(self, kind: str) -> ActiveRun | None:
+        if self._stop_escalate_timer.isActive() and not (
+            self._is_coreenrich_running() or self._is_annotate_running()
+        ):
+            self._stop_escalate_timer.stop()
+        finished = self._run_arbiter.finish(kind)
+        self._refresh_run_controls()
+        if self._close_coordinator.state == "cancelling":
+            QTimer.singleShot(0, self._poll_graceful_close)
+        return finished
+
     def _on_analysis_finished(self, exit_code, exit_status):
         self._drain_analysis_process_buffers()
-        self._set_coreenrich_run_button(running=False)
-        ok = exit_code == 0 and exit_status == QProcess.NormalExit
-        if ok:
-            report = self._resolve_default_report_path_for_last_analysis()
-            if report and os.path.isfile(report):
-                self.results_tab.results_file.setText(report)
-                m = (
-                    getattr(self, "_last_analysis_method", None) or ""
-                ).upper() or "RUN"
-                folder = os.path.basename(os.path.dirname(report))
-                tab_title = f"{m} · {folder} · {os.path.basename(report)}"
-                self.results_tab.results_viewer.add_result_tab(
-                    report, title=tab_title, replace_if_placeholder=True
-                )
-                self.tabs.setCurrentWidget(self.results_tab)
-                self._append_app_log(
-                    f"Loaded report into Results Viewer: {report}\n")
-            else:
-                self._append_app_log(
-                    "Analysis finished, but the expected report file was not found next to the project. "
-                    "Check the run output and output folder.\n"
-                )
+        finished_run = self._finish_active_run("coreenrich")
+        if self._close_coordinator.state in {"cancelling", "ready"}:
+            return
+        if finished_run is not None and finished_run.stopping:
+            self._append_app_log("\nAnalysis stopped by user.\n")
+            return
+        normal_exit = exit_status == QProcess.NormalExit
+        report = self._resolve_report_for_run(finished_run) if normal_exit else None
+        outcome = classify_run_outcome(
+            exit_code=exit_code,
+            crashed=not normal_exit,
+            report_path=report,
+        )
+        if outcome in {"success", "partial"} and report:
+            self.results_tab.results_file.setText(report)
+            m = (finished_run.method if finished_run else "").upper() or "RUN"
+            folder = os.path.basename(os.path.dirname(report))
+            tab_title = f"{m} · {folder} · {os.path.basename(report)}"
+            self.results_tab.results_viewer.add_result_tab(
+                report, title=tab_title, replace_if_placeholder=True
+            )
+            self.tabs.setCurrentWidget(self.results_tab)
+            self._append_app_log(
+                f"Loaded report into Results: {report}\n")
+        if outcome == "success":
             QMessageBox.information(
                 self,
                 "Success",
@@ -3149,11 +3830,41 @@ class MainWindow(QMainWindow):
             )
             self._show_os_toast(
                 "CoreEnrich", "Analysis run completed successfully.")
+        elif outcome == "partial":
+            self._append_app_log(
+                "\nAnalysis completed with one or more empty or truncated model responses. "
+                "The report is marked partial and must be reviewed before use.\n"
+            )
+            QMessageBox.warning(
+                self,
+                "Partial analysis",
+                "The run produced a partial report because one or more model responses "
+                "were empty or truncated. Review the warning in the report before use.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Analysis completed with a partial report.")
+        elif outcome == "missing_report":
+            self._append_app_log(
+                "Analysis finished with exit code 0, but the expected report file was not found "
+                "in this run's output folder.\n"
+            )
+            QMessageBox.warning(
+                self,
+                "Incomplete run",
+                "The worker exited normally but no report was found for this run.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Analysis finished without a report.")
         else:
+            detail = (
+                self._last_workflow_error.get("message")
+                if self._last_workflow_error
+                else "See Live run output and Backend log for diagnostics."
+            )
             QMessageBox.critical(
                 self,
                 "Error",
-                f"Analysis failed (exit_code={exit_code}). See Live run output (model text) and Backend log (diagnostics).",
+                f"Analysis failed (exit_code={exit_code}).\n\n{detail}",
             )
             self._show_os_toast(
                 "CoreEnrich",
@@ -3163,7 +3874,7 @@ class MainWindow(QMainWindow):
     def _on_analysis_process_error(self, process_error):
         self._drain_analysis_process_buffers()
         self._append_app_log(f"\nAnalysis process error: {process_error}\n")
-        self._set_coreenrich_run_button(running=False)
+        self._finish_active_run("coreenrich")
 
     def _drain_analysis_process_buffers(self):
         out = bytes(self.analysis_process.readAllStandardOutput()).decode(
@@ -3174,26 +3885,43 @@ class MainWindow(QMainWindow):
         )
         if out:
             self._append_analysis_output(out)
-        if err:
-            self._append_app_log(err)
+        self._append_worker_stderr("coreenrich", err, final=True)
 
     def stop_analysis(self) -> None:
-        if self._is_coreenrich_running():
-            self.analysis_process.kill()
-            self._append_app_log("\nAnalysis run stopped by user.\n")
+        run = self._run_arbiter.active
+        if run is None or run.kind != "coreenrich":
+            if self._is_coreenrich_running():
+                self._stop_qprocess_cooperative(self.analysis_process)
+            return
+        if run.stopping:
+            return
+        self._append_app_log("\nStopping analysis (cooperative)…\n")
+        self._request_stop_active_run()
 
     def run_analysis(self):
+        if self._run_arbiter.busy() or self._is_annotate_running():
+            self._warn_run_busy()
+            return
         if self._is_coreenrich_running():
             QMessageBox.warning(
                 self, "Busy", "An analysis run is already in progress.")
             return
 
-        self._sync_token_fields_to_main()
+        self._sync_credentials_from("core")
         cli_args = self.coreenrich_tab.build_cli_args()
         if self.coreenrich_tab.remember_tokens.isChecked():
             self.save_token_cache()
 
-        self._last_analysis_method = self.coreenrich_tab.current_method()
+        run = self._run_arbiter.try_begin(
+            ActiveRun(
+                kind="coreenrich",
+                method=self.coreenrich_tab.current_method(),
+            )
+        )
+        if run is None:
+            self._warn_run_busy()
+            return
+        self._last_analysis_method = run.method
         self._reset_run_log_mirror()
         self.analysis_output.clear()
         self._append_app_log(
@@ -3204,7 +3932,7 @@ class MainWindow(QMainWindow):
         )
 
         if lea_paths.is_pyinstaller_bundle():
-            prog = sys.executable
+            prog = str(lea_paths.frozen_runtime_executable())
             argv = ["--lea-runtime"] + cli_args
         else:
             rt = lea_paths.bundle_root() / "runtime.py"
@@ -3216,10 +3944,22 @@ class MainWindow(QMainWindow):
             str(lea_paths.app_writable_root()))
         env = _qprocess_environment_for_children()
         env.insert("PYTHONUNBUFFERED", "1")
+        env.insert(CONTROL_TOKEN_ENV, run.control_token)
+        _insert_secret_env(
+            env,
+            self.coreenrich_tab.key.text(),
+            self.coreenrich_tab.hf_token.text(),
+        )
         self.analysis_process.setProcessEnvironment(env)
 
-        self._set_coreenrich_run_button(running=True)
+        self._refresh_run_controls()
         self.analysis_process.start()
+        if not self.analysis_process.waitForStarted(5000):
+            self._append_app_log("Failed to start the analysis process.\n")
+            self._finish_active_run("coreenrich")
+            QMessageBox.critical(
+                self, "Error", "Failed to start the analysis process."
+            )
 
     def _create_temp_gmt_from_input(self):
         set_name = self.annotate_tab.annotate_set_name.text().strip() or "input_genes"
@@ -3273,8 +4013,7 @@ class MainWindow(QMainWindow):
     def _append_annotate_stderr_chunk(self, text: str):
         if not text:
             return
-        self._capture_run_log_path_from_stderr(text)
-        self._append_app_log(text, mirror_to_run_log=False)
+        self._append_worker_stderr("annotate", text)
 
     def _drain_annotate_process_buffers(self):
         remaining_stdout = bytes(self.annotate_process.readAllStandardOutput()).decode(
@@ -3285,8 +4024,7 @@ class MainWindow(QMainWindow):
         )
         if remaining_stdout:
             self._append_annotate_stdout_chunk(remaining_stdout)
-        if remaining_stderr:
-            self._append_annotate_stderr_chunk(remaining_stderr)
+        self._append_worker_stderr("annotate", remaining_stderr, final=True)
 
     def _cleanup_annotate_temp_file(self):
         if self.annotate_temp_gmt_path and os.path.exists(self.annotate_temp_gmt_path):
@@ -3297,12 +4035,16 @@ class MainWindow(QMainWindow):
         self.annotate_temp_gmt_path = None
 
     def run_annotate_live(self):
+        if self._run_arbiter.busy() or self._is_coreenrich_running():
+            self._warn_run_busy()
+            return
         if self._is_annotate_running():
             QMessageBox.warning(
                 self, "Annotate Running", "An annotate run is already in progress."
             )
             return
 
+        self._sync_credentials_from("annotate")
         self._reset_run_log_mirror()
         self.analysis_output.clear()
         self._append_app_log("Starting annotate run...\n")
@@ -3325,7 +4067,6 @@ class MainWindow(QMainWindow):
 
         cli_args = self.annotate_tab.build_cli_args(gmt_path)
         if self.annotate_tab.annotate_remember_tokens.isChecked():
-            self._sync_token_fields_to_main()
             self.save_token_cache()
 
         self._append_app_log(
@@ -3333,10 +4074,21 @@ class MainWindow(QMainWindow):
             "model text → Live run output (stdout); diagnostics → this log (stderr).\n"
         )
 
+        run = self._run_arbiter.try_begin(
+            ActiveRun(
+                kind="annotate",
+                method="annotate",
+                temp_gmt_path=self.annotate_temp_gmt_path,
+            )
+        )
+        if run is None:
+            self._cleanup_annotate_temp_file()
+            self._warn_run_busy()
+            return
         self._last_analysis_method = "annotate"
 
         if lea_paths.is_pyinstaller_bundle():
-            prog = sys.executable
+            prog = str(lea_paths.frozen_runtime_executable())
             argv = ["--lea-runtime"] + cli_args
         else:
             rt = lea_paths.bundle_root() / "runtime.py"
@@ -3349,10 +4101,23 @@ class MainWindow(QMainWindow):
         process_env = _qprocess_environment_for_children()
         process_env.insert("PYTHONUNBUFFERED", "1")
         process_env.insert("PYTHONFAULTHANDLER", "1")
+        process_env.insert(CONTROL_TOKEN_ENV, run.control_token)
+        _insert_secret_env(
+            process_env,
+            self.annotate_tab.annotate_key.text(),
+            self.annotate_tab.annotate_hf_token.text(),
+        )
         self.annotate_process.setProcessEnvironment(process_env)
 
-        self._set_annotate_run_button(running=True)
+        self._refresh_run_controls()
         self.annotate_process.start()
+        if not self.annotate_process.waitForStarted(5000):
+            self._append_app_log("Failed to start the annotate process.\n")
+            self._finish_active_run("annotate")
+            self._cleanup_annotate_temp_file()
+            QMessageBox.critical(
+                self, "Error", "Failed to start the annotate process."
+            )
 
     def _on_annotate_stdout(self):
         data = bytes(self.annotate_process.readAllStandardOutput()).decode(
@@ -3369,19 +4134,62 @@ class MainWindow(QMainWindow):
             self._append_annotate_stderr_chunk(data)
 
     def stop_annotate_live(self):
-        if self._is_annotate_running():
-            self.annotate_process.kill()
-            self._append_app_log("\nAnnotate run stopped by user.\n")
+        run = self._run_arbiter.active
+        if run is None or run.kind != "annotate":
+            if self._is_annotate_running():
+                self._stop_qprocess_cooperative(self.annotate_process)
+            return
+        if run.stopping:
+            return
+        self._append_app_log("\nStopping annotate (cooperative)…\n")
+        self._request_stop_active_run()
 
     def on_annotate_finished(self, exit_code, exit_status):
         self._drain_annotate_process_buffers()
-        self._set_annotate_run_button(running=False)
+        finished_run = self._finish_active_run("annotate")
+        closing = self._close_coordinator.state in {"cancelling", "ready"}
+        if closing:
+            self._cleanup_annotate_temp_file()
+            return
+        if finished_run is not None and finished_run.stopping:
+            self._append_app_log("\nAnnotate run stopped by user.\n")
+            self._cleanup_annotate_temp_file()
+            return
         status_label = "normal" if exit_status == QProcess.NormalExit else "crashed"
-        if exit_code == 0:
+        reports = []
+        if finished_run is not None and finished_run.output_dir is not None:
+            reports = find_reports_in_output_dir("annotate", finished_run.output_dir)
+        outcome = classify_run_outcome(
+            exit_code=exit_code,
+            crashed=exit_status != QProcess.NormalExit,
+            report_path=reports,
+        )
+        if outcome == "success":
             self._append_app_log("\nAnnotate run completed successfully.\n")
-            self._load_latest_annotate_report_into_results_viewer()
+            self._load_annotate_report_into_results_viewer(finished_run)
             self._show_os_toast(
                 "CoreEnrich", "Annotate run completed successfully.")
+        elif outcome == "partial":
+            self._append_app_log(
+                "\nAnnotate completed with one or more empty or truncated model responses. "
+                "The generated report is marked partial.\n"
+            )
+            if reports:
+                self._load_annotate_report_into_results_viewer(finished_run)
+            QMessageBox.warning(
+                self,
+                "Partial annotation",
+                "Annotate produced a partial report because one or more model responses "
+                "were empty or truncated. Review the report before use.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Annotate completed with a partial report.")
+        elif outcome == "missing_report":
+            self._append_app_log(
+                "\nAnnotate worker exited 0 but no report was found for this run.\n"
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Annotate finished without a report.")
         else:
             self._append_app_log(
                 f"\nAnnotate run failed (exit_code={exit_code}, status={status_label}).\n"
@@ -3390,6 +4198,13 @@ class MainWindow(QMainWindow):
                 "CoreEnrich",
                 f"Annotate run finished with errors (exit_code={exit_code}).",
             )
+            if self._last_workflow_error:
+                QMessageBox.critical(
+                    self,
+                    "Annotation failed",
+                    self._last_workflow_error.get("message")
+                    or f"Annotation failed with exit code {exit_code}.",
+                )
             if exit_code in (11, 139):
                 self._append_app_log(
                     "Detected process crash (signal 11/segfault). This is usually from a native backend "
@@ -3412,27 +4227,35 @@ class MainWindow(QMainWindow):
     def on_annotate_process_error(self, process_error):
         self._drain_annotate_process_buffers()
         self._append_app_log(f"\nAnnotate process error: {process_error}\n")
-        self._set_annotate_run_button(running=False)
+        self._finish_active_run("annotate")
         self._cleanup_annotate_temp_file()
 
-    def _load_latest_annotate_report_into_results_viewer(self):
-        latest_report_path = lea_paths.find_latest_report("annotate")
-        if latest_report_path is None:
+    def _load_annotate_report_into_results_viewer(self, run: ActiveRun | None = None):
+        report_paths = []
+        if run is not None and run.output_dir is not None:
+            report_paths = find_reports_in_output_dir("annotate", run.output_dir)
+        if not report_paths:
             self._append_app_log(
-                "No annotate report file found to load into Results Viewer.\n"
+                "No annotate report file found to load into Results.\n"
             )
             return
 
-        latest_report = str(latest_report_path)
-        self.results_tab.results_file.setText(latest_report)
-        folder = os.path.basename(os.path.dirname(latest_report))
-        tab_title = f"Annotate · {folder} · {os.path.basename(latest_report)}"
-        self.results_tab.results_viewer.add_result_tab(
-            latest_report, title=tab_title, replace_if_placeholder=True
-        )
+        first_report = str(report_paths[0])
+        self.results_tab.results_file.setText(first_report)
+        for index, report_path in enumerate(report_paths):
+            report = str(report_path)
+            folder = os.path.basename(os.path.dirname(report))
+            tab_title = f"Annotate · {folder} · {os.path.basename(report)}"
+            self.results_tab.results_viewer.add_result_tab(
+                report,
+                title=tab_title,
+                replace_if_placeholder=index == 0,
+                make_current=index == 0,
+            )
         self.tabs.setCurrentWidget(self.results_tab)
         self._append_app_log(
-            f"Loaded report into Results Viewer: {latest_report}\n")
+            f"Loaded {len(report_paths)} annotate report(s) into Results.\n"
+        )
 
 
 def main():
@@ -3442,6 +4265,7 @@ def main():
     except Exception:
         pass
     app = QApplication(sys.argv)
+    install_app_theme(app)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

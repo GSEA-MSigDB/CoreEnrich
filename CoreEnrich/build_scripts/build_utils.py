@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import List, Tuple
@@ -34,6 +35,7 @@ _LAZY_COLLECT_ALL_PACKAGES = (
     "huggingface_hub",
     "jinja2",
     "markdown2",
+    "PIL",
     "tiktoken",
 )
 
@@ -41,6 +43,8 @@ _LAZY_COLLECT_ALL_PACKAGES = (
 def _skip_noise_submodules(name: str) -> bool:
     n = name.lower()
     if ".tests." in n or n.endswith(".tests"):
+        return False
+    if n.startswith("pil.imagetk") or n.startswith("pil.imageqt"):
         return False
     if n.startswith("pyside6.scripts."):
         return False
@@ -56,8 +60,10 @@ def _skip_noise_submodules(name: str) -> bool:
 
 
 def _collect_llama_cpp_without_importing() -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]:
-    if collect_data_files is None:
-        return [], [], []
+    if collect_data_files is None or collect_dynamic_libs is None:
+        raise RuntimeError(
+            "PyInstaller collection hooks are unavailable; refusing to freeze llama.cpp with empty assets."
+        )
 
     datas = collect_data_files("llama_cpp", include_py_files=False)
 
@@ -170,12 +176,11 @@ def _bundle_vulkan_loader_and_runtime() -> List[Tuple[str, str]]:
         if out:
             print(
                 f"Vulkan redist: bundling {len(out)} loader DLL(s) from SDK/System paths")
-        else:
-            print(
-                "LEA_BUNDLE_VULKAN: vulkan-1.dll not found under VULKAN_SDK, C:\\VulkanSDK, or %WINDIR%\\System32 "
-                "(install Vulkan SDK or copy vulkan-1.dll next to llama.dll before PyInstaller)."
-            )
-        return out
+            return out
+        raise RuntimeError(
+            "LEA_BUNDLE_VULKAN is set but vulkan-1.dll was not found under VULKAN_SDK, "
+            r"C:\VulkanSDK, or %WINDIR%\System32."
+        )
 
     roots: List[Path] = []
     raw = (os.environ.get("VULKAN_SDK") or "").strip().strip('"').strip("'")
@@ -213,11 +218,11 @@ def _bundle_vulkan_loader_and_runtime() -> List[Tuple[str, str]]:
     if out:
         print(
             f"Vulkan redist: bundling {len(out)} macOS Vulkan/MoltenVK dylib(s)")
-    else:
-        print(
-            "LEA_BUNDLE_VULKAN: macOS Vulkan SDK runtime libs not found under VULKAN_SDK or /usr/local/VulkanSDK."
-        )
-    return out
+        return out
+    raise RuntimeError(
+        "LEA_BUNDLE_VULKAN is set but macOS Vulkan/MoltenVK dylibs were not found "
+        "under VULKAN_SDK or /usr/local/VulkanSDK."
+    )
 
 
 def _bundle_macos_vulkan_icd_datas() -> List[Tuple[str, str]]:
@@ -281,25 +286,31 @@ def _collect_package_runtime(
     *,
     collect_submods: bool = True,
     include_py_files: bool = False,
+    required_binaries: bool = False,
 ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]:
     d = []
     b = []
     h = []
-    if collect_data_files is None:
-        return d, b, h
+    if collect_data_files is None or collect_dynamic_libs is None:
+        raise RuntimeError(
+            f"PyInstaller collection hooks are unavailable; cannot collect {pkg}."
+        )
     try:
         d += collect_data_files(pkg, include_py_files=include_py_files)
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError(f"Failed to collect data files for {pkg}: {exc}") from exc
     try:
         b += collect_dynamic_libs(pkg)
-    except Exception:
-        pass
+    except Exception as exc:
+        if required_binaries:
+            raise RuntimeError(f"Failed to collect dynamic libs for {pkg}: {exc}") from exc
+    if required_binaries and not b:
+        raise RuntimeError(f"No dynamic libraries collected for required package {pkg}.")
     if collect_submods:
         try:
             h += collect_submodules(pkg, filter=_skip_noise_submodules)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Failed to collect submodules for {pkg}: {exc}") from exc
     try:
         d += copy_metadata(pkg)
     except Exception:
@@ -324,8 +335,11 @@ def _collect_lazy_packages() -> Tuple[List, List, List]:
     binaries: List = []
     hiddenimports: List[str] = []
     if collect_all is None:
-        return datas, binaries, hiddenimports
+        raise RuntimeError(
+            "PyInstaller collect_all is unavailable; refusing to freeze with empty package assets."
+        )
 
+    failures: List[str] = []
     for pkg in _LAZY_COLLECT_ALL_PACKAGES:
         try:
             d, b, h = collect_all(pkg, filter_submodules=_skip_noise_submodules)
@@ -333,7 +347,11 @@ def _collect_lazy_packages() -> Tuple[List, List, List]:
             binaries += b
             hiddenimports += h
         except Exception as exc:
-            print(f"WARNING: collect_all({pkg!r}) failed: {exc}")
+            failures.append(f"{pkg}: {exc}")
+    if failures:
+        raise RuntimeError(
+            "PyInstaller collect_all failed:\n  " + "\n  ".join(failures)
+        )
     return datas, binaries, hiddenimports
 
 
@@ -357,6 +375,9 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         "matplotlib",
         "matplotlib.pyplot",
         "matplotlib.colors",
+        # matplotlib.colors imports PIL at module load (Pillow package).
+        "PIL",
+        "PIL.Image",
         "numpy",
         "pandas",
         "sklearn.cluster",
@@ -380,7 +401,11 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         ("openai", False),
     ):
         d, b, h = _collect_package_runtime(
-            pkg, collect_submods=submods, include_py_files=False)
+            pkg,
+            collect_submods=submods,
+            include_py_files=False,
+            required_binaries=(pkg == "PySide6"),
+        )
         datas += d
         binaries += b
         hiddenimports += h
@@ -423,4 +448,89 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
     except Exception:
         pass
 
+    binaries = _drop_conda_sourced_binaries(binaries)
+    binaries = _drop_foreign_qt_binaries(binaries)
+
     return datas, binaries, hiddenimports
+
+
+_QT_SHARED_LIB = re.compile(
+    r"^(?:lib)?qt[56].+\.(?:dll|dylib|so(?:\.\d+)*)$",
+    re.IGNORECASE,
+)
+
+
+def _qt_lib_from_pyside_tree(src: str) -> bool:
+    parts = {part.lower() for part in Path(src).parts}
+    return bool(parts & {"pyside6", "shiboken6"})
+
+
+def _drop_foreign_qt_binaries(
+    binaries: List[Tuple[str, str]],
+) -> List[Tuple[str, str]]:
+    """Drop Qt shared libraries that did not come from PySide6/shiboken6.
+
+    PyInstaller's Windows dependency scanner searches PATH. A conda/Anaconda
+    ``Library\\bin`` entry then contributes a second, older ``Qt6Core.dll`` at
+    the bundle root. That copy loads first and PySide6.QtWidgets fails with
+    ``specified procedure could not be found``.
+    """
+    kept: List[Tuple[str, str]] = []
+    dropped = 0
+    for src, dest in binaries:
+        name = os.path.basename(src)
+        if _QT_SHARED_LIB.match(name) and not _qt_lib_from_pyside_tree(src):
+            dropped += 1
+            continue
+        kept.append((src, dest))
+    if dropped:
+        print(
+            f"PyInstaller: dropping {dropped} Qt libraries from PATH/conda; "
+            "keeping PySide6/shiboken6 copies only"
+        )
+    return kept
+
+
+_CONDA_DIR_NAMES = {
+    "anaconda",
+    "anaconda3",
+    "miniconda",
+    "miniconda3",
+    "miniforge",
+    "miniforge3",
+    "mambaforge",
+    "micromamba",
+}
+_CONDA_LIB_DIRS = {"bin", "lib", "mingw-w64"}
+
+
+def _source_is_conda_tree(src: str) -> bool:
+    parts = [part.lower() for part in Path(src).parts]
+    if _CONDA_DIR_NAMES & set(parts):
+        return True
+    for index, part in enumerate(parts[:-1]):
+        if part == "library" and parts[index + 1] in _CONDA_LIB_DIRS:
+            return True
+    return False
+
+
+def _drop_conda_sourced_binaries(
+    binaries: List[Tuple[str, str]],
+) -> List[Tuple[str, str]]:
+    """Drop DLLs discovered via a conda/Anaconda prefix on PATH.
+
+    Those copies (MSVC runtime, ICU, zlib, Qt) shadow the PySide6/venv
+    libraries and freeze a bundle that fails to import QtWidgets.
+    """
+    kept: List[Tuple[str, str]] = []
+    dropped = 0
+    for src, dest in binaries:
+        if _source_is_conda_tree(src):
+            dropped += 1
+            continue
+        kept.append((src, dest))
+    if dropped:
+        print(
+            f"PyInstaller: dropping {dropped} binaries collected from a conda prefix"
+        )
+    return kept

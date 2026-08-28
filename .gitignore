@@ -22,11 +22,22 @@ var/
 .installed.cfg
 *.egg
 
-# Virtualenvs
+# Virtualenvs and local env files
 venv/
+.env
+.env.*
 .env/
 .venv/
 .venv-release/
+
+# Secrets and signing material
+*.pfx
+*.p12
+*.pem
+*.key
+*.p8
+token_cache.json
+credentials.json
 
 # PyInstaller
 *.manifest

@@ -16,57 +16,295 @@ if (-not (Test-Path (Join-Path $RootDir "pyproject.toml"))) {
     Write-Error "Could not find pyproject.toml (searched upward from $ScriptDir)"
 }
 $VenvPath = Join-Path $RootDir ".venv-release"
+$RepositoryRoot = Split-Path -Parent $RootDir
 $SpecPath = Join-Path $ScriptDir "CoreEnrich.spec"
 $CleanScript = Join-Path $ScriptDir "clean_build_artifacts.py"
+$IntegrityScript = Join-Path $ScriptDir "release_integrity.py"
+$ReleaseRequirements = Join-Path $ScriptDir "requirements-release-no-llama.lock"
+$RuntimeRequirements = Join-Path $ScriptDir "requirements-runtime-no-llama.lock"
+$LockMetadata = Join-Path $ScriptDir "release-lock-metadata.json"
+$UvLock = Join-Path $RootDir "uv.lock"
+$PinsPath = Join-Path $ScriptDir "release_pins.json"
+
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Label,
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Command
+    )
+    Write-Host $Label
+    & $Command
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        Write-Error "$Label failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Get-PythonVersion {
+    param([Parameter(Mandatory = $true)][string]$PythonExe)
+    $Version = & $PythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')"
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        Write-Error "Failed to read Python version from $PythonExe (exit $LASTEXITCODE)"
+    }
+    return "$Version".Trim()
+}
+
+function Resolve-PinnedPython {
+    param([Parameter(Mandatory = $true)][string]$ExpectedVersion)
+    $Candidates = @()
+    foreach ($EnvName in @("COREENRICH_PYTHON", "PYTHON")) {
+        $EnvValue = [Environment]::GetEnvironmentVariable($EnvName)
+        if (-not [string]::IsNullOrWhiteSpace($EnvValue)) {
+            $Candidates += $EnvValue
+        }
+    }
+    $Uv = Get-Command uv -ErrorAction SilentlyContinue
+    if ($Uv) {
+        $UvPython = & $Uv.Source python find $ExpectedVersion 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($UvPython)) {
+            $Candidates += "$UvPython".Trim()
+        }
+    }
+    $PathPython = Get-Command python -ErrorAction SilentlyContinue
+    if ($PathPython) {
+        $Candidates += $PathPython.Source
+    }
+    foreach ($Candidate in $Candidates) {
+        if (-not (Test-Path $Candidate)) { continue }
+        $Found = Get-PythonVersion $Candidate
+        if ($Found -eq $ExpectedVersion) {
+            return $Candidate
+        }
+    }
+    Write-Error @"
+Python $ExpectedVersion is required for release builds.
+PATH currently has Anaconda/other Python. Install the pin with:
+  uv python install $ExpectedVersion
+or set COREENRICH_PYTHON to that interpreter.
+"@
+}
 
 function Invoke-BuildCleanup {
     Write-Host "Cleaning build artifacts..."
-    & python $CleanScript --project-root $RootDir
+    Invoke-Native "clean_build_artifacts.py" { & $HostPython $CleanScript --project-root $RootDir }
+}
+
+function Find-Vswhere {
+    $Candidates = @(
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\Installer\vswhere.exe"
+    )
+    foreach ($Candidate in $Candidates) {
+        if (Test-Path $Candidate) {
+            return $Candidate
+        }
+    }
+    $OnPath = Get-Command vswhere -ErrorAction SilentlyContinue
+    if ($OnPath) {
+        return $OnPath.Source
+    }
+    return $null
+}
+
+function Require-VisualStudio2022 {
+    $InstallHint = @"
+Install Visual Studio 2022 Build Tools with the C++ workload, then reopen this
+terminal and re-run the release script:
+
+  winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+
+The Desktop development with C++ workload (MSVC x64, Windows SDK, CMake) is required.
+"@
+    $Vswhere = Find-Vswhere
+    if ([string]::IsNullOrWhiteSpace($Vswhere)) {
+        Write-Error @"
+Visual Studio 2022 is required to build the pinned llama-cpp-python Vulkan wheel.
+CMake generator 'Visual Studio 17 2022' found no install on this machine.
+
+$InstallHint
+"@
+    }
+    $InstallPath = & $Vswhere -latest -products * -version "[17.0,18.0)" `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -property installationPath
+    if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        Write-Error "vswhere failed with exit code $LASTEXITCODE"
+    }
+    $InstallPath = "$InstallPath".Trim()
+    if ([string]::IsNullOrWhiteSpace($InstallPath) -or -not (Test-Path $InstallPath)) {
+        Write-Error @"
+Visual Studio 2022 is present but the MSVC x64 C++ toolchain is missing.
+
+$InstallHint
+"@
+    }
+    Write-Host "Using Visual Studio 2022 C++ toolchain: $InstallPath"
+}
+
+function Test-WritableDirectory {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        New-Item -ItemType Directory -Force -Path $Path -ErrorAction Stop | Out-Null
+        $Probe = Join-Path $Path ".ce-write-probe"
+        [System.IO.File]::WriteAllText($Probe, "ok")
+        Remove-Item -LiteralPath $Probe -Force -ErrorAction Stop
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Initialize-ShortNativeBuildTemp {
+    # llama-cpp-python Vulkan builds vulkan-shaders-gen as a nested CMake
+    # ExternalProject. Under the Visual Studio generator that tree plus
+    # MSBuild TryCompile tlogs exceeds MAX_PATH (260) when TEMP is the user
+    # profile path. MSBuild still enforces 260 even if long paths are enabled.
+    $State = [ordered]@{
+        TEMP       = $env:TEMP
+        TMP        = $env:TMP
+        TMPDIR     = $env:TMPDIR
+        SubstDrive = $null
+    }
+    $ShortDir = Join-Path $env:SystemDrive "ce-b"
+    if (Test-WritableDirectory $ShortDir) {
+        $env:TEMP = $ShortDir
+        $env:TMP = $ShortDir
+        $env:TMPDIR = $ShortDir
+        Write-Host "Using short native-build TEMP (avoids Windows MAX_PATH): $ShortDir"
+        return $State
+    }
+    $Used = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name.ToUpperInvariant() })
+    $OriginalTemp = $env:TEMP
+    foreach ($Letter in @("B", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z")) {
+        if ($Used -contains $Letter) { continue }
+        & subst "$Letter`:" $OriginalTemp
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { continue }
+        $Mapped = "${Letter}:\"
+        $env:TEMP = $Mapped
+        $env:TMP = $Mapped
+        $env:TMPDIR = $Mapped
+        $State.SubstDrive = $Letter
+        Write-Host "Using subst ${Letter}: -> $OriginalTemp for native-build TEMP (avoids Windows MAX_PATH)"
+        return $State
+    }
+    Write-Error @"
+Cannot create a short TEMP for the llama-cpp-python Vulkan wheel.
+MSBuild fails when nested vulkan-shaders-gen paths exceed 260 characters.
+Create a writable C:\ce-b directory (or free a drive letter for subst) and re-run.
+"@
+}
+
+function Restore-ShortNativeBuildTemp {
+    param($State)
+    if ($null -eq $State) { return }
+    $env:TEMP = $State.TEMP
+    $env:TMP = $State.TMP
+    if ([string]::IsNullOrWhiteSpace($State.TMPDIR)) {
+        Remove-Item Env:TMPDIR -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:TMPDIR = $State.TMPDIR
+    }
+    if (-not [string]::IsNullOrWhiteSpace($State.SubstDrive)) {
+        & subst "$($State.SubstDrive):" /d
+    }
+}
+
+function Get-IsolatedWindowsPath {
+    param([string[]]$Prepend)
+    $system = @(
+        (Join-Path $env:SystemRoot "System32"),
+        $env:SystemRoot,
+        (Join-Path $env:SystemRoot "System32\Wbem"),
+        (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0")
+    )
+    $parts = @()
+    foreach ($item in (@($Prepend) + $system)) {
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        if (-not (Test-Path $item)) { continue }
+        $resolved = [System.IO.Path]::GetFullPath($item)
+        if ($parts -notcontains $resolved) {
+            $parts += $resolved
+        }
+    }
+    return ($parts -join ";")
 }
 
 Set-Location -Path $RootDir
 Write-Host "Project root: $RootDir"
 
-Write-Host "Removing leftover artifacts from previous builds..."
-& python $CleanScript --project-root $RootDir
+$ReleasePins = Get-Content -Raw $PinsPath | ConvertFrom-Json
+$ExpectedPythonVersion = $ReleasePins.python_standalone.version
+$LlamaPin = $ReleasePins.llama_cpp_python
+$HostPython = Resolve-PinnedPython -ExpectedVersion $ExpectedPythonVersion
+$HostPythonVersion = Get-PythonVersion $HostPython
+Write-Host "Using pinned host Python $HostPythonVersion : $HostPython"
+Require-VisualStudio2022
 
-$HostPythonVersion = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
-if ([version]$HostPythonVersion -lt [version]"3.11") {
-    Write-Error "Python 3.11+ is required for release builds (found $HostPythonVersion)."
+Invoke-Native "verify release lock metadata" {
+    & $HostPython $IntegrityScript verify-lock-metadata --project-root $RootDir --metadata $LockMetadata
 }
+
+Write-Host "Removing leftover artifacts from previous builds..."
+Invoke-Native "clean leftover artifacts" { & $HostPython $CleanScript --project-root $RootDir }
 
 Write-Host "Re-creating virtual environment: $VenvPath (host Python $HostPythonVersion)"
 if (Test-Path $VenvPath) {
     Remove-Item -Recurse -Force $VenvPath
 }
-python -m venv $VenvPath
+Invoke-Native "python -m venv" { & $HostPython -m venv $VenvPath }
 
 $PythonBin = Join-Path $VenvPath "Scripts\python.exe"
-& $PythonBin -c "import sys; assert sys.version_info[:2]>=(3,11), sys.version"
+Invoke-Native "assert pinned venv Python" {
+    & $PythonBin -c "import platform; assert platform.python_version() == '$ExpectedPythonVersion', platform.python_version()"
+}
+Invoke-Native "bootstrap bundled pip" { & $PythonBin -m ensurepip --upgrade }
 
-& $PythonBin -m pip install -U pip setuptools wheel
-
-$VulkanSdkDir = $env:VULKAN_SDK
-if ([string]::IsNullOrWhiteSpace($VulkanSdkDir) -or -not (Test-Path $VulkanSdkDir)) {
-    $BaseDir = "C:\VulkanSDK"
-    if (Test-Path $BaseDir) {
-        $Versions = Get-ChildItem -Path $BaseDir -Directory |
-            Where-Object Name -match '^\d+\.\d+\.\d+\.\d+$' |
-            Sort-Object Name -Descending
-        if ($Versions) {
-            $VulkanSdkDir = $Versions[0].FullName
+function Find-LocalVulkanSdk {
+    $Candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:VULKAN_SDK)) {
+        $Candidates += $env:VULKAN_SDK
+    }
+    foreach ($BaseDir in @("C:\VulkanSDK", "${env:ProgramFiles}\VulkanSDK")) {
+        if (-not (Test-Path $BaseDir)) { continue }
+        $Candidates += Get-ChildItem -Path $BaseDir -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { $_.FullName }
+        $Candidates += $BaseDir
+    }
+    foreach ($Candidate in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($Candidate)) { continue }
+        $Header = Join-Path $Candidate "Include\vulkan\vulkan.h"
+        if (Test-Path $Header) {
+            return $Candidate
         }
     }
+    return $null
 }
 
-if ([string]::IsNullOrWhiteSpace($VulkanSdkDir) -or -not (Test-Path $VulkanSdkDir)) {
-    Write-Host "Downloading Vulkan SDK for Windows..."
-    $VulkanUrl = "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe"
-    $InstallerPath = Join-Path $env:TEMP "vulkan-sdk.exe"
+$VulkanSdkDir = Find-LocalVulkanSdk
+if ([string]::IsNullOrWhiteSpace($VulkanSdkDir)) {
+    $VulkanUrl = $env:VULKAN_SDK_URL
+    $VulkanSha = $env:VULKAN_SDK_SHA256
+    if ([string]::IsNullOrWhiteSpace($VulkanUrl)) {
+        $VulkanUrl = [string]$ReleasePins.vulkan_windows.url
+    }
+    if ([string]::IsNullOrWhiteSpace($VulkanSha)) {
+        $VulkanSha = [string]$ReleasePins.vulkan_windows.sha256
+    }
+    Invoke-Native "require pinned Vulkan download" {
+        & $HostPython $IntegrityScript require-vulkan-pin --url="$VulkanUrl" --sha256="$VulkanSha"
+    }
+    Write-Host "Downloading pinned Vulkan SDK installer..."
+    $InstallerPath = Join-Path $env:TEMP "vulkan-sdk-pinned.exe"
     Invoke-WebRequest -Uri $VulkanUrl -OutFile $InstallerPath
+    Invoke-Native "verify Vulkan installer digest" {
+        & $HostPython $IntegrityScript verify-file --path $InstallerPath --sha256 $VulkanSha
+    }
 
     Write-Host "Running Vulkan SDK installer (unattended)..."
-    $InstallDir = "C:\VulkanSDK\latest"
+    $InstallDir = "C:\VulkanSDK\pinned"
     $InstallerArgs = @("--root", $InstallDir, "--accept-licenses", "--default-answer", "--confirm-command")
     $Process = Start-Process -FilePath $InstallerPath -ArgumentList $InstallerArgs -Wait -NoNewWindow -PassThru
     if ($Process.ExitCode -ne 0) {
@@ -79,16 +317,111 @@ $env:VULKAN_SDK = $VulkanSdkDir
 $env:LEA_BUNDLE_VULKAN = "1"
 $env:FORCE_CMAKE = "1"
 $env:CMAKE_ARGS = "-DGGML_VULKAN=ON -DGGML_METAL=OFF"
+$env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+$env:CMAKE_GENERATOR_PLATFORM = "x64"
 
 try {
-    Write-Host "Installing project + building llama-cpp-python from source (Vulkan SDK: $VulkanSdkDir)..."
-    & $PythonBin -m pip install -U --no-cache-dir --no-binary llama-cpp-python ".[build]"
+    Write-Host "Installing hash-locked dependencies and building llama-cpp-python from source (Vulkan SDK: $VulkanSdkDir)..."
+    Invoke-Native "pip install locked release dependencies" {
+        & $PythonBin -m pip install --require-hashes --only-binary=:all: `
+            --no-cache-dir -r $ReleaseRequirements
+    }
+    $NativeTempState = Initialize-ShortNativeBuildTemp
+    try {
+        $LlamaSource = Join-Path $env:TEMP $LlamaPin.filename
+        if (-not (Test-Path $LlamaSource)) {
+            Invoke-WebRequest -Uri $LlamaPin.url -OutFile $LlamaSource
+        }
+        Invoke-Native "verify llama-cpp-python source digest" {
+            & $HostPython $IntegrityScript verify-file --path $LlamaSource --sha256 $LlamaPin.sha256
+        }
+        $LlamaWheelDir = Join-Path $env:TEMP "coreenrich-llama-wheel"
+        if (Test-Path $LlamaWheelDir) { Remove-Item -Recurse -Force $LlamaWheelDir }
+        New-Item -ItemType Directory -Force -Path $LlamaWheelDir | Out-Null
+        Invoke-Native "build pinned llama-cpp-python Vulkan wheel" {
+            & $PythonBin -m pip wheel --no-build-isolation --no-deps --no-cache-dir `
+                -w $LlamaWheelDir $LlamaSource
+        }
+        $LlamaWheel = Get-ChildItem -Path $LlamaWheelDir -Filter "llama_cpp_python-$($LlamaPin.version)-*.whl"
+        if ($null -eq $LlamaWheel -or @($LlamaWheel).Count -ne 1) {
+            Write-Error "Expected exactly one pinned llama-cpp-python wheel; found $(@($LlamaWheel).Count)."
+        }
+        Invoke-Native "install pinned llama-cpp-python wheel" {
+            & $PythonBin -m pip install --no-deps $LlamaWheel.FullName
+        }
+        Invoke-Native "verify llama-cpp-python version" {
+            & $PythonBin -c "import importlib.metadata as m; assert m.version('llama-cpp-python') == '$($LlamaPin.version)'"
+        }
+    }
+    finally {
+        Restore-ShortNativeBuildTemp $NativeTempState
+    }
+    Invoke-Native "pip install CoreEnrich without dependency resolution" {
+        & $PythonBin -m pip install --no-deps --no-build-isolation .
+    }
+    Invoke-Native "pip dependency check" {
+        & $PythonBin -m pip check
+    }
 
     $DistDir = Join-Path $RootDir "dist"
     if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
 
-    Write-Host "Running PyInstaller..."
-    & $PythonBin -m PyInstaller --noconfirm --clean $SpecPath
+    $OriginalPath = $env:PATH
+    $env:PATH = Get-IsolatedWindowsPath -Prepend @(
+        (Split-Path -Parent $PythonBin),
+        (Split-Path -Parent $HostPython)
+    )
+    $env:MPLBACKEND = "Agg"
+    Write-Host "Isolated PATH for PyInstaller (excludes Anaconda/conda Qt): $env:PATH"
+    try {
+        Invoke-Native "PyInstaller" { & $PythonBin -m PyInstaller --noconfirm --clean $SpecPath }
+    }
+    finally {
+        $env:PATH = $OriginalPath
+    }
+
+    $ExePath = Join-Path $DistDir "CoreEnrich\CoreEnrich.exe"
+    if (-not (Test-Path $ExePath)) {
+        Write-Error "PyInstaller did not produce $ExePath"
+    }
+    Invoke-Native "frozen llama and I/O smoke" {
+        & $PythonBin $IntegrityScript smoke-frozen --exe $ExePath
+    }
+    Invoke-Native "frozen GUI startup smoke" {
+        & $PythonBin $IntegrityScript smoke-frozen-gui --exe $ExePath
+    }
+    foreach ($DocName in @("readme.md", "INSTALL.md", "PRIVACY.md", "RELEASE.md", "THIRD-PARTY.md")) {
+        $DocPath = Join-Path $RepositoryRoot $DocName
+        if (-not (Test-Path $DocPath)) {
+            Write-Error "Required release documentation is missing: $DocPath"
+        }
+        Copy-Item -Force $DocPath (Join-Path $DistDir $DocName)
+    }
+    Copy-Item -Force $IntegrityScript (Join-Path $DistDir "verify_release.py")
+    Copy-Item -Force $PinsPath (Join-Path $DistDir "release_pins.json")
+    Copy-Item -Force $UvLock (Join-Path $DistDir "uv.lock")
+    Copy-Item -Force $RuntimeRequirements (Join-Path $DistDir "runtime-requirements.lock")
+
+    $FreezePath = Join-Path $DistDir "pip-freeze.txt"
+    Invoke-Native "write pip freeze provenance" {
+        & $PythonBin $IntegrityScript write-freeze --python $PythonBin --out $FreezePath
+    }
+    $SbomPath = Join-Path $DistDir "sbom.cdx.json"
+    Invoke-Native "write CycloneDX SBOM" {
+        & $PythonBin $IntegrityScript write-sbom --out $SbomPath `
+            --requirements $RuntimeRequirements --lock $UvLock
+    }
+    Invoke-Native "verify CycloneDX SBOM" {
+        & $PythonBin $IntegrityScript verify-sbom --sbom $SbomPath `
+            --lock $UvLock --requirements $RuntimeRequirements
+    }
+    $ManifestPath = Join-Path $DistDir "release-manifest.json"
+    Invoke-Native "write release manifest" {
+        & $PythonBin $IntegrityScript write-manifest --root $DistDir --out $ManifestPath
+    }
+    Invoke-Native "verify release manifest" {
+        & $PythonBin $IntegrityScript verify-manifest --root $DistDir --manifest $ManifestPath
+    }
 
     Write-Host "Windows release build complete. Output: $DistDir"
 }

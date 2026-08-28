@@ -1,7 +1,10 @@
 import argparse
 import json
+import os
 
 from coreenrich import lea_io, runtime
+from coreenrich.option_specs import HF_TOKEN_ENV, OPENAI_KEY_ENV
+from coreenrich.resource_limits import clear_run_budget
 
 
 def test_run_params_to_dict_omits_secrets():
@@ -45,17 +48,42 @@ def test_save_run_params_writes_json(tmp_path):
 
 
 def test_begin_run_workspace_creates_params_and_run_log(tmp_path, monkeypatch):
+    source = tmp_path / "study.zip"
+    source.write_bytes(b"input")
+
     def _fake_setup_output_directory(method, path):
         run_dir = tmp_path / "run"
         run_dir.mkdir(parents=True, exist_ok=True)
         return str(run_dir)
 
     monkeypatch.setattr(runtime, "setup_output_directory", _fake_setup_output_directory)
-    params = argparse.Namespace(method="lea", zip="/data/study.zip")
-    output_dir = runtime.begin_run_workspace("lea", "/data/study.zip", params)
+    params = argparse.Namespace(method="lea", zip=str(source))
+    output_dir = runtime.begin_run_workspace("lea", str(source), params)
+    try:
+        assert output_dir == str(tmp_path / "run")
+        assert params.output_dir == output_dir
+        assert (tmp_path / "run" / "params.json").is_file()
+        assert (tmp_path / "run" / lea_io.RUN_LOG_FILENAME).is_file()
+        assert not (tmp_path / "run" / "run-manifest.json").exists()
+        assert "run_budget" not in json.loads(
+            (tmp_path / "run" / "params.json").read_text(encoding="utf-8")
+        )
+    finally:
+        lea_io.clear_run_log()
+        clear_run_budget()
 
-    assert output_dir == str(tmp_path / "run")
-    assert params.output_dir == output_dir
-    assert (tmp_path / "run" / "params.json").is_file()
-    assert (tmp_path / "run" / lea_io.RUN_LOG_FILENAME).is_file()
-    lea_io.clear_run_log()
+
+def test_resolve_runtime_secrets_from_env(monkeypatch):
+    monkeypatch.setenv(OPENAI_KEY_ENV, "sk-from-env")
+    monkeypatch.setenv(HF_TOKEN_ENV, "hf-from-env")
+    params = argparse.Namespace(key="", hf_token="")
+    runtime.resolve_runtime_secrets(params)
+    assert params.key == "sk-from-env"
+    assert params.hf_token == "hf-from-env"
+
+
+def test_resolve_runtime_secrets_cli_wins(monkeypatch):
+    monkeypatch.setenv(OPENAI_KEY_ENV, "sk-from-env")
+    params = argparse.Namespace(key="sk-cli", hf_token="")
+    runtime.resolve_runtime_secrets(params)
+    assert params.key == "sk-cli"

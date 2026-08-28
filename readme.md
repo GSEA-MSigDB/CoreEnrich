@@ -1,3 +1,145 @@
-# MSigDB CoreEnrich v0.1
+# MSigDB CoreEnrich
 
-Perform A.I.-assisted analysis of GSEA Results using leading-edge subset selection for core driver gene mechanisms.
+CoreEnrich leverages the annotation and data summarization capabilities of
+Large Language Models (LLMs) to provide a systematic interpretation of the 
+leading-edge genes from a GSEA results report.
+
+CoreEnrich reads a GSEA result, extracts the leading-edge genes as selected by
+the user-defined statistical parameters, clusters those genes, optionally looks 
+up detailed functional descriptions, and asks a language model to interpret the
+clusters in a multi-step gene extraction, annotation, summarization, and reporting 
+process. You can provide GMT file or a pasted gene list to a simplified 
+"annotation-only" workflow.
+
+Download the signed app for Windows or macOS from the GitHub releases page.
+See [INSTALL.md](INSTALL.md).
+
+## Quick start
+
+1. Open the **CoreEnrich** tab.
+2. **Browse…** for your GSEA `.zip`or results folder.
+3. Check the filter preview line for the number of sets that pass thresholds for inclusion
+  and tune the NES, p-value, or FDR parameters as needed.
+4. Pick a **Model** from the availble options that will be used to perform model inference.
+  Enter an **OpenAI API key** only if you chose a `gpt-…` model. CoreEnrich is designed
+  primarily to function with local models and OpenAI api queries are not fully validated.
+5. Click **Run LEA**. The report opens in the **Results** viewer when the run finishes.
+
+
+## Menus and panels
+
+| Item | What it does |
+|---|---|---|
+| **Live run output** | Show or hide the panel where model text streams during a run |
+| **Backend log** | Show or hide diagnostics, downloads, and errors |
+| **Model Manager** | Download, remove, or import local GGUF models |
+| **Help** | CoreEnrich Version and contact link |
+| **Live run output** | The model’s analysis narrative as it is generated. |
+| **Backend log** | Additional diagnostic messages and runtime details primarily used for application debugging |
+
+Only one analysis can be run at a time.
+
+Run outputs, reports, and settings are stored under `~/.coreenrich` under your system user profile.
+
+### Input files
+
+**GSEA results** — a GSEA output `.zip` or an extracted folder containing
+`results.edb` and its paired gene `.rnk` file. After you pick a valid GSEA 
+result, the preview line below the filters shows how many gene sets pass for
+positive NES (+) and negative NES (−) separately.
+
+### Analysis settings
+
+| Option | Default | What it does |
+|---|---|---|
+| **Gene info** | `full` | `full` — gene names and summaries from MyGene.info. `short` — names only. `none` — symbols only; nothing sent to MyGene.info. |
+| **Organism** | `auto` | Species for annotation. `auto` infers human or mouse from ID namespaces or symbol case; It is recommended to set this to the species version of the MSigDB files used in the GSEA run rather than the species of the input dataset. HumanNet clustering applies only to human-namespace results. |
+| **NES filter** | `percentile` | `percentile` — keep the strongest sets by rank within each sign. `value` — keep sets whose \|NES\| meets a fixed cutoff. |
+| **NES top percent** | 15 | Used when NES filter is `percentile`. Top 15% of positive sets and top 15% of negative sets, independently. |
+| **NES threshold** | 0.5 | Used when NES filter is `value`. Absolute NES cutoff for both signs. |
+| **P-value threshold** | 0.05 | Nominal p-value; always applied on top of the NES filter. |
+| **FDR threshold** | 0.25 | FDR cutoff; always applied on top of the NES filter. |
+| **Max clusters** | 100 | Upper limit on clusters to build (hard maximum 200). Lower this if runs are slow or noisy. |
+| **Clustering method** | `jaccard` | `jaccard` — overlap of leading-edge genes. `kmeans` — text features from gene descriptions. `network` — HumanNet communities (human only). |
+| **LEA core** | `intersection` | For Jaccard clustering only: define cluster cores as the `intersection` or `union` of leading-edge genes in a set. |
+
+Hover any control for the same text in a tooltip.
+
+### Model and runtime
+
+| Option | What it does |
+|---|---|
+| **Model** | Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI models (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`) need an API key and send prompts to OpenAI. |
+| **OpenAI API key** | Required for hosted models. Optional otherwise. |
+| **Hugging Face token** | Optional; helps with gated or rate-limited model downloads. |
+| **Remember API keys/tokens** | Off by default. When on, Windows stores credentials with DPAPI; macOS uses Keychain. |
+| **Clear saved keys/tokens** | Removes stored credentials and the “remember” preference. |
+
+The first use of a local model downloads its GGUF from Hugging Face (often
+several gigabytes). The **Model Manager** can be used to download and save models prior to analysis runtime.
+
+### Advanced (CoreEnrich)
+
+| Option | Default | What it does |
+|---|---|---|
+| **Run self-assessment** | off | After the main analysis, ask the model to critique its own answer. |
+| **Save model to cache** | on | Keep a model file after a run that had to download it. |
+| **Random seed** | 42 | Fixes clustering and sampling for repeatability. |
+| **Temperature** | 0.01 | Model randomness (0 = most deterministic). |
+| **Positive phenotype** | empty | Optional label for the postivie phenotype that will be used to provide additional context to the model during the summary construction (e.g. your treatment name). |
+| **Negative phenotype** | empty | Optional contrast label for the negtive phenotype, used the same as the positive phenotype label. |
+
+## Annotate tab
+
+Interpret a GMT file or a pasted gene list — not a full GSEA leading-edge run.
+
+### Input set
+
+| Option | What it does |
+|---|---|
+| **GMT file** | One or more gene sets in standard GMT format. If set, pasted genes are ignored. |
+| **Genes** | Paste symbols separated by commas, spaces, tabs, or new lines. |
+| **Gene set name** | Output name for pasted genes; default `input_genes`. |
+
+### Model and runtime
+
+Same **Model**, credentials, **Gene info**, and **Organism** fields as on the
+CoreEnrich tab.
+
+### Advanced (Annotate)
+
+Same as CoreEnrich **Advanced**, except there are no phenotype fields.
+
+Click **Annotate set**. Each gene set in a GMT produces its own report tab.
+
+## Results tab
+
+Completed runs open here automatically. To load an older report:
+
+1. Set **Results file** to a `.html` or `.json` under `~/.coreenrich`.
+2. Click **Load results**.
+
+Each report opens in its own closable tab. **Font size** − / + adjusts zoom
+(50–200%).
+
+## Model Manager
+
+**Model Manager → Manage Cached Models…** opens a dialog where you can:
+
+- **Download Model** — fetch the selected catalog model into
+  `~/.coreenrich/model_cache`
+- Remove a cached copy from disk
+- **Import Hugging Face Model…** — add a custom GGUF by repo id and filename
+- **Remove Custom** — delete an imported catalog entry
+- **Refresh** — reload the model list
+
+API fields in this dialog are the same ones on the analysis tabs.
+
+## What leaves the computer
+
+Gene identifiers go to MyGene.info when Gene info is `full` or `short`.
+Analysis prompts go to OpenAI only with a hosted model. Hugging Face and
+HumanNet may be contacted for model or network files; those requests do not
+include your gene lists. See [PRIVACY.md](PRIVACY.md).
+
+Third-party licenses for bundled libraries are in [THIRD-PARTY.md](THIRD-PARTY.md).

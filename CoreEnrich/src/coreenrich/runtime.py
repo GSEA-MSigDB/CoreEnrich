@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import time
+import traceback
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 
 
@@ -17,6 +19,7 @@ from coreenrich.gguf_utils import (
     _normalize_gguf_path,
     _path_is_regular_file,
     ensure_model_available,
+    find_cached_gguf_for_repo,
     get_hf_token,
     remove_cached_model_artifacts,
 )
@@ -24,7 +27,9 @@ from coreenrich.gguf_utils import (
 from coreenrich.lea_io import (
     begin_run_log,
     diag,
+    ensure_stdio_streams,
     log_timestamp,
+    safe_output_stem,
     str_to_bool,
     transcript,
 )
@@ -35,8 +40,10 @@ from coreenrich.llama_policy import (
 import coreenrich.option_specs as option_specs
 # Helpers to compute/cache llama.cpp fit parameters when needed
 from coreenrich.llama_fit import (
+    apply_manual_fit_overrides,
     compute_and_log_fit_for_model,
     get_cached_fit_for_model,
+    iter_load_candidates,
     select_fallback_candidate,
     TemporaryNctxError,
 )
@@ -44,6 +51,9 @@ from coreenrich.llama_fit import (
 # Directly use llama-cpp-python at initialization time instead of local wrappers.
 from coreenrich.model_catalog import LLAMACPP_MODELS
 from coreenrich.model_catalog import (
+    get_downloaded_model_record,
+    is_local_catalog_model,
+    is_openai_model_name,
     resolve_model_name as resolve_model_name_from_catalog,
 )
 from coreenrich.promptTemplates import (
@@ -56,16 +66,182 @@ from coreenrich.promptTemplates import (
     generate_lera_cluster_prompt,
     generate_overall_themes_prompt,
     generate_self_assessment_prompt,
+    partition_lera_theme_summaries,
     self_assess_system_prompt,
     summary_system_prompt,
     system_prompt,
     themes_system_prompt,
 )
-from coreenrich.response_utils import extract_response_text, process_model_response
+from coreenrich.response_utils import (
+    extract_finish_reason,
+    extract_refusal,
+    extract_response_text,
+    extract_usage,
+    is_length_truncated,
+    is_successful_completion,
+    process_model_response,
+)
 from coreenrich.reportFormat import generate_report
+from coreenrich.resource_limits import (
+    CANCEL_REQUEST_FILENAME,
+    ResourceLimitError,
+    attach_run_budget,
+    check_run_budget,
+    clamp_cluster_max,
+    clear_run_budget,
+    consume_llm_call,
+    ensure_llm_token_capacity,
+    record_llm_usage,
+)
+from coreenrich.run_provenance import build_run_provenance, file_sha256
+from coreenrich.lea_paths import atomic_write_json, atomic_write_text
+from coreenrich.workflow import (
+    ExternalServiceError,
+    InputValidationError,
+    ModelSetupError,
+    OutputWriteError,
+    PARTIAL_EXIT_CODE,
+    ResourceWorkflowError,
+    WorkflowError,
+    analysis_run_status,
+    preflight_method_inputs,
+    required_data_transmission_services,
+    require_nonempty_mapping,
+    validate_run_inputs,
+    workflow_control_marker,
+    workflow_error_marker,
+)
+from coreenrich.token_utils import (
+    PROMPT_NCTX_MARGIN,
+    PROMPT_NCTX_OUTPUT_RESERVE,
+    InsufficientContextError,
+    count_chat_prompt_tokens,
+    count_tokens_with_model,
+    output_token_budget,
+    required_nctx_for_prompt_tokens,
+)
+
+
+class WorkflowArgumentParser(argparse.ArgumentParser):
+    """Route CLI usage errors through the typed workflow error contract."""
+
+    def error(self, message: str) -> None:
+        raise InputValidationError(f"Invalid command line: {message}")
 
 _LAST_RUN_SAVE_MODEL_TO_CACHE = True
 _LAST_RUN_MODEL = ""
+_LAST_RUN_DOWNLOADED_MODEL = False
+
+
+def close_llama_instance(llm) -> None:
+    """Best-effort close of a llama.cpp instance."""
+    if llm is None:
+        return
+    try:
+        close = getattr(llm, "close", None)
+        if callable(close):
+            close()
+            return
+    except Exception:
+        pass
+    try:
+        if hasattr(llm, "__del__"):
+            llm.__del__()
+    except Exception:
+        pass
+
+
+def construct_llama(model_path: str, plan: dict, llama_cls=None):
+    """Construct a llama.cpp context for ``plan``. Raises on failure."""
+    if llama_cls is None:
+        from llama_cpp import Llama as llama_cls
+    kwargs = {}
+    if plan.get("n_ctx") is not None:
+        kwargs["n_ctx"] = int(plan["n_ctx"])
+    if plan.get("n_gpu_layers") is not None:
+        kwargs["n_gpu_layers"] = int(plan["n_gpu_layers"])
+    if plan.get("n_batch") is not None:
+        kwargs["n_batch"] = int(plan["n_batch"])
+    if plan.get("fit"):
+        kwargs["fit"] = True
+        kwargs.setdefault("n_ctx", 0)
+    try:
+        return llama_cls(model_path=model_path, verbose=False, **kwargs)
+    except TypeError:
+        sanitized = {
+            k: v
+            for k, v in kwargs.items()
+            if k in ("n_ctx", "n_gpu_layers", "n_batch", "fit", "verbose")
+        }
+        return llama_cls(model_path=model_path, **sanitized)
+
+
+def try_construct_llama_plans(
+    model_path: str,
+    fit: dict | None,
+    llama_cls=None,
+    model_compute: str | None = None,
+):
+    """Allocate a real context for the first viable candidate plan.
+
+    Returns ``(instance, plan)``. Failed constructor attempts leave no live
+    instance; the previous plan is not half-applied.
+    """
+    last_exc: Exception | None = None
+    for plan in iter_load_candidates(fit, model_compute=model_compute):
+        diag(f"Trying llama.cpp plan: {plan}")
+        try:
+            instance = construct_llama(model_path, plan, llama_cls=llama_cls)
+            return instance, plan
+        except Exception as exc:
+            last_exc = exc
+            diag(f"llama.cpp constructor failed for {plan}: {exc}")
+    if last_exc is not None:
+        raise RuntimeError(
+            f"Failed to construct llama.cpp model after trying fit candidates: {last_exc}"
+        ) from last_exc
+    raise RuntimeError("Failed to construct llama.cpp model: no fit candidates.")
+
+
+def swap_llama_transactional(old_llm, model_path: str, plan: dict, llama_cls=None):
+    """Build a new instance first; only then close ``old_llm``.
+
+    Returns ``(new_llm, True)`` on success. On failure returns ``(old_llm, False)``.
+    """
+    try:
+        new_llm = construct_llama(model_path, plan, llama_cls=llama_cls)
+    except Exception as exc:
+        diag(f"Failed to construct replacement llama.cpp instance: {exc}")
+        return old_llm, False
+    close_llama_instance(old_llm)
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:
+        pass
+    return new_llm, True
+
+
+def current_nctx(client) -> int:
+    nctx_fn = getattr(client, "n_ctx", None)
+    if callable(nctx_fn):
+        try:
+            return int(nctx_fn())
+        except Exception:
+            pass
+    inner = getattr(client, "_llm", None)
+    nctx_fn = getattr(inner, "n_ctx", None) if inner is not None else None
+    if callable(nctx_fn):
+        try:
+            return int(nctx_fn())
+        except Exception:
+            pass
+    fit = getattr(client, "_current_fit", None) or {}
+    try:
+        return int(fit.get("n_ctx") or 0)
+    except Exception:
+        return 0
 
 
 def initialize_client(
@@ -73,6 +249,9 @@ def initialize_client(
     api_key: str = "",
     pre_downloaded_model_path: str | None = None,
     fit_params: dict | None = None,
+    n_ctx_override: int | None = None,
+    n_gpu_layers_override: int | None = None,
+    model_compute: str | None = None,
 ) -> tuple:
     """
     Initialize the client based on the model type.
@@ -85,6 +264,10 @@ def initialize_client(
         tuple: A tuple containing (client, is_llamacpp, model_name).
     """
     model = resolve_model_name_from_catalog(model)
+    if not is_local_catalog_model(model) and not is_openai_model_name(model):
+        raise ValueError(
+            f"Unknown model {model!r}. Choose a catalog local model or an OpenAI model."
+        )
 
 
     class _LlamaProxy:
@@ -95,61 +278,65 @@ def initialize_client(
         keeping a stable object reference for callers.
         """
 
-        def __init__(self, model_path: str, llm, repo_id: str | None = None, current_fit: dict | None = None):
+        def __init__(
+            self,
+            model_path: str,
+            llm,
+            repo_id: str | None = None,
+            current_fit: dict | None = None,
+            chat_template_kwargs: dict | None = None,
+        ):
             self._llm = llm
             self.model_path = model_path
             self.repo_id = repo_id
             self._current_fit = current_fit or {}
+            self.chat_template_kwargs = dict(chat_template_kwargs or {})
 
         def recreate(self, n_gpu_layers: int | None = None, n_ctx: int | None = None, n_batch: int | None = None) -> bool:
             """Attempt to recreate the underlying `Llama` instance with new fit kwargs.
 
-            Returns True on success, False otherwise.
+            Constructs the replacement first so a failed attempt leaves the
+            current instance usable. Returns True on success, False otherwise.
             """
-            try:
-                from llama_cpp import Llama
-
-                kwargs = {}
-                if n_ctx is not None:
-                    kwargs["n_ctx"] = int(n_ctx)
-                if n_gpu_layers is not None:
-                    kwargs["n_gpu_layers"] = int(n_gpu_layers)
-                if n_batch is not None:
-                    kwargs["n_batch"] = int(n_batch)
-
-                diag(f"Recreating Llama backend: {kwargs}")
-                old_llm = self._llm
-                self._llm = None
-                try:
-                    close = getattr(old_llm, "close", None)
-                    if callable(close):
-                        close()
-                except Exception:
-                    pass
-                try:
-                    if old_llm is not None and hasattr(old_llm, "__del__"):
-                        old_llm.__del__()
-                except Exception:
-                    pass
-                del old_llm
-                import gc
-                gc.collect()
-
-                try:
-                    new_llm = Llama(model_path=self.model_path, **kwargs)
-                except TypeError:
-                    sanitized = {k: v for k, v in kwargs.items() if k in ("n_ctx", "n_gpu_layers", "n_batch")}
-                    new_llm = Llama(model_path=self.model_path, **sanitized)
-
-                self._llm = new_llm
-                self._current_fit = {"n_ctx": kwargs.get("n_ctx"), "n_gpu_layers": kwargs.get("n_gpu_layers"), "n_batch": kwargs.get("n_batch")}
-                return True
-            except Exception as e:
-                diag(f"Failed to recreate Llama backend: {e}")
+            plan = dict(self._current_fit or {})
+            if n_ctx is not None:
+                plan["n_ctx"] = int(n_ctx)
+            if n_gpu_layers is not None:
+                plan["n_gpu_layers"] = int(n_gpu_layers)
+            if n_batch is not None:
+                plan["n_batch"] = int(n_batch)
+            plan.pop("fit", None)
+            diag(f"Recreating Llama backend: {plan}")
+            new_llm, ok = swap_llama_transactional(
+                self._llm, self.model_path, plan
+            )
+            if not ok:
                 return False
+            self._llm = new_llm
+            self._current_fit = {
+                "n_ctx": plan.get("n_ctx"),
+                "n_gpu_layers": plan.get("n_gpu_layers"),
+                "n_batch": plan.get("n_batch"),
+            }
+            return True
 
         def create_chat_completion(self, *args, **kwargs):
             return self._llm.create_chat_completion(*args, **kwargs)
+
+        def tokenize(self, *args, **kwargs):
+            return self._llm.tokenize(*args, **kwargs)
+
+        def n_ctx(self):
+            inner = getattr(self._llm, "n_ctx", None)
+            if callable(inner):
+                try:
+                    return int(inner())
+                except Exception:
+                    pass
+            try:
+                return int((self._current_fit or {}).get("n_ctx") or 0)
+            except Exception:
+                return 0
 
         def __getattr__(self, name):
             return getattr(self._llm, name)
@@ -164,19 +351,18 @@ def initialize_client(
             model_path = _normalize_gguf_path(pre_downloaded_model_path)
             diag(f"Found model in cache: {model_path}")
         else:
-            candidate = str(Path(_model_cache_dir()) / filename) if filename else None
-            if candidate and _path_is_regular_file(candidate):
-                model_path = _normalize_gguf_path(candidate)
+            model_path = find_cached_gguf_for_repo(
+                repo_id, filename, cache_dir=_model_cache_dir()
+            ) if repo_id and filename else None
+            if model_path:
                 diag(f"Using cached GGUF: {model_path}")
             else:
-                diag(f"GGUF not found in cache: {candidate}")
-                raise FileNotFoundError(f"GGUF missing: expected at {candidate}. Callers must download the model first.")
+                raise FileNotFoundError(
+                    f"GGUF missing for {repo_id}/{filename}. Callers must download the model first."
+                )
 
         if not _path_is_regular_file(model_path):
             raise FileNotFoundError(f"GGUF missing after download: {model_path}")
-
-
-        from llama_cpp import Llama
 
         if fit_params is None and repo_id:
             try:
@@ -196,57 +382,43 @@ def initialize_client(
             except Exception as _e:
                 diag(f"Error loading/creating fit for {repo_id}: {_e}")
 
-        if fit_params is not None:
-            kwargs = {}
-
-            def _first_present(d: dict, keys: tuple):
-                for k in keys:
-                    if k in d and d[k] is not None:
-                        return d[k]
-                return None
-
-            n_ctx_val = _first_present(fit_params, ("n_ctx", "n_ctx_train"))
-            if n_ctx_val is not None:
-                try:
-                    kwargs["n_ctx"] = int(n_ctx_val)
-                except Exception:
-                    diag(f"Invalid cached n_ctx: {n_ctx_val}")
-
-            n_gpu_val = _first_present(fit_params, ("n_gpu_layers", "ngl", "n_gpu"))
-            if n_gpu_val is not None:
-                try:
-                    kwargs["n_gpu_layers"] = int(n_gpu_val)
-                except Exception:
-                    diag(f"Invalid cached n_gpu_layers: {n_gpu_val}")
-
-            n_batch_val = _first_present(fit_params, ("n_batch",))
-            if n_batch_val is not None:
-                try:
-                    kwargs["n_batch"] = int(n_batch_val)
-                except Exception:
-                    diag(f"Invalid cached n_batch: {n_batch_val}")
-
-            diag(f"Instantiating Llama with cached fit: {kwargs}")
-            try:
-                llm = Llama(model_path=model_path, **kwargs)
-            except TypeError as e:
-                diag(f"Llama rejected kwargs {kwargs}: {e}; trying sanitized fallback.")
-                sanitized = {k: v for k, v in kwargs.items() if k in ("n_ctx", "n_gpu_layers", "n_batch")}
-                try:
-                    llm = Llama(model_path=model_path, **sanitized)
-                except Exception as e2:
-                    diag(f"Fallback failed: {e2}; trying autofit.")
-                    llm = Llama(model_path=model_path, n_ctx=0, fit=True)
-        else:
-            diag(f"Instantiating Llama (autofit): {model_path}")
-            llm = Llama(model_path=model_path, n_ctx=0, fit=True)
+        fit_params = apply_manual_fit_overrides(
+            fit_params,
+            n_ctx=n_ctx_override,
+            n_gpu_layers=n_gpu_layers_override,
+            model_compute=model_compute,
+        )
 
         try:
-            proxy = _LlamaProxy(model_path, llm, repo_id=repo_id, current_fit=kwargs if 'kwargs' in locals() else None)
+            llm, plan = try_construct_llama_plans(
+                model_path, fit_params, model_compute=model_compute
+            )
+        except TemporaryNctxError as exc:
+            raise ModelSetupError(str(exc)) from exc
+        current_fit = {
+            "n_ctx": plan.get("n_ctx"),
+            "n_gpu_layers": plan.get("n_gpu_layers"),
+            "n_batch": plan.get("n_batch"),
+        }
+        chat_template_kwargs = model_config.get("chat_template_kwargs")
+        if not isinstance(chat_template_kwargs, dict):
+            chat_template_kwargs = {}
+        try:
+            proxy = _LlamaProxy(
+                model_path,
+                llm,
+                repo_id=repo_id,
+                current_fit=current_fit,
+                chat_template_kwargs=chat_template_kwargs,
+            )
             return proxy, True, model
         except Exception:
             try:
                 setattr(llm, "model_path", model_path)
+            except Exception:
+                pass
+            try:
+                setattr(llm, "chat_template_kwargs", chat_template_kwargs)
             except Exception:
                 pass
             return llm, True, model
@@ -304,6 +476,24 @@ def _ensure_clean_llama_client(client):
         pass
 
 
+def _llamacpp_nonstreaming_completion(client, gen_kwargs: dict):
+    """Call llama.cpp once, dropping optional template kwargs if unsupported."""
+    kwargs = {key: value for key, value in gen_kwargs.items() if value is not None}
+    try:
+        consume_llm_call()
+        return client.create_chat_completion(**kwargs)
+    except TypeError:
+        if "chat_template_kwargs" not in kwargs:
+            raise
+        kwargs.pop("chat_template_kwargs", None)
+        diag(
+            "llama.cpp binding does not accept chat_template_kwargs; "
+            "using the model's default chat template behavior."
+        )
+        consume_llm_call()
+        return client.create_chat_completion(**kwargs)
+
+
 def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_to_transcript: bool = True) -> dict:
     """Call `create_chat_completion` on a llama.cpp client with
     streaming support.
@@ -325,14 +515,11 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
         kwargs["stream"] = True
 
     try:
+        consume_llm_call()
         stream_or_resp = client.create_chat_completion(**kwargs)
     except TypeError:
         # Binding rejected 'stream' kwarg; try non-streaming call.
-        try:
-            resp = client.create_chat_completion(**{k: v for k, v in gen_kwargs.items() if v is not None})
-            return resp
-        except Exception:
-            raise
+        return _llamacpp_nonstreaming_completion(client, gen_kwargs)
 
     # If the binding returned an immediate dict (non-streaming), return it.
     if isinstance(stream_or_resp, dict):
@@ -340,11 +527,17 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
 
     # Otherwise treat it as an iterator of chunks.
     parts: list[str] = []
+    finish_reason = ""
+    stream_usage: dict = {}
     try:
         for chunk in stream_or_resp:
+            check_run_budget()
             chunk_text = ""
             try:
                 if isinstance(chunk, dict):
+                    chunk_usage = extract_usage(chunk)
+                    if chunk_usage:
+                        stream_usage = chunk_usage
                     choices = chunk.get("choices") or []
                     if choices:
                         c0 = choices[0]
@@ -354,6 +547,10 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
                             d = delta.get("content") or delta.get("text")
                             if d:
                                 chunk_text = str(d)
+                        if isinstance(c0, dict):
+                            fr = c0.get("finish_reason")
+                            if fr:
+                                finish_reason = str(fr)
                         if not chunk_text:
                             message = c0.get("message") if isinstance(c0, dict) else None
                             if isinstance(message, dict):
@@ -365,6 +562,9 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
                         t = chunk.get("text") if isinstance(chunk, dict) else None
                         if t:
                             chunk_text = str(t)
+                    top_fr = chunk.get("finish_reason") if isinstance(chunk, dict) else None
+                    if top_fr:
+                        finish_reason = str(top_fr)
                 else:
                     chunk_text = str(chunk)
             except Exception:
@@ -383,17 +583,29 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
                 transcript("", flush=True)
             except Exception:
                 pass
+    except ResourceLimitError:
+        raise
     except Exception as e:
         diag(f"Stream iteration failed: {e}; attempting non-streaming fallback.")
         try:
-            resp = client.create_chat_completion(**{k: v for k, v in gen_kwargs.items() if v is not None})
-            return resp
+            return _llamacpp_nonstreaming_completion(client, gen_kwargs)
         except Exception as e2:
             diag(f"Non-streaming fallback also failed: {e2}")
             raise
 
     full_text = "".join(parts)
-    return {"choices": [{"message": {"content": full_text}}]}
+    reason = finish_reason
+    if not full_text and not reason:
+        reason = "empty"
+    result = {
+        "choices": [{
+            "message": {"content": full_text},
+            "finish_reason": reason,
+        }]
+    }
+    if stream_usage:
+        result["usage"] = stream_usage
+    return result
 
 
 def generate_chat_response(
@@ -431,12 +643,57 @@ def generate_chat_response(
     messages = _build_messages(system_prompt, user_prompt)
 
     common_kwargs = {"messages": messages, "temperature": bounded_temp, "seed": seed}
+    chat_template_kwargs = getattr(client, "chat_template_kwargs", None)
+    if not isinstance(chat_template_kwargs, dict):
+        chat_template_kwargs = {}
+    prompt_tokens = count_chat_prompt_tokens(
+        system_prompt,
+        user_prompt,
+        client=client if is_llamacpp else None,
+        model=model,
+        chat_template_kwargs=chat_template_kwargs,
+    )
+
+    def _finalize_response(response):
+        usage = extract_usage(response)
+        if not usage:
+            raw_text = extract_response_text(response, is_llamacpp)
+            completion_tokens = count_tokens_with_model(
+                raw_text,
+                client=client if is_llamacpp else None,
+                model=model,
+            )
+            usage = {
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": int(completion_tokens),
+                "total_tokens": int(prompt_tokens + completion_tokens),
+            }
+            if isinstance(response, dict):
+                response["usage"] = dict(usage)
+        record_llm_usage(usage)
+        return response
 
     try:
         if is_llamacpp:
             # Ensure a clean llama.cpp context before each prompt to avoid
             # stale KV cache / prefix-match fallback behaviour.
             _ensure_clean_llama_client(client)
+            repo_id = getattr(client, "repo_id", None)
+            _ensure_nctx_for_required(
+                client, repo_id, required_nctx_for_prompt_tokens(prompt_tokens)
+            )
+            n_ctx = current_nctx(client)
+            try:
+                if n_ctx > 0:
+                    max_tokens = output_token_budget(n_ctx, prompt_tokens)
+                else:
+                    max_tokens = PROMPT_NCTX_OUTPUT_RESERVE
+            except InsufficientContextError as exc:
+                raise ModelSetupError(str(exc)) from exc
+            common_kwargs["max_tokens"] = max_tokens
+            if chat_template_kwargs:
+                common_kwargs["chat_template_kwargs"] = chat_template_kwargs
+            ensure_llm_token_capacity(prompt_tokens + int(max_tokens))
 
             # Prefer a streaming call (if supported) to allow live run output
             # to be populated as tokens arrive. We aggregate the streamed
@@ -444,32 +701,52 @@ def generate_chat_response(
             # the non-streaming binding so downstream code is unchanged.
             gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
             try:
-                return _llamacpp_create_chat_completion_streaming(client, gen_kwargs, stream_to_transcript=True)
+                response = _llamacpp_create_chat_completion_streaming(
+                    client, gen_kwargs, stream_to_transcript=True
+                )
+                return _finalize_response(response)
+            except ResourceLimitError:
+                raise
             except Exception as e:
                 diag(f"Streaming failed: {e}; falling back to non-streaming.")
-                return client.create_chat_completion(**gen_kwargs)
+                return _finalize_response(
+                    _llamacpp_nonstreaming_completion(client, gen_kwargs)
+                )
         model_name = model
-        return client.chat.completions.create(
-            model=model_name,
-            seed=seed,
-            temperature=bounded_temp,
-            response_format={"type": "text"},
-            messages=messages,
+        ensure_llm_token_capacity(prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE)
+        consume_llm_call()
+        return _finalize_response(
+            client.chat.completions.create(
+                model=model_name,
+                seed=seed,
+                temperature=bounded_temp,
+                response_format={"type": "text"},
+                messages=messages,
+                max_completion_tokens=PROMPT_NCTX_OUTPUT_RESERVE,
+            )
         )
+    except ResourceLimitError:
+        raise
     except Exception as exc:
         diag(f"Model generation failed: {exc}")
         if is_llamacpp:
             diag("llama.cpp runtime error.")
             try:
-                resp = _attempt_stepdown_and_retry_llama(client, model, common_kwargs, exc)
+                resp = _attempt_stepdown_and_retry_llama(
+                    client, model, common_kwargs, exc, prompt_tokens=prompt_tokens
+                )
                 if resp is not None:
-                    return resp
+                    return _finalize_response(resp)
+            except ResourceLimitError:
+                raise
             except Exception as _e:
                 diag(f"Step-down retry failed: {_e}")
         raise
 
 
-def _attempt_stepdown_and_retry_llama(client, model: str, common_kwargs: dict, exc: Exception):
+def _attempt_stepdown_and_retry_llama(
+    client, model: str, common_kwargs: dict, exc: Exception, prompt_tokens: int = 0
+):
     """On runtime error (OOM or similar), attempt fallback fits from the
     cached `candidates` list by stepping down in `n_gpu_layers` and retrying.
     """
@@ -550,6 +827,10 @@ def _attempt_stepdown_and_retry_llama(client, model: str, common_kwargs: dict, e
 
             try:
                 gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
+                if prompt_tokens and cand_nctx > 0:
+                    gen_kwargs["max_tokens"] = output_token_budget(
+                        cand_nctx, prompt_tokens
+                    )
                 if not use_temp:
                     resp = _llamacpp_create_chat_completion_streaming(client, gen_kwargs, stream_to_transcript=True)
                 else:
@@ -570,6 +851,8 @@ def _attempt_stepdown_and_retry_llama(client, model: str, common_kwargs: dict, e
 
                 diag(f"Fallback succeeded: layers={cand_layers}, n_ctx={cand_nctx}")
                 return resp
+            except ResourceLimitError:
+                raise
             except Exception as e2:
                 diag(f"Fallback failed: {e2}; trying next candidate.")
                 try:
@@ -580,6 +863,8 @@ def _attempt_stepdown_and_retry_llama(client, model: str, common_kwargs: dict, e
 
         diag("Exhausted fallback candidates.")
         return None
+    except ResourceLimitError:
+        raise
     except Exception as e:
         diag(f"Step-down exception: {e}")
         return None
@@ -599,19 +884,70 @@ def _query_and_process(
 
     Returns: processed_content (dict) and raw_response_text (str)
     """
-    raw_response_obj = generate_chat_response(
-        client=client,
-        model=exact_model if is_llamacpp else model,
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        seed=seed,
-        temp=temp,
-        is_llamacpp=is_llamacpp,
-    )
+    try:
+        raw_response_obj = generate_chat_response(
+            client=client,
+            model=exact_model if is_llamacpp else model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            seed=seed,
+            temp=temp,
+            is_llamacpp=is_llamacpp,
+        )
+    except (WorkflowError, ResourceLimitError):
+        raise
+    except Exception as exc:
+        if is_llamacpp:
+            raise ModelSetupError(
+                "Local model generation failed after configured retries; "
+                "review run.log for native runtime diagnostics."
+            ) from exc
+        raise ExternalServiceError(
+            "Hosted model generation failed; verify network access, API "
+            "credentials, model availability, and service status."
+        ) from exc
 
     raw_response_text = extract_response_text(raw_response_obj, is_llamacpp)
     processed_content = process_model_response(raw_response_text)
+    finish_reason = extract_finish_reason(raw_response_obj)
+    refusal = extract_refusal(raw_response_obj)
+    usage = extract_usage(raw_response_obj)
+    processed_content["finish_reason"] = finish_reason or "missing"
+    if refusal:
+        processed_content["refusal"] = refusal
+    if usage:
+        processed_content["usage"] = usage
+    truncated = is_length_truncated(raw_response_obj)
+    empty = not processed_content.get("response")
+    successful = is_successful_completion(raw_response_obj)
+    if not successful or empty:
+        processed_content["incomplete"] = True
+        if refusal:
+            diag("Model explicitly refused the request; marking the result incomplete.")
+        elif truncated:
+            diag(
+                "Generation stopped because the output token budget was exhausted "
+                f"(finish_reason={extract_finish_reason(raw_response_obj)!r})."
+            )
+        elif empty:
+            diag("Model returned an empty response; marking the result incomplete.")
+        else:
+            diag(
+                "Model response did not report an explicit successful termination; "
+                f"marking it incomplete (finish_reason={finish_reason or 'missing'!r})."
+            )
     return processed_content, raw_response_text
+
+
+def _copy_response_metadata(
+    target: dict, processed: dict, *, prefix: str = ""
+) -> None:
+    finish_reason = processed.get("finish_reason")
+    usage = processed.get("usage")
+    if finish_reason:
+        target[f"{prefix}finish_reason"] = finish_reason
+    if isinstance(usage, dict) and usage:
+        target[f"{prefix}usage"] = dict(usage)
 
 
 def _prompt_to_text_and_meta(prompt_obj):
@@ -661,13 +997,29 @@ def _normalize_prompt_meta(meta: dict | None) -> dict:
     return nm
 
 
-def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs, margin: int = 64) -> bool:
-    """Temporarily recreate `client` to accommodate prompts' token needs.
+def _required_nctx_from_prompt_obj(client, prompt_obj) -> int:
+    text, meta = _prompt_to_text_and_meta(prompt_obj)
+    system = ""
+    if isinstance(meta, dict):
+        system = meta.get("system_prompt") or ""
+    tokens = count_chat_prompt_tokens(
+        system,
+        text or "",
+        client=client,
+        chat_template_kwargs=getattr(client, "chat_template_kwargs", None),
+    )
+    return required_nctx_for_prompt_tokens(tokens)
+
+
+def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
+    """Temporarily recreate ``client`` when current n_ctx is below ``required_nctx``.
 
     Does NOT persist changes to the fit cache. Returns True if recreation
     succeeded (temporary), False otherwise. Raises TemporaryNctxError for
     fatal cases where CPU-only n_ctx is insufficient.
     """
+    if not required_nctx:
+        return False
     if not hasattr(client, "recreate"):
         diag("Client lacks recreate(); skipping prompt-fit override.")
         return False
@@ -675,49 +1027,68 @@ def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs, margin: int
         diag("Missing repo ID; skipping prompt-fit override.")
         return False
 
-    iterable = prompt_objs.values() if isinstance(prompt_objs, dict) else prompt_objs
-    required_nctx = 0
-    for item in iterable:
-        cand = item
-        if isinstance(item, (list, tuple)) and len(item) > 1:
-            cand = item[1]
-        if isinstance(cand, dict):
-            norm = _normalize_prompt_meta(cand)
-            t = int(norm.get("total_tokens") or 0)
-            required_nctx = max(required_nctx, t)
-    required_nctx_margin = int(required_nctx + margin)
-
-    cached = get_cached_fit_for_model(repo_id) or {}
-    candidates = cached.get("candidates") or []
-    if not candidates:
-        diag("No candidates in cached fit; skipping override.")
-        return False
-
-    cur_layers = None
-    cur_nctx = None
+    cur_layers = 0
+    cur_nctx = 0
     try:
         if hasattr(client, "_current_fit") and client._current_fit:
             cur_layers = int(client._current_fit.get("n_gpu_layers", 0) or 0)
             cur_nctx = int(client._current_fit.get("n_ctx", 0) or 0)
-        else:
-            cur_layers = int(cached.get("n_gpu_layers", 0) or 0)
-            cur_nctx = int(cached.get("n_ctx", 0) or 0)
     except Exception:
-        cur_layers = int(cached.get("n_gpu_layers", 0) or 0)
-        cur_nctx = int(cached.get("n_ctx", 0) or 0)
-
-    if cur_nctx and cur_nctx >= required_nctx_margin:
-        diag(f"Current n_ctx ({cur_nctx}) satisfies required {required_nctx_margin}.")
+        cur_layers = 0
+        cur_nctx = 0
+    live_nctx = current_nctx(client)
+    if live_nctx:
+        cur_nctx = live_nctx
+    if cur_nctx and cur_nctx >= required_nctx:
         return False
 
-    pick = select_fallback_candidate(candidates, required_nctx_margin, cur_layers, raise_on_insufficient_cpu=True)
+    cached = get_cached_fit_for_model(repo_id) or {}
+    if not cur_layers:
+        try:
+            cur_layers = int(cached.get("n_gpu_layers", 0) or 0)
+        except Exception:
+            cur_layers = 0
+    if not cur_nctx:
+        try:
+            cur_nctx = int(cached.get("n_ctx", 0) or 0)
+        except Exception:
+            cur_nctx = 0
+    if cur_nctx and cur_nctx >= required_nctx:
+        return False
+
+    candidates = [
+        c for c in (cached.get("candidates") or []) if isinstance(c, dict)
+    ]
+    if not candidates:
+        try:
+            primary_ctx = int(cached.get("n_ctx") or cur_nctx or 0)
+            primary_layers = int(
+                cached.get("n_gpu_layers")
+                if cached.get("n_gpu_layers") is not None
+                else cur_layers or 0
+            )
+        except Exception:
+            primary_ctx = int(cur_nctx or 0)
+            primary_layers = int(cur_layers or 0)
+        if primary_ctx > 0:
+            candidates = [{"n_gpu_layers": primary_layers, "n_ctx": primary_ctx}]
+        else:
+            diag("No candidates in cached fit; skipping override.")
+            return False
+
+    pick = select_fallback_candidate(
+        candidates, required_nctx, cur_layers, raise_on_insufficient_cpu=True
+    )
     if pick is None:
-        diag(f"No candidate found for required n_ctx {required_nctx_margin}.")
+        diag(f"No candidate found for required n_ctx {required_nctx}.")
         return False
 
     cand_layers = int(pick.get("n_gpu_layers", 0) or 0)
     cand_nctx = int(pick.get("n_ctx", 0) or 0)
-    diag(f"Applying override: layers={cand_layers}, n_ctx={cand_nctx} (required {required_nctx_margin})")
+    diag(
+        f"Applying override: layers={cand_layers}, n_ctx={cand_nctx} "
+        f"(required {required_nctx})"
+    )
 
     try:
         ok = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
@@ -738,11 +1109,14 @@ def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs, margin: int
 
     cpu_pick = max(cpu_candidates, key=lambda x: x.get("n_ctx", 0))
     cpu_nctx = int(cpu_pick.get("n_ctx", 0) or 0)
-    if cpu_nctx < required_nctx_margin:
+    if cpu_nctx < required_nctx:
         raise TemporaryNctxError(
-            f"Required prompt size ({required_nctx_margin}) exceeds CPU-only n_ctx")
+            f"Required prompt size ({required_nctx}) exceeds CPU-only n_ctx")
 
-    diag(f"Applying CPU-only override: layers=0, n_ctx={cpu_nctx} (required {required_nctx_margin})")
+    diag(
+        f"Applying CPU-only override: layers=0, n_ctx={cpu_nctx} "
+        f"(required {required_nctx})"
+    )
     try:
         ok = client.recreate(n_gpu_layers=0, n_ctx=cpu_nctx)
         if ok:
@@ -751,7 +1125,25 @@ def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs, margin: int
         raise RuntimeError("Temporary recreation with CPU-only candidate failed")
     except Exception as e:
         raise RuntimeError(f"CPU-only recreation failed: {e}")
-    
+
+
+def _ensure_temporary_nctx_for_prompts(
+    client, repo_id, prompt_objs, margin: int = PROMPT_NCTX_MARGIN
+) -> bool:
+    """Temporarily recreate `client` to accommodate prompts' token needs.
+
+    Token counts prefer the loaded GGUF tokenizer when the client exposes
+    ``tokenize``. Does NOT persist changes to the fit cache.
+    """
+    del margin  # reserve is applied inside required_nctx_for_prompt_tokens
+    iterable = prompt_objs.values() if isinstance(prompt_objs, dict) else prompt_objs
+    required_nctx = 0
+    for item in iterable:
+        cand = item
+        if isinstance(item, (list, tuple)) and len(item) > 1:
+            cand = item[1]
+        required_nctx = max(required_nctx, _required_nctx_from_prompt_obj(client, cand))
+    return _ensure_nctx_for_required(client, repo_id, required_nctx)
 
 def handle_empty_cluster(cluster_key: str, is_annotation: bool = False) -> dict:
     """
@@ -770,6 +1162,8 @@ def handle_empty_cluster(cluster_key: str, is_annotation: bool = False) -> dict:
         "reasoning": "",
         "summary": "This cluster contained no shared genes.",
         "summary_reasoning": "",
+        "analysis_status": "not_applicable",
+        "self_assessment": {"status": "not_applicable"},
     }
     if is_annotation:
         result["subcluster_analyses"] = {}
@@ -796,7 +1190,31 @@ def setup_output_directory(method: str, input_path: str | None = None) -> str:
     return str(create_run_output_dir(method, input_path))
 
 
-_EXCLUDED_RUN_PARAM_KEYS = frozenset({"key", "hf_token"})
+def resolve_runtime_secrets(params) -> None:
+    """Fill empty --key / --hf_token from environment variables."""
+    key = (getattr(params, "key", None) or "").strip()
+    if not key:
+        params.key = (
+            os.environ.get(option_specs.OPENAI_KEY_ENV)
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        ).strip()
+    else:
+        params.key = key
+    hf_token = (getattr(params, "hf_token", None) or "").strip()
+    if not hf_token:
+        params.hf_token = (
+            os.environ.get(option_specs.HF_TOKEN_ENV)
+            or os.environ.get("HF_TOKEN")
+            or ""
+        ).strip()
+    else:
+        params.hf_token = hf_token
+
+
+_EXCLUDED_RUN_PARAM_KEYS = frozenset(
+    {"key", "hf_token", "run_budget", "model_identity"}
+)
 
 
 def run_params_to_dict(params) -> dict:
@@ -811,9 +1229,7 @@ def run_params_to_dict(params) -> dict:
 def save_run_params(output_dir: str, params) -> None:
     """Write configured run parameters to ``params.json`` in the run output folder."""
     path = Path(output_dir) / "params.json"
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(run_params_to_dict(params), file, indent=2)
-        file.write("\n")
+    atomic_write_json(path, run_params_to_dict(params))
 
 
 def _resolve_run_input_path(params) -> str | None:
@@ -829,13 +1245,101 @@ def _resolve_run_input_path(params) -> str | None:
 
 
 def begin_run_workspace(method: str, input_path: str, params) -> str:
-    """Create the per-run output folder, ``params.json``, and ``run.log``."""
-    output_dir = setup_output_directory(method, input_path)
+    """Create a fresh run workspace for this analysis."""
+    try:
+        output_dir = setup_output_directory(method, input_path)
+    except OSError as exc:
+        raise OutputWriteError(
+            f"Could not create the {method} run directory: {exc}"
+        ) from exc
     params.output_dir = output_dir
-    save_run_params(output_dir, params)
-    begin_run_log(output_dir)
+    cancel_path = Path(output_dir) / CANCEL_REQUEST_FILENAME
+    try:
+        cancel_path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise OutputWriteError(
+            f"Could not clear a stale cancellation request in {output_dir}: {exc}"
+        ) from exc
+    attach_run_budget(params, cancel_path=cancel_path)
+    try:
+        begin_run_log(output_dir)
+        save_run_params(output_dir, params)
+    except OSError as exc:
+        raise OutputWriteError(
+            f"Could not initialize run artifacts in {output_dir}: {exc}"
+        ) from exc
+    diag(workflow_control_marker("output_dir", path=str(Path(output_dir).resolve())))
     diag(f"{method} output directory: {output_dir}")
     return output_dir
+
+
+def _installed_version(distribution: str) -> str | None:
+    try:
+        return importlib_metadata.version(distribution)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+
+
+def _build_model_identity(
+    params,
+    *,
+    is_llamacpp: bool,
+    exact_model: str,
+    repo_id: str | None,
+    model_path: str | None,
+    client,
+) -> dict:
+    identity = {
+        "requested": str(getattr(params, "model", "") or ""),
+        "canonical": str(resolve_model_name_from_catalog(params.model) or ""),
+        "exact_model": str(exact_model or ""),
+        "backend": "llama.cpp" if is_llamacpp else "openai",
+        "seed": int(getattr(params, "seed", 0)),
+        "temperature": float(getattr(params, "temp", 0.0)),
+    }
+    if is_llamacpp:
+        record = get_downloaded_model_record(str(repo_id or "")) or {}
+        revision = str(record.get("revision") or "")
+        digest = str(record.get("sha256") or "")
+        if not revision or len(digest) != 64:
+            raise ModelSetupError(
+                "Local model identity is missing an immutable revision or SHA-256; "
+                "refusing an unreproducible run."
+            )
+        try:
+            actual_digest = file_sha256(str(model_path or ""))
+        except OSError as exc:
+            raise ModelSetupError(
+                f"Could not hash the local model artifact {model_path}: {exc}"
+            ) from exc
+        if actual_digest.lower() != digest.lower():
+            raise ModelSetupError(
+                "Local model content no longer matches its recorded SHA-256; "
+                "remove the cached model and download it again."
+            )
+        identity.update(
+            {
+                "repo_id": str(repo_id or ""),
+                "filename": str(record.get("filename") or Path(model_path or "").name),
+                "revision": revision,
+                "sha256": actual_digest,
+                "size": record.get("size"),
+                "llama_cpp_python": _installed_version("llama-cpp-python"),
+                "fit": dict(getattr(client, "_current_fit", None) or {}),
+            }
+        )
+    else:
+        identity.update(
+            {
+                "provider": "OpenAI",
+                "openai_python": _installed_version("openai"),
+                "identity_note": (
+                    "Hosted model identity is the provider model identifier; "
+                    "weights and serving revision are not exposed."
+                ),
+            }
+        )
+    return identity
 
 
 def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
@@ -881,8 +1385,8 @@ def extract_proposed_name(response_text: str) -> tuple:
 
 
 def save_analysis_results(
-    output_dir: str, outfile: str, combined_results: dict
-) -> None:
+    output_dir: str, outfile: str, combined_results: dict, params=None
+) -> str:
     """
     Save analysis results to JSON and HTML files.
 
@@ -891,14 +1395,49 @@ def save_analysis_results(
         outfile (str): Output filename (without extension)
         combined_results (dict): Combined analysis results
     """
-    # Save JSON
-    with open(str(Path(output_dir) / f"{outfile}.json"), "w") as file:
-        json.dump(combined_results, file)
+    try:
+        payload = dict(combined_results)
+        run_status = analysis_run_status(payload)
+        payload["run_status"] = run_status
+        if run_status == "partial":
+            payload["incomplete"] = True
+        if params is not None and "provenance" not in payload:
+            payload["provenance"] = build_run_provenance(
+                params,
+                [
+                    getattr(params, "zip", None),
+                    getattr(params, "gct", None),
+                ],
+                analysis_payload=payload,
+            )
+        # Render before publishing either file, so rendering/serialization
+        # failures cannot leave a newly written JSON report beside stale HTML.
+        html_content = generate_report(payload)
+        atomic_write_json(Path(output_dir) / f"{outfile}.json", payload)
+        atomic_write_text(Path(output_dir) / f"{outfile}.html", html_content)
+    except Exception as exc:
+        raise OutputWriteError(
+            f"Could not write report {outfile!r} in {output_dir}: {exc}"
+        ) from exc
+    return run_status
 
-    # Generate and save HTML
-    html_content = generate_report(combined_results)
-    with open(str(Path(output_dir) / f"{outfile}.html"), "w", encoding="utf-8") as file:
-        file.write(html_content)
+
+def _annotation_is_degraded(params) -> bool:
+    provenance = getattr(params, "annotation_provenance", None)
+    return (
+        isinstance(provenance, dict)
+        and str(provenance.get("status") or "").lower()
+        in {"partial", "unavailable"}
+    )
+
+
+def _network_is_degraded(params) -> bool:
+    provenance = getattr(params, "network_provenance", None)
+    return (
+        isinstance(provenance, dict)
+        and str(provenance.get("status") or "").lower()
+        in {"partial", "unavailable"}
+    )
 
 
 def generate_cluster_analysis(
@@ -940,6 +1479,9 @@ def generate_cluster_analysis(
     )
 
     result = {"prompt": prompt_text, "response": processed_content["response"], "reasoning": processed_content["reasoning"]}
+    _copy_response_metadata(result, processed_content)
+    if processed_content.get("incomplete"):
+        result["incomplete"] = True
     if prompt_meta:
         try:
             result["prompt_tokens"] = int(prompt_meta.get("tokens") or 0)
@@ -997,6 +1539,9 @@ def generate_self_assessment(
     )
 
     result = {"prompt": prompt_text, "response": processed_content["response"]}
+    _copy_response_metadata(result, processed_content)
+    if processed_content.get("incomplete"):
+        result["incomplete"] = True
     if prompt_meta:
         try:
             result["prompt_tokens"] = int(prompt_meta.get("tokens") or 0)
@@ -1048,6 +1593,9 @@ def generate_cluster_summary(
         params.temp,
     )
 
+    if processed_summary.get("incomplete"):
+        analysis_data["incomplete"] = True
+    _copy_response_metadata(analysis_data, processed_summary, prefix="summary_")
     return processed_summary["response"].strip(), processed_summary["reasoning"]
 
 
@@ -1084,28 +1632,42 @@ def generate_overall_themes(
     )
     overall_prompt_text, _ = _prompt_to_text_and_meta(overall_prompt_obj)
 
-    overall_response_obj = generate_chat_response(
-        client=client,
-        model=exact_model if is_llamacpp else model,
-        system_prompt=themes_system_prompt,
-        user_prompt=overall_prompt_text,
-        seed=params.seed,
-        temp=params.temp,
-        is_llamacpp=is_llamacpp,
+    processed_overall_themes, _ = _query_and_process(
+        client,
+        model,
+        is_llamacpp,
+        exact_model,
+        themes_system_prompt,
+        overall_prompt_text,
+        params.seed,
+        params.temp,
     )
 
-    overall_themes_raw_text = extract_response_text(overall_response_obj, is_llamacpp)
-    processed_overall_themes = process_model_response(overall_themes_raw_text)
-
-    return {
+    result = {
         "themes_reasoning": processed_overall_themes.get("reasoning", ""),
         "themes": processed_overall_themes["response"],
     }
+    _copy_response_metadata(result, processed_overall_themes, prefix="themes_")
+    if processed_overall_themes.get("incomplete"):
+        result["incomplete"] = True
+    return result
 
 
-def main() -> None:
+def prepare_lera_theme_request(analysis_dict, params) -> dict:
+    """Partition LERA summaries by residual direction for the themes call."""
+    upregulated, downregulated = partition_lera_theme_summaries(analysis_dict)
+    return {
+        "upregulated": upregulated,
+        "downregulated": downregulated,
+        "pos_phen": getattr(params, "pos_phen", "") or "",
+        "neg_phen": getattr(params, "neg_phen", "") or "",
+    }
+
+
+def main() -> int:
     """Main function to parse arguments and perform the analysis."""
-    parser = argparse.ArgumentParser(
+    ensure_stdio_streams()
+    parser = WorkflowArgumentParser(
         description="Gene Set Enrichment Analysis (GSEA) Argument Parser"
     )
 
@@ -1235,6 +1797,13 @@ def main() -> None:
         help=option_specs.GENEINFO_SPEC.help,
     )
     parser.add_argument(
+        "--organism",
+        type=str,
+        default=option_specs.ORGANISM_SPEC.parser_default,
+        choices=list(option_specs.ORGANISM_SPEC.choices),
+        help=option_specs.ORGANISM_SPEC.help,
+    )
+    parser.add_argument(
         "--gct",
         action="store",
         help=option_specs.GCT_INPUT_HELP,
@@ -1280,9 +1849,20 @@ def main() -> None:
 
     # Parse arguments
     params = parser.parse_args()
-    global _LAST_RUN_SAVE_MODEL_TO_CACHE, _LAST_RUN_MODEL
+    resolve_runtime_secrets(params)
+    validate_run_inputs(params)
+    preflight = preflight_method_inputs(params)
+    from coreenrich.option_specs import ensure_organism
+
+    ensure_organism(params, preflight.get("genes", []))
+    params.external_data_services = list(required_data_transmission_services(params))
+    params.cluster_max = clamp_cluster_max(params.cluster_max)
+    global _LAST_RUN_SAVE_MODEL_TO_CACHE, _LAST_RUN_MODEL, _LAST_RUN_DOWNLOADED_MODEL
     _LAST_RUN_SAVE_MODEL_TO_CACHE = bool(params.save_model_to_cache)
     _LAST_RUN_MODEL = str(params.model or "")
+    _LAST_RUN_DOWNLOADED_MODEL = False
+
+    run_partial = False
 
     run_input_path = _resolve_run_input_path(params)
     if run_input_path:
@@ -1296,43 +1876,65 @@ def main() -> None:
         # Ensure GGUF/model file is cached first (required). We only need the
         # model file for initialization; do not probe system resources or
         # compute a load plan — rely on llama.cpp's `fit` behaviour instead.
-        try:
-            canonical = resolve_model_name_from_catalog(params.model)
-            cfg = LLAMACPP_MODELS.get(canonical) or {}
-            repo_id = cfg.get("repo_id")
-            filename = cfg.get("filename")
-            model_path = None
-            if repo_id and filename:
-                candidate = str(Path(_model_cache_dir()) / filename) if filename else None
-                if candidate and _path_is_regular_file(candidate):
-                    model_path = _normalize_gguf_path(candidate)
-                    diag(f"Using cached GGUF for required model: {model_path}")
-                else:
-                    diag(f"Downloading required model files for: {filename!r} from: repo={repo_id!r}")
-                    try:
-                        model_path = ensure_model_available(
-                            repo_id, filename, token=hf_token_sanitized, cache_dir=_model_cache_dir()
-                        )
-                        diag(f"GGUF downloaded: {model_path}")
-                    except Exception as _e:
-                        diag(f"Required GGUF download failed: {_e}")
-                        raise RuntimeError(f"Failed to download required model {filename} from {repo_id}: {_e}")
-        except Exception:
-            raise
-
+        canonical = resolve_model_name_from_catalog(params.model)
+        cfg = LLAMACPP_MODELS.get(canonical) or {}
+        repo_id = cfg.get("repo_id")
+        filename = cfg.get("filename")
+        model_path = None
+        if repo_id and filename:
+            model_path = find_cached_gguf_for_repo(
+                repo_id, filename, cache_dir=_model_cache_dir()
+            )
+            if model_path:
+                diag(f"Using cached GGUF for required model: {model_path}")
+            else:
+                diag(f"Downloading required model files for: {filename!r} from: repo={repo_id!r}")
+                try:
+                    model_path = ensure_model_available(
+                        repo_id, filename, token=hf_token_sanitized, cache_dir=_model_cache_dir()
+                    )
+                    _LAST_RUN_DOWNLOADED_MODEL = True
+                    diag(f"GGUF downloaded: {model_path}")
+                except Exception as _e:
+                    diag(f"Required GGUF download failed: {_e}")
+                    raise ModelSetupError(
+                        f"Failed to download required model {filename} from {repo_id}: {_e}"
+                    ) from _e
+    except WorkflowError:
+        raise
     except Exception as _e:
         diag(f"Model download/prepare failed: {_e}")
+        raise ModelSetupError(f"Model download/prepare failed: {_e}") from _e
 
     # Single early client initialization for the selected model/mode (fail-fast).
     is_llamacpp = False
     exact_model = params.model
     # Initialize the client; fit params are loaded from the unified cache
     # when present, otherwise they are computed once, persisted, and used.
-    client, is_llamacpp, exact_model = initialize_client(
-        params.model,
-        params.key,
-        pre_downloaded_model_path=model_path,
+    try:
+        client, is_llamacpp, exact_model = initialize_client(
+            params.model,
+            params.key,
+            pre_downloaded_model_path=model_path,
+            n_ctx_override=getattr(params, "n_ctx", None),
+            n_gpu_layers_override=getattr(params, "n_gpu_layers", None),
+            model_compute=getattr(params, "model_compute", None),
+        )
+    except WorkflowError:
+        raise
+    except Exception as exc:
+        raise ModelSetupError(
+            f"Could not initialize model {params.model!r}: {exc}"
+        ) from exc
+    model_identity = _build_model_identity(
+        params,
+        is_llamacpp=is_llamacpp,
+        exact_model=exact_model,
+        repo_id=repo_id,
+        model_path=model_path,
+        client=client,
     )
+    params.model_identity = model_identity
     diag(f"Initialized client: is_llamacpp={is_llamacpp}, model={exact_model}")
 
     # Main Methods
@@ -1342,57 +1944,72 @@ def main() -> None:
         and params.zip.lower().endswith(".gmt")
         and params.method == "annotate"
     ):
+        from coreenrich.gsea_parse import parse_gmt_file
+        from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
         from coreenrich.utils import (
+            annotation_or_unavailable,
             clean_gene_summaries,
-            get_gene_summaries,
+            get_gene_summaries_for_params,
+            load_humannet_for_params,
             subcluster_genes,
         )
 
         output_dir = params.output_dir
 
-        # Build lea_results from the GMT file
+        gmt_rows = parse_gmt_file(params.zip)
+        all_members = [gene for _, _, members in gmt_rows for gene in members]
+        ensure_organism(params, all_members)
+
         lea_results = {}
-        with open(params.zip, "r") as f:
-            for line in f:
-                parts = line.strip().split()
-                if not parts:
-                    continue
-                set_name = parts[0]
-                members = parts[2:]  # discard description column
-
-                # fetch gene info if requested
-                if params.geneinfo == "full":
-                    raw = get_gene_summaries(members)
-                    cleaned, *_ = clean_gene_summaries(raw, threshold=0.8)
-                    core = {g: cleaned.get(g, "No Summary") for g in members}
+        for set_name, _description, members in gmt_rows:
+            if geneinfo_fetches_annotations(params.geneinfo):
+                raw = get_gene_summaries_for_params(members, params)
+                if (getattr(params, "geneinfo", "full") or "").strip().lower() == "short":
+                    core = {
+                        g: annotation_or_unavailable(raw, g) for g in members
+                    }
                 else:
-                    core = {g: "" for g in members}
+                    cleaned, *_ = clean_gene_summaries(raw, threshold=0.8)
+                    core = {
+                        g: annotation_or_unavailable(cleaned, g) for g in members
+                    }
+            else:
+                core = {g: "" for g in members}
 
-                lea_results[set_name] = {
-                    "gene_sets": [set_name],
-                    "gene_count": len(members),
-                    "core_genes": core,
-                }
+            lea_results[set_name] = {
+                "gene_sets": [set_name],
+                "gene_count": len(members),
+                "core_genes": core,
+            }
+        annotation_degraded = _annotation_is_degraded(params)
+        if annotation_degraded or _network_is_degraded(params):
+            run_partial = True
 
         # Initialize client and determine model type (applied earlier)
         start_time = time.time()
 
         # Load HumanNet network once for subclustering
         diag("Loading HumanNet network for subclustering...")
-        try:
-            from coreenrich.utils import load_humannet_graph
+        humannet_graph = load_humannet_for_params(params)
 
-            humannet_graph = load_humannet_graph(cache_dir="./cache")
-        except Exception as e:
-            diag(f"Warning: Failed to load HumanNet network: {e}")
-            diag("Proceeding without network-based subclustering")
-            humannet_graph = None
+        output_stems: dict[str, str] = {}
+        stem_owners: dict[str, str] = {}
+        for set_name in lea_results:
+            stem = safe_output_stem(set_name)
+            prior = stem_owners.get(stem)
+            if prior is not None and prior != set_name:
+                raise OutputWriteError(
+                    "Distinct gene-set names produced the same report filename "
+                    f"stem: {prior!r} and {set_name!r}."
+                )
+            stem_owners[stem] = set_name
+            output_stems[set_name] = stem
 
         def _safe_filename(name: str) -> str:
-            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_")
-            return safe if safe else "set"
+            return output_stems.get(name) or safe_output_stem(name)
 
-        # Process each gene set (row) and write a separate report
+        # Process each gene set (row) and write a separate report.
+        report_records: list[dict] = []
         for current_cluster_id, current_cluster_data in lea_results.items():
             cluster_key = str(current_cluster_id)
             analysis_dict = {}
@@ -1412,8 +2029,9 @@ def main() -> None:
                     cluster_id=cluster_key,
                     core_genes=current_cluster_data["core_genes"],
                     humannet_graph=humannet_graph,
-                    max_subclusters=3,
+                    max_subclusters=getattr(params, "cluster_max", 3),
                     allow_semantic_fallback=(params.geneinfo == "full"),
+                    seed=getattr(params, "seed", 42),
                     subcluster_graph_dir=output_dir,
                     subcluster_graph_prefix=subcluster_prefix,
                 )
@@ -1435,7 +2053,7 @@ def main() -> None:
                 # based on the precomputed subcluster prompts. Changes are not
                 # persisted to the fit cache; they are per-run safeguards only.
                 if is_llamacpp:
-                    _ensure_temporary_nctx_for_prompts(client, repo_id, prompts_map, margin=64)
+                    _ensure_temporary_nctx_for_prompts(client, repo_id, prompts_map)
 
                 # Process each subcluster using the precomputed prompts
                 for subcluster_id, subcluster_data in subclusters.items():
@@ -1446,21 +2064,16 @@ def main() -> None:
                     subcluster_prompt_obj = prompts_map.get(subcluster_id)
                     subcluster_prompt_text, subcluster_prompt_meta = _prompt_to_text_and_meta(subcluster_prompt_obj)
 
-                    # Generate analysis response for subcluster
-                    raw_response_obj = generate_chat_response(
-                        client=client,
-                        model=params.model if not is_llamacpp else exact_model,
-                        system_prompt=annotation_subcluster_system_prompt,
-                        user_prompt=subcluster_prompt_text,
-                        seed=params.seed,
-                        temp=params.temp,
-                        is_llamacpp=is_llamacpp,
+                    processed_content, _ = _query_and_process(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        annotation_subcluster_system_prompt,
+                        subcluster_prompt_text,
+                        params.seed,
+                        params.temp,
                     )
-
-                    raw_response_text = extract_response_text(
-                        raw_response_obj, is_llamacpp
-                    )
-                    processed_content = process_model_response(raw_response_text)
 
                     # Store subcluster analysis; preserve prompt string and include token metadata when available
                     entry = {
@@ -1469,6 +2082,9 @@ def main() -> None:
                         "response": processed_content["response"],
                         "gene_count": subcluster_data["gene_count"],
                     }
+                    _copy_response_metadata(entry, processed_content)
+                    if processed_content.get("incomplete"):
+                        entry["incomplete"] = True
                     if subcluster_prompt_meta:
                         try:
                             entry["prompt_tokens"] = int(subcluster_prompt_meta.get("tokens") or 0)
@@ -1517,29 +2133,31 @@ def main() -> None:
                         )
                     )
                     summary_prompt_text, summary_prompt_meta = _prompt_to_text_and_meta(summary_prompt_obj)
-                    indiv_summary_response_obj = generate_chat_response(
-                        client=client,
-                        model=params.model if not is_llamacpp else exact_model,
-                        system_prompt=annotation_integration_system_prompt,
-                        user_prompt=summary_prompt_text,
-                        seed=params.seed,
-                        temp=params.temp,
-                        is_llamacpp=is_llamacpp,
+                    processed_summary, _ = _query_and_process(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        annotation_integration_system_prompt,
+                        summary_prompt_text,
+                        params.seed,
+                        params.temp,
                     )
-                    summary_content_raw = extract_response_text(
-                        indiv_summary_response_obj, is_llamacpp
-                    )
-
-                    processed_summary_full_response = process_model_response(
-                        summary_content_raw
-                    )["response"].strip()
+                    processed_summary_full_response = processed_summary["response"].strip()
                     analysis_dict[cluster_key_inner]["summary_reasoning"] = (
-                        process_model_response(summary_content_raw)["reasoning"]
+                        processed_summary["reasoning"]
                     )
+                    if processed_summary.get("incomplete"):
+                        analysis_dict[cluster_key_inner]["incomplete"] = True
 
                     # Store the full prompt and response for HTML generation (keep prompt string and token meta)
                     analysis_dict[cluster_key_inner]["integration_prompt"] = summary_prompt_text
                     analysis_dict[cluster_key_inner]["integration_response"] = processed_summary_full_response
+                    _copy_response_metadata(
+                        analysis_dict[cluster_key_inner],
+                        processed_summary,
+                        prefix="integration_",
+                    )
                     if summary_prompt_meta:
                         try:
                             analysis_dict[cluster_key_inner]["integration_prompt_tokens"] = int(summary_prompt_meta.get("tokens") or 0)
@@ -1587,10 +2205,37 @@ def main() -> None:
                 "pos_phen": params.pos_phen,
                 "neg_phen": params.neg_phen,
             }
+            if annotation_degraded:
+                combined_results["incomplete"] = True
 
             safe_set_name = _safe_filename(cluster_key)
             outfile = f"{safe_set_name}.annotate"
-            save_analysis_results(output_dir, outfile, combined_results)
+            report_status = save_analysis_results(
+                output_dir, outfile, combined_results, params
+            )
+            if report_status == "partial":
+                run_partial = True
+            report_records.append(
+                {
+                    "set_name": cluster_key,
+                    "html": f"{outfile}.html",
+                    "json": f"{outfile}.json",
+                    "status": report_status,
+                }
+            )
+            atomic_write_json(
+                Path(output_dir) / "annotate-reports.json",
+                {
+                    "schema_version": 1,
+                    "run_status": (
+                        "partial"
+                        if run_partial or len(report_records) < len(lea_results)
+                        else "complete"
+                    ),
+                    "expected_reports": len(lea_results),
+                    "reports": report_records,
+                },
+            )
             diag(f"Saved annotation report for {cluster_key} -> {outfile}.json / .html")
 
         end_time = time.time()
@@ -1605,10 +2250,11 @@ def main() -> None:
 
         output_dir = params.output_dir
         outfile = "LEA_Cluster_Analysis"
-        lea_results = lea_lm.main(params)
+        lea_results = require_nonempty_mapping(lea_lm.main(params), what="LEA")
+        if _annotation_is_degraded(params) or _network_is_degraded(params):
+            run_partial = True
 
-        with open(str(Path(output_dir) / "Cluster_Data.json"), "w") as file:
-            json.dump(lea_results, file)
+        atomic_write_json(Path(output_dir) / "Cluster_Data.json", lea_results)
 
         prompts = []
         analysis_dict = {}
@@ -1627,7 +2273,7 @@ def main() -> None:
         # based on the generated prompts. Changes are not persisted to the
         # fit cache; they are per-run safeguards only.
         if is_llamacpp:
-            _ensure_temporary_nctx_for_prompts(client, repo_id, prompts, margin=64)
+            _ensure_temporary_nctx_for_prompts(client, repo_id, prompts)
 
         # Initialize client and determine model type (applied earlier)
         start_time = time.time()
@@ -1687,6 +2333,8 @@ def main() -> None:
                 diag(f"Using predefined summary for empty cluster {cluster_key}.")
                 continue
 
+            if data.get("summary"):
+                continue
             if data.get("response"):
                 summary_text, summary_reasoning = generate_cluster_summary(
                     client,
@@ -1740,17 +2388,25 @@ def main() -> None:
             "pos_phen": params.pos_phen,
             "neg_phen": params.neg_phen,
         }
+        if themes_result.get("incomplete"):
+            combined_results["incomplete"] = True
+        if _annotation_is_degraded(params):
+            combined_results["incomplete"] = True
 
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lea' method took {duration_minutes:.2f} minutes.")
 
-        save_analysis_results(output_dir, outfile, combined_results)
+        report_status = save_analysis_results(
+            output_dir, outfile, combined_results, params
+        )
+        if report_status == "partial":
+            run_partial = True
 
     elif params.method == "lera":
         if not params.gct:
-            raise ValueError(
+            raise InputValidationError(
                 "The --gct argument is required when --method lera is selected."
             )
 
@@ -1761,16 +2417,21 @@ def main() -> None:
 
         log_timestamp("LERA main function.")
         lera_pos_results, lera_neg_results = lera_lm.main(params)
+        if _annotation_is_degraded(params):
+            run_partial = True
+        if not lera_pos_results and not lera_neg_results:
+            raise WorkflowError(
+                "LERA produced no residual clusters; refusing empty success."
+            )
 
-        with open(
-            str(Path(output_dir) / "Residual_Positive_Cluster_Data.json"), "w"
-        ) as file:
-            json.dump(lera_pos_results, file)
-
-        with open(
-            str(Path(output_dir) / "Residual_Negative_Cluster_Data.json"), "w"
-        ) as file:
-            json.dump(lera_neg_results, file)
+        atomic_write_json(
+            Path(output_dir) / "Residual_Positive_Cluster_Data.json",
+            lera_pos_results,
+        )
+        atomic_write_json(
+            Path(output_dir) / "Residual_Negative_Cluster_Data.json",
+            lera_neg_results,
+        )
 
         prompts_upregulated = []
         prompts_downregulated = []
@@ -1795,7 +2456,7 @@ def main() -> None:
         if is_llamacpp:
             # pass only prompt objects to the helper (strip ids)
             all_prompts = [p for (_id, p) in (prompts_upregulated + prompts_downregulated)]
-            _ensure_temporary_nctx_for_prompts(client, repo_id, all_prompts, margin=64)
+            _ensure_temporary_nctx_for_prompts(client, repo_id, all_prompts)
 
         # Initialize client and determine model type (applied earlier)
         start_time = time.time()
@@ -1830,6 +2491,21 @@ def main() -> None:
                 transcript(
                     f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
                 )
+            if params.self_assess and current_lera_cluster_data.get("core_genes"):
+                analysis_dict[analysis_key]["self_assessment"] = (
+                    generate_self_assessment(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        analysis_key,
+                        current_lera_cluster_data,
+                        analysis_dict[analysis_key]["response"],
+                        params,
+                    )
+                )
+                transcript(f"Self Assessment for {analysis_key}")
+                transcript(analysis_dict[analysis_key]["self_assessment"]["response"])
 
         # Process downregulated clusters
         log_timestamp("Starting analysis for downregulated clusters.")
@@ -1861,6 +2537,21 @@ def main() -> None:
                 transcript(
                     f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
                 )
+            if params.self_assess and current_lera_cluster_data.get("core_genes"):
+                analysis_dict[analysis_key]["self_assessment"] = (
+                    generate_self_assessment(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        analysis_key,
+                        current_lera_cluster_data,
+                        analysis_dict[analysis_key]["response"],
+                        params,
+                    )
+                )
+                transcript(f"Self Assessment for {analysis_key}")
+                transcript(analysis_dict[analysis_key]["self_assessment"]["response"])
 
         # Generate individual summaries for LERA clusters
         for cluster_key, data in analysis_dict.items():
@@ -1871,6 +2562,8 @@ def main() -> None:
                 diag(f"Using predefined summary for empty LERA cluster {cluster_key}.")
                 continue
 
+            if data.get("summary"):
+                continue
             if data.get("response"):
                 summary_text, summary_reasoning = generate_cluster_summary(
                     client,
@@ -1892,22 +2585,19 @@ def main() -> None:
                 analysis_dict[cluster_key]["summary"] = "No response to summarize."
                 analysis_dict[cluster_key]["summary_reasoning"] = ""
 
-        # Generate overall themes
-        temp_lera_summaries = {
-            key_in_dict: analysis_dict[key_in_dict].get(
-                "summary", "No summary available."
-            )
-            for key_in_dict in analysis_dict
-        }
+        # Generate overall themes, preserving residual direction
+        theme_request = prepare_lera_theme_request(analysis_dict, params)
+        upregulated_summaries = theme_request["upregulated"]
+        downregulated_summaries = theme_request["downregulated"]
         themes_result = generate_overall_themes(
             client,
             params.model,
             is_llamacpp,
             exact_model,
-            temp_lera_summaries,
-            {},
-            params.pos_phen,
-            params.neg_phen,
+            upregulated_summaries,
+            downregulated_summaries,
+            theme_request["pos_phen"],
+            theme_request["neg_phen"],
             params,
         )
 
@@ -1919,25 +2609,73 @@ def main() -> None:
             "pos_phen": params.pos_phen,
             "neg_phen": params.neg_phen,
         }
+        if themes_result.get("incomplete"):
+            lera_combined_results["incomplete"] = True
+        if _annotation_is_degraded(params):
+            lera_combined_results["incomplete"] = True
 
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lera' method took {duration_minutes:.2f} minutes.")
 
-        save_analysis_results(output_dir, outfile, lera_combined_results)
+        report_status = save_analysis_results(
+            output_dir, outfile, lera_combined_results, params
+        )
+        if report_status == "partial":
+            run_partial = True
 
     else:
         raise ValueError(
             "Invalid method specified. Please choose 'lea', 'lera', or 'annotate'."
         )
+    if run_partial:
+        diag(
+            "Run completed with incomplete model output; reports were saved as partial."
+        )
+        return PARTIAL_EXIT_CODE
+    return 0
+
+
+def _discard_ephemeral_model_cache() -> None:
+    """Delete a model only when this run downloaded it and the user opted out of keeping it."""
+    if _LAST_RUN_SAVE_MODEL_TO_CACHE or not _LAST_RUN_DOWNLOADED_MODEL:
+        return
+    removed, _errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+    if removed > 0:
+        diag(
+            f"Removed {removed} cached file(s) for model "
+            f"{resolve_model_name_from_catalog(_LAST_RUN_MODEL)} "
+            "(save_model_to_cache=False)."
+        )
 
 
 def run_with_cleanup() -> None:
-    """Run CLI ``main()`` and apply the same teardown as ``python project/coreenrich/runtime.py`` (staging dir, cache policy)."""
+    """Run the CLI and apply teardown.
+
+    Exit 0 means complete, 2 means partial, and typed expected failures use
+    stable nonzero codes documented in ``workflow.py``.
+    """
     try:
-        main()
+        exit_code = main()
+        if exit_code:
+            raise SystemExit(exit_code)
+    except ResourceLimitError as exc:
+        wrapped = ResourceWorkflowError(str(exc))
+        diag(traceback.format_exc())
+        diag(workflow_error_marker(wrapped))
+        raise SystemExit(wrapped.exit_code) from exc
+    except WorkflowError as exc:
+        diag(traceback.format_exc())
+        diag(workflow_error_marker(exc))
+        raise SystemExit(exc.exit_code) from exc
+    except Exception as exc:
+        wrapped = WorkflowError(f"Unexpected worker failure: {exc}")
+        diag(workflow_error_marker(wrapped))
+        diag(traceback.format_exc())
+        raise SystemExit(wrapped.exit_code) from exc
     finally:
+        clear_run_budget()
         from coreenrich.utils import (
             GSEA_STAGING_REMOVAL_PATH as _GSEA_STAGING_REMOVAL_PATH,
         )
@@ -1945,13 +2683,7 @@ def run_with_cleanup() -> None:
         staging = _GSEA_STAGING_REMOVAL_PATH
         if staging and os.path.isdir(staging):
             shutil.rmtree(staging, ignore_errors=True)
-        if not _LAST_RUN_SAVE_MODEL_TO_CACHE:
-            removed, _errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
-            if removed > 0:
-                diag(
-                    f"Removed {removed} cached file(s) for model "
-                        f"{resolve_model_name_from_catalog(_LAST_RUN_MODEL)} (save_model_to_cache=False)."
-                )
+        _discard_ephemeral_model_cache()
 
 
 if __name__ == "__main__":

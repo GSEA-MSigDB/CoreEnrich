@@ -1,0 +1,123 @@
+"""Credential persistence must never write API tokens in plaintext."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from coreenrich import secret_store
+
+
+def _redirect_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
+    paths = {
+        "legacy": tmp_path / "token_cache.json",
+        "credentials": tmp_path / "credentials.dpapi.json",
+        "preferences": tmp_path / "credential_preferences.json",
+    }
+    monkeypatch.setattr(
+        secret_store.lea_paths, "get_token_cache_path", lambda: paths["legacy"]
+    )
+    monkeypatch.setattr(
+        secret_store.lea_paths,
+        "get_credential_store_path",
+        lambda: paths["credentials"],
+    )
+    monkeypatch.setattr(
+        secret_store.lea_paths,
+        "get_token_preferences_path",
+        lambda: paths["preferences"],
+    )
+    return paths
+
+
+@pytest.mark.skipif(
+    secret_store.secure_storage_backend() != "windows-dpapi",
+    reason="DPAPI roundtrip is Windows-specific and must not touch a real keychain.",
+)
+def test_windows_dpapi_roundtrip_contains_no_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    secret_store.save_token_state(
+        openai_key="sk-test-secret",
+        hf_token="hf_test_secret",
+        remember_tokens=True,
+    )
+
+    disk_text = paths["credentials"].read_text(encoding="utf-8")
+    assert "sk-test-secret" not in disk_text
+    assert "hf_test_secret" not in disk_text
+    assert not paths["legacy"].exists()
+    restored = secret_store.load_token_state()
+    assert restored["openai_key"] == "sk-test-secret"
+    assert restored["hf_token"] == "hf_test_secret"
+    assert restored["remember_tokens"] is True
+
+    secret_store.clear_token_state()
+    assert not paths["credentials"].exists()
+    assert not paths["preferences"].exists()
+
+
+@pytest.mark.skipif(
+    secret_store.secure_storage_backend() != "windows-dpapi",
+    reason="Legacy migration uses the Windows test store without touching Keychain.",
+)
+def test_legacy_plaintext_cache_is_migrated_and_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    paths["legacy"].write_text(
+        json.dumps(
+            {
+                "openai_key": "legacy-openai",
+                "hf_token": "legacy-hf",
+                "save_model_to_cache": False,
+                "remember_tokens": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    restored = secret_store.load_token_state()
+    assert restored["openai_key"] == "legacy-openai"
+    assert restored["hf_token"] == "legacy-hf"
+    assert not paths["legacy"].exists()
+    assert "legacy-openai" not in paths["credentials"].read_text(encoding="utf-8")
+
+    secret_store.clear_token_state()
+
+
+def test_unsupported_platform_refuses_secret_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _redirect_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(secret_store.sys, "platform", "linux")
+    with pytest.raises(secret_store.SecretStoreError, match="unavailable"):
+        secret_store.save_token_state(
+            openai_key="secret",
+            hf_token="token",
+            remember_tokens=True,
+        )
+    assert not (tmp_path / "token_cache.json").exists()
+
+
+def test_malformed_preferences_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    paths["preferences"].write_text("not-json", encoding="utf-8")
+    with pytest.raises(secret_store.SecretStoreError, match="malformed"):
+        secret_store.load_token_state()
+
+
+def test_invalid_legacy_plaintext_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    paths["legacy"].write_text('["not", "an", "object"]', encoding="utf-8")
+    monkeypatch.setattr(secret_store, "secure_storage_available", lambda: True)
+    with pytest.raises(secret_store.SecretStoreError, match="removed"):
+        secret_store.load_token_state()
+    assert not paths["legacy"].exists()

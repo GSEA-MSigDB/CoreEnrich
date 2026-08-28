@@ -1,0 +1,138 @@
+"""Layout reflow for the CoreEnrich / Annotate / Results tabs."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from PySide6.QtWidgets import (
+    QApplication,
+    QScrollArea,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from coreenrich.lea_gui import AnnotateTab, CoreEnrichTab, MainWindow, ResultsTab
+
+
+def _qt_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _build_tabs() -> tuple[QWidget, QTabWidget, CoreEnrichTab, AnnotateTab, ResultsTab]:
+    controller = MagicMock()
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    tabs = QTabWidget(host)
+    core = CoreEnrichTab(controller)
+    core.model.addItems(
+        [
+            "phi4",
+            "unsloth/Qwen3.6-27B-GGUF:Qwen3.6-27B-UD-Q4_K_XL.gguf",
+        ]
+    )
+    annotate = AnnotateTab(controller)
+    annotate.annotate_model.addItems(
+        [
+            "phi4",
+            "unsloth/Qwen3.6-27B-GGUF:Qwen3.6-27B-UD-Q4_K_XL.gguf",
+        ]
+    )
+    results = ResultsTab(controller)
+    tabs.addTab(
+        MainWindow._make_scrollable_tab_with_actions(core, core.action_bar),
+        "CoreEnrich",
+    )
+    tabs.addTab(
+        MainWindow._make_scrollable_tab_with_actions(
+            annotate, annotate.action_bar
+        ),
+        "Annotate",
+    )
+    tabs.addTab(results, "Results")
+    layout.addWidget(tabs, 1)
+    return host, tabs, core, annotate, results
+
+
+def _same_column_width(left: int, right: int, *, slack: int = 24) -> bool:
+    return abs(left - right) <= slack
+
+
+def test_form_fields_stretch_and_shrink_when_window_resizes():
+    app = _qt_app()
+    host, tabs, core, annotate, results = _build_tabs()
+    host.show()
+
+    host.resize(1100, 900)
+    app.processEvents()
+    wide_model = core.model.width()
+    wide_key = core.key.width()
+    wide_zip = core.zip_path.width()
+    wide_method = core.method.width()
+
+    assert wide_model > 400
+    assert wide_zip > 200
+    assert _same_column_width(wide_model, wide_key)
+    assert _same_column_width(wide_method, wide_key)
+
+    host.resize(520, 720)
+    app.processEvents()
+    narrow_model = core.model.width()
+    narrow_key = core.key.width()
+    narrow_zip = core.zip_path.width()
+
+    assert narrow_model < wide_model
+    assert narrow_key < wide_key
+    assert narrow_zip < wide_zip
+    assert narrow_zip >= 80
+    assert _same_column_width(narrow_model, narrow_key, slack=36)
+
+    tabs.setCurrentIndex(1)
+    app.processEvents()
+    assert annotate.annotate_model.width() >= 80
+    assert annotate.annotate_key.width() >= 80
+    assert abs(annotate.annotate_model.width() - annotate.annotate_key.width()) <= 36
+
+    tabs.setCurrentIndex(2)
+    host.resize(1100, 900)
+    app.processEvents()
+    wide_viewer = results.results_viewer.width()
+    wide_picker = results._results_picker_row.width()
+    assert wide_viewer > 900
+    assert wide_picker > 400
+
+    host.resize(520, 720)
+    app.processEvents()
+    assert results.results_viewer.width() < wide_viewer
+    assert results._results_picker_row.width() < wide_picker
+    assert results.results_file.width() >= 80
+
+
+def test_run_action_stays_outside_the_scroll_area():
+    app = _qt_app()
+    host, tabs, core, annotate, _results = _build_tabs()
+    host.show()
+    app.processEvents()
+
+    core_wrap = tabs.widget(0)
+    annotate_wrap = tabs.widget(1)
+    assert core.action_bar.parent() is core_wrap
+    assert annotate.action_bar.parent() is annotate_wrap
+    assert isinstance(core_wrap.layout().itemAt(0).widget(), QScrollArea)
+    assert core_wrap.layout().itemAt(1).widget() is core.action_bar
+    assert core.run_btn.objectName() == "primaryAction"
+    assert annotate.run_btn.objectName() == "primaryAction"
+
+
+def test_advanced_options_start_collapsed():
+    app = _qt_app()
+    _host, _tabs, core, annotate, _results = _build_tabs()
+    assert core._advanced_toggle is not None
+    assert core._advanced_toggle.isChecked() is False
+    assert annotate._annotate_advanced_toggle is not None
+    assert annotate._annotate_advanced_toggle.isChecked() is False
+    assert core.filter_preview.objectName() == "statusHint"

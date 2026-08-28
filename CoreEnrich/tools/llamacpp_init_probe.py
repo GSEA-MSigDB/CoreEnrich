@@ -1,6 +1,8 @@
 from pathlib import Path
 import sys, traceback
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+src = Path(__file__).resolve().parents[1] / "src"
+if str(src) not in sys.path:
+    sys.path.insert(0, str(src))
 from coreenrich import runtime
 p = r'E:\Documents\GitHub\CoreEnrich\model_cache\models--unsloth--Qwen3.6-27B-GGUF\snapshots\82d411acf4a06cfb8d9b073a5211bf410bfc29bf\Qwen3.6-27B-UD-Q4_K_XL.gguf'
 try:

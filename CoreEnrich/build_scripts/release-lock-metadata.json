@@ -1,0 +1,11 @@
+{
+  "files": {
+    "build_scripts/release_pins.json": "be4df12381eed09e8629e4ea4e42eb780df12d5a67a117a0bae425b5ea7495a8",
+    "build_scripts/requirements-release-no-llama.lock": "50b0278325d2c359b07c4b3ef01194fa41b83019aa42c79b2f849521721a04e9",
+    "build_scripts/requirements-release.lock": "200089b9650392bccf1ad8dff8893412a3c9a848dccf9fc7994a4f57ff61fe47",
+    "build_scripts/requirements-runtime-no-llama.lock": "43f566e75bbd1fca58e7a2ee704ac21107a055c7412a906db3837da63db555e4",
+    "pyproject.toml": "ad16898d44b9f03998c1eac4ed5151acccf0bebe9361d2f23a9dfcf4c0697d49",
+    "uv.lock": "b0fca1dfbd0e061ab9454e6a9dec82ded91bd0e3c4c778908e29a7a1ece5a6db"
+  },
+  "schema_version": 1
+}

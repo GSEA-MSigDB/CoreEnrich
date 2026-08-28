@@ -1,0 +1,479 @@
+"""Current-user credential persistence without plaintext token files."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import ctypes
+import json
+import os
+import subprocess
+import sys
+from ctypes import wintypes
+from pathlib import Path
+
+from coreenrich import lea_paths
+
+_SERVICE = "MSigDB.CoreEnrich"
+_OPENAI_ACCOUNT = "openai-api-key"
+_HF_ACCOUNT = "huggingface-token"
+_SCHEMA_VERSION = 1
+
+
+class SecretStoreError(RuntimeError):
+    """Credential persistence is unavailable or failed safely."""
+
+
+def secure_storage_backend() -> str | None:
+    if sys.platform == "win32":
+        return "windows-dpapi"
+    if sys.platform == "darwin":
+        return "macos-keychain"
+    return None
+
+
+def secure_storage_available() -> bool:
+    return secure_storage_backend() is not None
+
+
+def _windows_dpapi(data: bytes, *, decrypt: bool) -> bytes:
+    if sys.platform != "win32":
+        raise SecretStoreError("Windows DPAPI is available only on Windows.")
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_byte)),
+        ]
+
+    input_buffer = ctypes.create_string_buffer(data)
+    input_blob = DataBlob(
+        len(data), ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_byte))
+    )
+    output_blob = DataBlob()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    flags = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
+    if decrypt:
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(input_blob),
+            None,
+            None,
+            None,
+            None,
+            flags,
+            ctypes.byref(output_blob),
+        )
+    else:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(input_blob),
+            "CoreEnrich credentials",
+            None,
+            None,
+            None,
+            flags,
+            ctypes.byref(output_blob),
+        )
+    if not ok:
+        raise SecretStoreError(f"Windows DPAPI failed with error {ctypes.get_last_error()}.")
+    try:
+        return ctypes.string_at(output_blob.pbData, output_blob.cbData)
+    finally:
+        kernel32.LocalFree(output_blob.pbData)
+
+
+def _current_windows_sid() -> str:
+    result = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    row = next(csv.reader([result.stdout.strip()]), [])
+    if len(row) < 2 or not row[1].startswith("S-1-"):
+        raise SecretStoreError("Could not determine the current Windows user SID.")
+    return row[1]
+
+
+def harden_windows_acl(path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    sid = _current_windows_sid()
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    security_descriptor = ctypes.c_void_p()
+    descriptor_size = wintypes.DWORD()
+    sddl = f"D:P(A;;FA;;;{sid})"
+
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    convert.restype = wintypes.BOOL
+    if not convert(
+        sddl,
+        1,
+        ctypes.byref(security_descriptor),
+        ctypes.byref(descriptor_size),
+    ):
+        raise SecretStoreError(
+            "Could not construct an owner-only Windows security descriptor: "
+            f"{ctypes.WinError(ctypes.get_last_error())}"
+        )
+
+    dacl_present = wintypes.BOOL()
+    dacl_defaulted = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    try:
+        get_dacl = advapi32.GetSecurityDescriptorDacl
+        get_dacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.BOOL),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        get_dacl.restype = wintypes.BOOL
+        if not get_dacl(
+            security_descriptor,
+            ctypes.byref(dacl_present),
+            ctypes.byref(dacl),
+            ctypes.byref(dacl_defaulted),
+        ) or not dacl_present:
+            raise SecretStoreError(
+                "Could not read the owner-only Windows security descriptor."
+            )
+
+        set_security = advapi32.SetNamedSecurityInfoW
+        set_security.argtypes = [
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        set_security.restype = wintypes.DWORD
+        result = set_security(
+            str(path),
+            1,  # SE_FILE_OBJECT
+            0x00000004 | 0x80000000,  # DACL + protected DACL
+            None,
+            None,
+            dacl,
+            None,
+        )
+        if result:
+            raise SecretStoreError(
+                f"Could not apply an owner-only Windows ACL to {path}: "
+                f"{ctypes.WinError(result)}"
+            )
+    finally:
+        kernel32.LocalFree(security_descriptor)
+
+    verified_descriptor = ctypes.c_void_p()
+    verified_dacl = ctypes.c_void_p()
+    get_named = advapi32.GetNamedSecurityInfoW
+    get_named.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_named.restype = wintypes.DWORD
+    result = get_named(
+        str(path),
+        1,
+        0x00000004,
+        None,
+        None,
+        ctypes.byref(verified_dacl),
+        None,
+        ctypes.byref(verified_descriptor),
+    )
+    if result:
+        raise SecretStoreError(
+            f"Could not verify the Windows ACL for {path}: {ctypes.WinError(result)}"
+        )
+    rendered = wintypes.LPWSTR()
+    rendered_length = wintypes.ULONG()
+    try:
+        to_string = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        to_string.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        to_string.restype = wintypes.BOOL
+        if not to_string(
+            verified_descriptor,
+            1,
+            0x00000004,
+            ctypes.byref(rendered),
+            ctypes.byref(rendered_length),
+        ):
+            raise SecretStoreError(
+                f"Could not render the Windows ACL for verification: "
+                f"{ctypes.WinError(ctypes.get_last_error())}"
+            )
+        actual_sddl = rendered.value or ""
+        expected_ace = f"(A;;FA;;;{sid})"
+        if (
+            not actual_sddl.startswith("D:P")
+            or actual_sddl.count("(") != 1
+            or expected_ace not in actual_sddl
+        ):
+            raise SecretStoreError(
+                f"Owner-only Windows ACL verification failed for {path}."
+            )
+    finally:
+        if rendered:
+            kernel32.LocalFree(rendered)
+        if verified_descriptor:
+            kernel32.LocalFree(verified_descriptor)
+
+
+def _write_private_payload(path: Path, payload: dict) -> None:
+    lea_paths.write_private_json(path, payload)
+    harden_windows_acl(path)
+
+
+def _security_command(args: list[str], *, allow_missing: bool = False) -> str:
+    result = subprocess.run(
+        ["security", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0 and not allow_missing:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise SecretStoreError(f"macOS Keychain operation failed: {detail}")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _macos_set(account: str, value: str) -> None:
+    if value:
+        _security_command(
+            [
+                "add-generic-password",
+                "-U",
+                "-s",
+                _SERVICE,
+                "-a",
+                account,
+                "-w",
+                value,
+            ]
+        )
+    else:
+        _security_command(
+            ["delete-generic-password", "-s", _SERVICE, "-a", account],
+            allow_missing=True,
+        )
+
+
+def _macos_get(account: str) -> str:
+    return _security_command(
+        ["find-generic-password", "-s", _SERVICE, "-a", account, "-w"],
+        allow_missing=True,
+    )
+
+
+def _save_secret_values(openai_key: str, hf_token: str) -> None:
+    backend = secure_storage_backend()
+    if backend == "windows-dpapi":
+        plaintext = json.dumps(
+            {
+                "schema_version": _SCHEMA_VERSION,
+                "openai_key": openai_key,
+                "hf_token": hf_token,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        encrypted = _windows_dpapi(plaintext, decrypt=False)
+        _write_private_payload(
+            lea_paths.get_credential_store_path(),
+            {
+                "schema_version": _SCHEMA_VERSION,
+                "backend": backend,
+                "ciphertext": base64.b64encode(encrypted).decode("ascii"),
+            },
+        )
+        return
+    if backend == "macos-keychain":
+        _macos_set(_OPENAI_ACCOUNT, openai_key)
+        _macos_set(_HF_ACCOUNT, hf_token)
+        return
+    raise SecretStoreError(
+        "Secure credential persistence is unavailable on this platform; "
+        "use environment variables or session-only fields."
+    )
+
+
+def _load_secret_values() -> tuple[str, str]:
+    backend = secure_storage_backend()
+    if backend == "windows-dpapi":
+        path = lea_paths.get_credential_store_path()
+        if not path.is_file():
+            return "", ""
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(payload, dict)
+                or payload.get("schema_version") != _SCHEMA_VERSION
+                or payload.get("backend") != backend
+            ):
+                raise ValueError("Unexpected credential-store schema or backend.")
+            encrypted = base64.b64decode(payload["ciphertext"], validate=True)
+            plaintext = _windows_dpapi(encrypted, decrypt=True)
+            decoded = json.loads(plaintext.decode("utf-8"))
+            if (
+                not isinstance(decoded, dict)
+                or decoded.get("schema_version") != _SCHEMA_VERSION
+            ):
+                raise ValueError("Unexpected decrypted credential schema.")
+        except (
+            OSError,
+            KeyError,
+            TypeError,
+            UnicodeDecodeError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+            raise SecretStoreError("Stored Windows credentials are unreadable.") from exc
+        return (
+            str(decoded.get("openai_key") or ""),
+            str(decoded.get("hf_token") or ""),
+        )
+    if backend == "macos-keychain":
+        return _macos_get(_OPENAI_ACCOUNT), _macos_get(_HF_ACCOUNT)
+    return "", ""
+
+
+def save_token_state(
+    *,
+    openai_key: str,
+    hf_token: str,
+    remember_tokens: bool,
+) -> None:
+    """Persist secrets in the OS-backed store and preferences separately."""
+    if not remember_tokens:
+        clear_token_state()
+        return
+    _save_secret_values(openai_key.strip(), hf_token.strip())
+    _write_private_payload(
+        lea_paths.get_token_preferences_path(),
+        {
+            "schema_version": _SCHEMA_VERSION,
+            "backend": secure_storage_backend(),
+            "remember_tokens": True,
+        },
+    )
+    lea_paths.get_token_cache_path().unlink(missing_ok=True)
+
+
+def _read_preferences() -> dict:
+    path = lea_paths.get_token_preferences_path()
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SecretStoreError("Stored credential preferences are unreadable.") from exc
+    except json.JSONDecodeError as exc:
+        raise SecretStoreError("Stored credential preferences are malformed.") from exc
+    if not isinstance(payload, dict):
+        raise SecretStoreError("Stored credential preferences must be a JSON object.")
+    if payload.get("schema_version") != _SCHEMA_VERSION:
+        raise SecretStoreError("Stored credential preferences use an unsupported schema.")
+    if payload.get("backend") != secure_storage_backend():
+        raise SecretStoreError(
+            "Stored credential preferences belong to a different secure-storage backend."
+        )
+    return payload
+
+
+def _migrate_legacy_plaintext() -> dict | None:
+    legacy = lea_paths.get_token_cache_path()
+    if not legacy.is_file() or not secure_storage_available():
+        return None
+    try:
+        payload = json.loads(legacy.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SecretStoreError("Legacy plaintext credentials are unreadable.") from exc
+    except json.JSONDecodeError as exc:
+        try:
+            legacy.unlink()
+        except OSError as remove_exc:
+            raise SecretStoreError(
+                "Legacy plaintext credentials are malformed and could not be removed."
+            ) from remove_exc
+        raise SecretStoreError(
+            "Malformed legacy plaintext credentials were removed; re-enter credentials."
+        ) from exc
+    if not isinstance(payload, dict):
+        try:
+            legacy.unlink(missing_ok=True)
+        except OSError as remove_exc:
+            raise SecretStoreError(
+                "Invalid legacy plaintext credentials could not be removed."
+            ) from remove_exc
+        raise SecretStoreError(
+            "Invalid legacy plaintext credentials were removed; re-enter credentials."
+        )
+    if not payload.get("remember_tokens"):
+        legacy.unlink(missing_ok=True)
+        return None
+    save_token_state(
+        openai_key=str(payload.get("openai_key") or ""),
+        hf_token=str(payload.get("hf_token") or ""),
+        remember_tokens=True,
+    )
+    return payload
+
+
+def load_token_state() -> dict:
+    """Load remembered state and migrate any legacy plaintext file once."""
+    migrated = _migrate_legacy_plaintext()
+    preferences = _read_preferences()
+    remember = bool(preferences.get("remember_tokens"))
+    if not remember:
+        return {
+            "openai_key": "",
+            "hf_token": "",
+            "remember_tokens": False,
+        }
+    openai_key, hf_token = _load_secret_values()
+    return {
+        "openai_key": openai_key,
+        "hf_token": hf_token,
+        "remember_tokens": True,
+    }
+
+
+def clear_token_state() -> None:
+    """Delete secure credentials, non-secret preferences, and legacy plaintext."""
+    backend = secure_storage_backend()
+    if backend == "macos-keychain":
+        _macos_set(_OPENAI_ACCOUNT, "")
+        _macos_set(_HF_ACCOUNT, "")
+    for path in (
+        lea_paths.get_credential_store_path(),
+        lea_paths.get_token_preferences_path(),
+        lea_paths.get_token_cache_path(),
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SecretStoreError(f"Could not delete stored credential state: {path}") from exc

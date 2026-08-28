@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+src = Path(__file__).resolve().parents[1] / "src"
+if str(src) not in sys.path:
+    sys.path.insert(0, str(src))
 from coreenrich import llama_fit
 
 # Embedded metadata (from test runner)
@@ -27,8 +29,10 @@ print('Estimating fit...')
 res = llama_fit.estimate_fit_for_model('dummy-path.gguf', model_meta=model_meta, per_layer_bytes_override=per_layer)
 print(res)
 
-# Save to cache under repo_id key (simulate runtime behavior)
-key = 'unsloth/Qwen3.6-27B-GGUF'
-llama_fit.set_cached_fit_for_model(key, res)
-print('Saved cache entry for key:', key)
-print('Cache path:', llama_fit.default_user_fit_cache_path())
+if "--write-cache" in sys.argv:
+    key = 'unsloth/Qwen3.6-27B-GGUF'
+    llama_fit.set_cached_fit_for_model(key, res)
+    print('Saved cache entry for key:', key)
+    print('Cache path:', llama_fit.default_user_fit_cache_path())
+else:
+    print('Skipping user cache write (pass --write-cache to persist).')
