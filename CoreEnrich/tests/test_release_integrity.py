@@ -305,7 +305,13 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     assert "verify-manifest" in build_workflow
     assert "attest-build-provenance@977bb373" in build_workflow
     assert "actions/checkout@v" not in build_workflow
-    assert "actions/setup-python@v" not in build_workflow
+    assert "actions/setup-python@" not in test_workflow
+    assert "actions/setup-python@" not in build_workflow
+    assert "actions/setup-python@" not in publish_workflow
+    pin = release_integrity.pinned_python_version()
+    for workflow in (test_workflow, build_workflow, publish_workflow):
+        assert "astral-sh/setup-uv@" in workflow
+        assert f'python-version: "{pin}"' in workflow
     assert "smoke-frozen" in (
         BUILD_SCRIPTS / "build_release_windows.ps1"
     ).read_text(encoding="utf-8")
@@ -366,6 +372,7 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "--require-hashes" in windows
     assert "--no-build-isolation" in windows
     assert "verify-lock-metadata" in windows
+    assert "uv python install" in windows
     assert "MAX_PATH" in windows
     assert "Initialize-ShortNativeBuildTemp" in windows
     assert "Get-IsolatedWindowsPath" in windows

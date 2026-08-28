@@ -61,6 +61,14 @@ function Resolve-PinnedPython {
     $Uv = Get-Command uv -ErrorAction SilentlyContinue
     if ($Uv) {
         $UvPython = & $Uv.Source python find $ExpectedVersion 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($UvPython)) {
+            Write-Host "Installing pinned Python $ExpectedVersion with uv"
+            & $Uv.Source python install $ExpectedVersion
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+                Write-Error "uv python install $ExpectedVersion failed with exit code $LASTEXITCODE"
+            }
+            $UvPython = & $Uv.Source python find $ExpectedVersion 2>$null
+        }
         if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($UvPython)) {
             $Candidates += "$UvPython".Trim()
         }
