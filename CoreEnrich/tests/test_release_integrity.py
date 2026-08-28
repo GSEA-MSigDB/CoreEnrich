@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -376,6 +377,8 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "MAX_PATH" in windows
     assert "Initialize-ShortNativeBuildTemp" in windows
     assert "Get-IsolatedWindowsPath" in windows
+    assert "Require-VisualStudio2026" in windows
+    assert "Visual Studio 18 2026" in windows
     assert "--require-hashes" in macos
     assert "verify-lock-metadata" in macos
     assert "write-sbom" in windows
@@ -385,6 +388,51 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "verify-universal2" in macos
     assert "abetlen.github.io" not in universal
     assert "verify_file_digest" in universal
+
+
+def _pip_lock_package_names(path: Path) -> set[str]:
+    names: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("--"):
+            continue
+        if "==" not in stripped:
+            continue
+        names.add(stripped.split("==", 1)[0].lower().replace("_", "-"))
+    return names
+
+
+def test_frozen_macos_native_wheels_include_intel():
+    with (BUILD_SCRIPTS.parent / "uv.lock").open("rb") as handle:
+        lock = tomllib.load(handle)
+    packages = {pkg["name"]: pkg for pkg in lock["package"]}
+    freeze_names = _pip_lock_package_names(
+        BUILD_SCRIPTS / "requirements-release-no-llama.lock"
+    ) | _pip_lock_package_names(
+        BUILD_SCRIPTS / "requirements-runtime-no-llama.lock"
+    )
+    missing: list[str] = []
+    for name in sorted(freeze_names):
+        pkg = packages.get(name)
+        if pkg is None:
+            continue
+        macos = [
+            wheel["url"]
+            for wheel in pkg.get("wheels") or []
+            if "macosx" in wheel.get("url", "")
+        ]
+        if not macos:
+            continue
+        has_intel = any(
+            "x86_64" in url or "universal2" in url for url in macos
+        )
+        has_arm = any("arm64" in url or "universal2" in url for url in macos)
+        if has_arm and not has_intel:
+            missing.append(f"{name}=={pkg['version']}")
+    assert not missing, (
+        "macOS freeze requires Intel or universal2 wheels for: "
+        + ", ".join(missing)
+    )
 
 
 def test_universal2_llama_builds_use_architecture_native_pythons(

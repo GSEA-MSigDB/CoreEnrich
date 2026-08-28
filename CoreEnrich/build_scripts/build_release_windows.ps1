@@ -51,45 +51,22 @@ function Get-PythonVersion {
 
 function Resolve-PinnedPython {
     param([Parameter(Mandatory = $true)][string]$ExpectedVersion)
-    $Candidates = @()
-    foreach ($EnvName in @("COREENRICH_PYTHON", "PYTHON")) {
-        $EnvValue = [Environment]::GetEnvironmentVariable($EnvName)
-        if (-not [string]::IsNullOrWhiteSpace($EnvValue)) {
-            $Candidates += $EnvValue
-        }
-    }
     $Uv = Get-Command uv -ErrorAction SilentlyContinue
-    if ($Uv) {
-        $UvPython = & $Uv.Source python find $ExpectedVersion 2>$null
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($UvPython)) {
-            Write-Host "Installing pinned Python $ExpectedVersion with uv"
-            & $Uv.Source python install $ExpectedVersion
-            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-                Write-Error "uv python install $ExpectedVersion failed with exit code $LASTEXITCODE"
-            }
-            $UvPython = & $Uv.Source python find $ExpectedVersion 2>$null
-        }
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($UvPython)) {
-            $Candidates += "$UvPython".Trim()
-        }
+    if (-not $Uv) {
+        Write-Error "uv is required for release builds. Install uv, then re-run."
     }
-    $PathPython = Get-Command python -ErrorAction SilentlyContinue
-    if ($PathPython) {
-        $Candidates += $PathPython.Source
+    Invoke-Native "uv python install $ExpectedVersion" {
+        & $Uv.Source python install $ExpectedVersion
     }
-    foreach ($Candidate in $Candidates) {
-        if (-not (Test-Path $Candidate)) { continue }
-        $Found = Get-PythonVersion $Candidate
-        if ($Found -eq $ExpectedVersion) {
-            return $Candidate
-        }
+    $HostPython = "$(& $Uv.Source python find $ExpectedVersion)".Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($HostPython) -or -not (Test-Path $HostPython)) {
+        Write-Error "uv python find $ExpectedVersion failed."
     }
-    Write-Error @"
-Python $ExpectedVersion is required for release builds.
-PATH currently has Anaconda/other Python. Install the pin with:
-  uv python install $ExpectedVersion
-or set COREENRICH_PYTHON to that interpreter.
-"@
+    $Found = Get-PythonVersion $HostPython
+    if ($Found -ne $ExpectedVersion) {
+        Write-Error "Expected Python $ExpectedVersion, uv provided $Found ($HostPython)."
+    }
+    return $HostPython
 }
 
 function Invoke-BuildCleanup {
@@ -114,25 +91,25 @@ function Find-Vswhere {
     return $null
 }
 
-function Require-VisualStudio2022 {
+function Require-VisualStudio2026 {
     $InstallHint = @"
-Install Visual Studio 2022 Build Tools with the C++ workload, then reopen this
+Install Visual Studio 2026 Build Tools with the C++ workload, then reopen this
 terminal and re-run the release script:
 
-  winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  winget install --id Microsoft.VisualStudio.2026.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 
 The Desktop development with C++ workload (MSVC x64, Windows SDK, CMake) is required.
 "@
     $Vswhere = Find-Vswhere
     if ([string]::IsNullOrWhiteSpace($Vswhere)) {
         Write-Error @"
-Visual Studio 2022 is required to build the pinned llama-cpp-python Vulkan wheel.
-CMake generator 'Visual Studio 17 2022' found no install on this machine.
+Visual Studio 2026 is required to build the pinned llama-cpp-python Vulkan wheel.
+CMake generator 'Visual Studio 18 2026' found no install on this machine.
 
 $InstallHint
 "@
     }
-    $InstallPath = & $Vswhere -latest -products * -version "[17.0,18.0)" `
+    $InstallPath = & $Vswhere -latest -products * -version "[18.0,19.0)" `
         -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
         -property installationPath
     if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
@@ -141,12 +118,12 @@ $InstallHint
     $InstallPath = "$InstallPath".Trim()
     if ([string]::IsNullOrWhiteSpace($InstallPath) -or -not (Test-Path $InstallPath)) {
         Write-Error @"
-Visual Studio 2022 is present but the MSVC x64 C++ toolchain is missing.
+Visual Studio 2026 is present but the MSVC x64 C++ toolchain is missing.
 
 $InstallHint
 "@
     }
-    Write-Host "Using Visual Studio 2022 C++ toolchain: $InstallPath"
+    Write-Host "Using Visual Studio 2026 C++ toolchain: $InstallPath"
 }
 
 function Test-WritableDirectory {
@@ -248,7 +225,7 @@ $LlamaPin = $ReleasePins.llama_cpp_python
 $HostPython = Resolve-PinnedPython -ExpectedVersion $ExpectedPythonVersion
 $HostPythonVersion = Get-PythonVersion $HostPython
 Write-Host "Using pinned host Python $HostPythonVersion : $HostPython"
-Require-VisualStudio2022
+Require-VisualStudio2026
 
 Invoke-Native "verify release lock metadata" {
     & $HostPython $IntegrityScript verify-lock-metadata --project-root $RootDir --metadata $LockMetadata
@@ -325,7 +302,7 @@ $env:VULKAN_SDK = $VulkanSdkDir
 $env:LEA_BUNDLE_VULKAN = "1"
 $env:FORCE_CMAKE = "1"
 $env:CMAKE_ARGS = "-DGGML_VULKAN=ON -DGGML_METAL=OFF"
-$env:CMAKE_GENERATOR = "Visual Studio 17 2022"
+$env:CMAKE_GENERATOR = "Visual Studio 18 2026"
 $env:CMAKE_GENERATOR_PLATFORM = "x64"
 
 try {

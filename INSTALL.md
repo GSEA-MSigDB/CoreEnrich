@@ -35,13 +35,13 @@ Use this only to run or develop from the git tree. It is not how the
 application is packaged. CPython 3.11 is required.
 
 `llama-cpp-python` builds from source, so a C/C++ toolchain is required:
-Visual Studio 2022 Build Tools with the Desktop C++ workload on Windows,
+Visual Studio 2026 Build Tools with the Desktop C++ workload on Windows,
 Xcode Command Line Tools on macOS, or GCC/Clang plus CMake on Linux.
 
 On Windows, install the toolchain first:
 
 ```powershell
-winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id Microsoft.VisualStudio.2026.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
 Then:

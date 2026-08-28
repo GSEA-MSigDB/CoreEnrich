@@ -43,9 +43,9 @@ dependencies = [
     "jinja2>=3.1.0",
     "markdown2>=2.5.0",
     
-    # Optional Pandas Accelerators (Keep only if explicitly needed)
-    "numexpr>=2.8.0",
-    "bottleneck>=1.4.2"
+    # Optional Pandas accelerator. bottleneck>=1.4 ships no macOS x86_64
+    # wheels, so it cannot be frozen into the universal2 app.
+    "numexpr>=2.8.0"
 ]
 
 [project.optional-dependencies]

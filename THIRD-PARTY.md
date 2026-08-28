@@ -32,7 +32,6 @@ installed package metadata for the authoritative text.
 | jinja2 | BSD-3-Clause | HTML reports |
 | markdown2 | MIT | Markdown rendering |
 | numexpr | MIT | pandas accelerator |
-| bottleneck | BSD-2-Clause | pandas accelerator |
 
 ## Build dependencies
 
