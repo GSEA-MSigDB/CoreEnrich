@@ -2,13 +2,11 @@
 # macOS release: universal2 Python 3.11, pyproject wheels, llama (arm Metal + x86 build), PyInstaller.
 set -euo pipefail
 
-PLATFORMS_X86="macosx_13_0_x86_64"
-PLATFORMS_ARM="macosx_13_0_arm64"
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PINS="${SCRIPT_DIR}/release_pins.json"
-PBS_RELEASE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["python_standalone"]["release"])' "${PINS}")"
-PBS_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["python_standalone"]["version"])' "${PINS}")"
+read -r PBS_RELEASE PBS_VERSION <<EOF
+$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["python_standalone"]; print(p["release"], p["version"])' "${PINS}")
+EOF
 PYTHON_MM="${PBS_VERSION%.*}"
 ROOT="${SCRIPT_DIR}"
 while [[ "${ROOT}" != "/" && ! -f "${ROOT}/pyproject.toml" ]]; do
@@ -122,21 +120,6 @@ if failures:
 PYEOF
 }
 
-install_universal2_wheels() {
-  local py="${1}"
-  "${py}" "${SCRIPT_DIR}/universal2_wheels.py" \
-    --project-root "${ROOT}" \
-    --venv-python "${py}" \
-    --arm-python "${PY_ARM}" \
-    --x86-python "${PY_X86}" \
-    --downloads "${DOWNLOADS}" \
-    --requirements-lock "${RUNTIME_REQUIREMENTS}" \
-    --pins "${PINS}" \
-    --sdkroot "${SDKROOT}" \
-    --platforms-x86 ${PLATFORMS_X86} \
-    --platforms-arm ${PLATFORMS_ARM}
-}
-
 # --- main ---
 
 echo "Project root: ${ROOT}"
@@ -150,7 +133,6 @@ python3 "${CLEAN}" --project-root "${ROOT}"
 install_universal2_python
 
 PY="${VENV}/bin/python3"
-[[ -x "${PY}" ]] || PY="${VENV}/bin/python"
 "${PY}" -c "import platform; assert platform.python_version() == '${PBS_VERSION}', platform.python_version()"
 "${PY_ARM}" -c "import platform; assert platform.python_version() == '${PBS_VERSION}' and platform.machine() == 'arm64', (platform.python_version(), platform.machine())"
 "${PY_X86}" -c "import platform; assert platform.python_version() == '${PBS_VERSION}' and platform.machine() == 'x86_64', (platform.python_version(), platform.machine())"
@@ -166,7 +148,13 @@ echo "Using release Python: ${PY} ($("${PY}" -c 'import sys; print(f"{sys.versio
 "${PY_X86}" -m pip install --require-hashes --only-binary=:all: \
   --no-cache-dir -r "${RELEASE_REQUIREMENTS}"
 export SDKROOT="$(xcrun --show-sdk-path)"
-install_universal2_wheels "${PY}"
+"${PY}" "${SCRIPT_DIR}/universal2_wheels.py" \
+  --venv-python "${PY}" \
+  --arm-python "${PY_ARM}" \
+  --x86-python "${PY_X86}" \
+  --downloads "${DOWNLOADS}" \
+  --requirements-lock "${RUNTIME_REQUIREMENTS}" \
+  --pins "${PINS}"
 "${PY}" -m pip install --no-deps --no-build-isolation .
 "${PY}" -m pip check
 
@@ -181,34 +169,21 @@ echo "Running PyInstaller (dist=${DIST})..."
   "${SPEC}"
 
 APP="${DIST}/CoreEnrich.app"
-ONEDIR="${DIST}/CoreEnrich"
-SMOKE_EXE=""
-if [[ -d "${APP}" ]]; then
-  if [[ -x "${APP}/Contents/MacOS/CoreEnrich" ]]; then
-    SMOKE_EXE="${APP}/Contents/MacOS/CoreEnrich"
-  fi
-  echo "macOS release build complete."
-  echo "  App bundle: ${APP}"
-elif [[ -e "${ONEDIR}/CoreEnrich" || -e "${ONEDIR}/CoreEnrich.exe" ]]; then
-  echo "ERROR: PyInstaller created onedir at ${ONEDIR} but not ${APP}" >&2
-  echo "Check CoreEnrich.spec BUNDLE configuration." >&2
-  exit 1
-else
-  echo "ERROR: PyInstaller produced no bundle under ${DIST}" >&2
+SMOKE_EXE="${APP}/Contents/MacOS/CoreEnrich"
+if [[ ! -d "${APP}" || ! -x "${SMOKE_EXE}" ]]; then
+  echo "ERROR: expected ${APP} with executable ${SMOKE_EXE}" >&2
   ls -la "${DIST}" 2>/dev/null || true
   exit 1
 fi
-if [[ -z "${SMOKE_EXE}" ]]; then
-  echo "ERROR: Frozen executable not found for smoke test." >&2
-  exit 1
-fi
+echo "macOS release build complete."
+echo "  App bundle: ${APP}"
 "${PY}" "${INTEGRITY}" verify-universal2 --root "${APP}"
 for arch in arm64 x86_64; do
   "${PY}" "${INTEGRITY}" smoke-frozen \
     --exe "${SMOKE_EXE}" \
     --architecture "${arch}"
   "${PY}" "${INTEGRITY}" smoke-frozen-gui \
-    --exe "${APP}/Contents/MacOS/CoreEnrich" \
+    --exe "${SMOKE_EXE}" \
     --architecture "${arch}"
 done
 for doc in readme.md INSTALL.md PRIVACY.md RELEASE.md THIRD-PARTY.md; do

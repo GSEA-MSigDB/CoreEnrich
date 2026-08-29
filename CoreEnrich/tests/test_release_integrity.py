@@ -436,11 +436,8 @@ def test_frozen_macos_native_wheels_include_intel():
     )
 
 
-def test_universal2_llama_builds_use_architecture_native_pythons(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def _universal2_builder(tmp_path: Path) -> universal2_wheels.Universal2WheelBuilder:
     config = universal2_wheels.Config(
-        project_root=tmp_path,
         venv_python=tmp_path / "universal-python",
         arm_python=tmp_path / "arm-python",
         x86_python=tmp_path / "x86-python",
@@ -451,7 +448,14 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
         llama_url="https://example.invalid/llama.tar.gz",
         llama_sha256="a" * 64,
     )
-    builder = universal2_wheels.Universal2WheelBuilder(config)
+    return universal2_wheels.Universal2WheelBuilder(config)
+
+
+def test_universal2_llama_builds_use_architecture_native_pythons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    builder = _universal2_builder(tmp_path)
+    config = builder.config
     source = tmp_path / "llama.tar.gz"
     calls: list[tuple[Path, dict[str, str]]] = []
 
@@ -462,12 +466,18 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
     monkeypatch.setenv("OPENSSL_ROOT_DIR", "/opt/homebrew/opt/openssl@3")
     monkeypatch.setattr(builder, "_verified_llama_sdist", lambda: source)
 
-    def fake_run_pip(python: Path, *_args: str, env=None):
+    def fake_run_pip(python: Path, *args: str, env=None):
         calls.append((python, env or {}))
+        dest = Path(args[args.index("-w") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        arch = "arm64" if python == config.arm_python else "x86_64"
+        (
+            dest / f"llama_cpp_python-0.3.34-py3-none-macosx_13_0_{arch}.whl"
+        ).write_bytes(b"whl")
 
     monkeypatch.setattr(universal2_wheels, "run_pip", fake_run_pip)
-    builder._build_llama_arm()
-    builder._build_llama_x86()
+    builder._build_llama(config.arm_python, config.w_arm, "arm64")
+    builder._build_llama(config.x86_python, config.w_x86, "x86_64")
 
     assert [call[0] for call in calls] == [config.arm_python, config.x86_python]
     arm_env = calls[0][1]
@@ -482,3 +492,69 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
     assert "/opt/homebrew" not in x86_env.get("PKG_CONFIG_PATH", "")
     assert "OPENSSL_ROOT_DIR" not in x86_env
     assert "/usr/bin" in x86_env.get("PATH", "")
+
+
+def test_find_wheel_matches_pip_platform_filenames(tmp_path: Path):
+    builder = _universal2_builder(tmp_path)
+    arm_wheel = (
+        builder.config.w_arm
+        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_arm64.whl"
+    )
+    x86_wheel = (
+        builder.config.w_x86
+        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_x86_64.whl"
+    )
+    arm_wheel.parent.mkdir(parents=True)
+    x86_wheel.parent.mkdir(parents=True)
+    arm_wheel.write_bytes(b"arm")
+    x86_wheel.write_bytes(b"x86")
+    (
+        builder.config.w_arm
+        / "llama_cpp_python-0.3.33-py3-none-macosx_13_0_arm64.whl"
+    ).write_bytes(b"old")
+
+    assert (
+        universal2_wheels.find_wheel(
+            builder.config.w_arm, "llama-cpp-python", "0.3.34"
+        )
+        == arm_wheel
+    )
+    assert (
+        universal2_wheels.find_wheel(
+            builder.config.w_x86, "llama-cpp-python", "0.3.34"
+        )
+        == x86_wheel
+    )
+
+
+def test_native_wheels_merge_and_portable_wheels_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    builder = _universal2_builder(tmp_path)
+    for directory in (
+        builder.config.w_arm,
+        builder.config.w_x86,
+        builder.config.w_fat,
+    ):
+        directory.mkdir(parents=True)
+    arm_wheel = (
+        builder.config.w_arm
+        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_arm64.whl"
+    )
+    x86_wheel = (
+        builder.config.w_x86
+        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_x86_64.whl"
+    )
+    portable = builder.config.w_arm / "requests-2.34.2-py3-none-any.whl"
+    arm_wheel.write_bytes(b"arm")
+    x86_wheel.write_bytes(b"x86")
+    portable.write_bytes(b"any")
+    merged: list[tuple[Path, Path]] = []
+
+    def fake_merge(x86: Path, arm: Path) -> None:
+        merged.append((x86, arm))
+
+    monkeypatch.setattr(builder, "_merge_wheels", fake_merge)
+    builder._emit_fat_wheels()
+    assert merged == [(x86_wheel, arm_wheel)]
+    assert (builder.config.w_fat / portable.name).read_bytes() == b"any"
