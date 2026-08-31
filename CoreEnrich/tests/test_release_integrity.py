@@ -306,6 +306,8 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     assert "build_release_macos.sh" in build_workflow
     assert "verify-manifest" in build_workflow
     assert "attest-build-provenance@977bb373" in build_workflow
+    assert "github.event.repository.visibility == 'public'" in build_workflow
+    assert "github.event.repository.visibility == 'public'" in publish_workflow
     assert "actions/checkout@v" not in build_workflow
     assert "actions/setup-python@" not in test_workflow
     assert "actions/setup-python@" not in build_workflow

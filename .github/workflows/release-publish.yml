@@ -91,7 +91,9 @@ jobs:
             Remove-Item Env:WINDOWS_CERTIFICATE_PFX -ErrorAction SilentlyContinue
             Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
           }
+      # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        if: github.event.repository.visibility == 'public'
         with:
           subject-path: ${{ runner.temp }}/CoreEnrich-windows-signed.zip
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -185,7 +187,9 @@ jobs:
           mkdir -p "${stage}"
           cp -a dist/. "${stage}/"
           tar -czf "${archive}" -C "${stage}" .
+      # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        if: github.event.repository.visibility == 'public'
         with:
           subject-path: ${{ runner.temp }}/CoreEnrich-macos-signed.tar.gz
       - name: Delete temporary Apple keychain

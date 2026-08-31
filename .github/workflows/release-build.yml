@@ -64,8 +64,9 @@ jobs:
           python build_scripts/release_integrity.py verify-manifest `
             --root $verify `
             --manifest (Join-Path $verify "release-manifest.json")
+      # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event.repository.visibility == 'public'
         with:
           subject-path: ${{ runner.temp }}/CoreEnrich-windows-unsigned.zip
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -108,8 +109,9 @@ jobs:
           python3 build_scripts/release_integrity.py verify-manifest \
             --root "${verify}" \
             --manifest "${verify}/release-manifest.json"
+      # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event.repository.visibility == 'public'
         with:
           subject-path: ${{ runner.temp }}/CoreEnrich-macos-unsigned.tar.gz
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
