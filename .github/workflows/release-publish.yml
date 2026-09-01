@@ -42,6 +42,7 @@ jobs:
         with:
           version: "0.11.32"
           python-version: "3.11.15"
+          enable-cache: false
       - name: Build frozen application
         shell: pwsh
         run: ./build_scripts/build_release_windows.ps1
@@ -123,6 +124,7 @@ jobs:
         with:
           version: "0.11.32"
           python-version: "3.11.15"
+          enable-cache: false
       - name: Build frozen application
         run: bash build_scripts/build_release_macos.sh
       - name: Require and import Apple signing certificate

@@ -316,6 +316,8 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     for workflow in (test_workflow, build_workflow, publish_workflow):
         assert "astral-sh/setup-uv@" in workflow
         assert f'python-version: "{pin}"' in workflow
+    assert "enable-cache: false" in build_workflow
+    assert "enable-cache: false" in publish_workflow
     assert "smoke-frozen" in (
         BUILD_SCRIPTS / "build_release_windows.ps1"
     ).read_text(encoding="utf-8")
@@ -382,6 +384,9 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "Get-IsolatedWindowsPath" in windows
     assert "Require-VisualStudio2026" in windows
     assert "Visual Studio 18 2026" in windows
+    assert "--confirm-command" in windows
+    assert '"install"' in windows
+    assert "copy_only=1" in windows
     assert "--require-hashes" in macos
     assert "verify-lock-metadata" in macos
     assert "write-sbom" in windows

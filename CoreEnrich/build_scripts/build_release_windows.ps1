@@ -290,7 +290,14 @@ if ([string]::IsNullOrWhiteSpace($VulkanSdkDir)) {
 
     Write-Host "Running Vulkan SDK installer (unattended)..."
     $InstallDir = "C:\VulkanSDK\pinned"
-    $InstallerArgs = @("--root", $InstallDir, "--accept-licenses", "--default-answer", "--confirm-command")
+    $InstallerArgs = @(
+        "--root", $InstallDir,
+        "--accept-licenses",
+        "--default-answer",
+        "--confirm-command",
+        "install",
+        "copy_only=1"
+    )
     $Process = Start-Process -FilePath $InstallerPath -ArgumentList $InstallerArgs -Wait -NoNewWindow -PassThru
     if ($Process.ExitCode -ne 0) {
         Write-Error "Vulkan SDK installer failed with exit code $($Process.ExitCode)"
