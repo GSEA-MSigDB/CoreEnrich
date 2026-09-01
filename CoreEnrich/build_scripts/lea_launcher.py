@@ -64,6 +64,22 @@ _prefer_bundled_native_libs()
 _extend_path_for_llama_cpp()
 
 
+def _llama_gpu_backend_built() -> bool:
+    """True when ggml-vulkan/ggml-metal was compiled in; ignores live GPU presence."""
+    stem = {"win32": "ggml-vulkan", "darwin": "ggml-metal"}.get(sys.platform, "")
+    if not stem:
+        return False
+    try:
+        import llama_cpp
+
+        lib = Path(llama_cpp.__file__).resolve().parent / "lib"
+    except Exception:
+        return False
+    return lib.is_dir() and any(
+        stem in path.name.lower() for path in lib.iterdir() if path.is_file()
+    )
+
+
 def _llama_smoke_main() -> None:
     try:
         from coreenrich.lea_io import ensure_stdio_streams
@@ -90,7 +106,11 @@ def _llama_smoke_main() -> None:
     except Exception as e:
         print(f"LLAMA_GPU_PROBE_ERR={e!r}", flush=True)
         raise SystemExit(1) from e
-    print(f"LLAMA_CPP_IMPORT_OK=1 GPU_OFFLOAD={int(gpu)}", flush=True)
+    print(
+        f"LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND={int(_llama_gpu_backend_built())} "
+        f"GPU_OFFLOAD={int(gpu)}",
+        flush=True,
+    )
     raise SystemExit(0)
 
 

@@ -135,7 +135,7 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
                 stderr="",
             )
         return subprocess.CompletedProcess(
@@ -152,13 +152,34 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
     assert "RUNTIME_MPL_PIL_OK=1" in output
 
 
+def test_frozen_smoke_requires_gpu_backend_not_live_device(monkeypatch):
+    def fake_run(_exe, argument):
+        if argument == "--lea-smoke-llama":
+            return subprocess.CompletedProcess(
+                [],
+                0,
+                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=0 GPU_OFFLOAD=0\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\nRUNTIME_MPL_PIL_OK=1\n",
+            stderr="RUNTIME_IO_STDERR_OK=1\n",
+        )
+
+    monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
+    with pytest.raises(RuntimeError, match="GPU backend library is missing"):
+        release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+
+
 def test_frozen_smoke_requires_matplotlib_pil_marker(monkeypatch):
     def fake_run(_exe, argument):
         if argument == "--lea-smoke-llama":
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
                 stderr="",
             )
         return subprocess.CompletedProcess(
@@ -191,7 +212,7 @@ def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1\nGPU_OFFLOAD=1\n",
+                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
                 stderr="",
             )
         return subprocess.CompletedProcess(

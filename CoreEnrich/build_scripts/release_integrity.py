@@ -669,10 +669,10 @@ def smoke_frozen_worker(
             "Frozen llama smoke exited 0 but did not report "
             f"LLAMA_CPP_IMPORT_OK=1. Output:\n{llama_output}"
         )
-    if "GPU_OFFLOAD=1" not in llama_output:
+    if "GPU_BACKEND=1" not in llama_output:
         raise RuntimeError(
-            "Frozen llama backend was not built with the required GPU offload "
-            f"support. Output:\n{llama_output}"
+            "Frozen llama GPU backend library is missing. "
+            f"Output:\n{llama_output}"
         )
 
     io_smoke = run("--lea-smoke-io")
