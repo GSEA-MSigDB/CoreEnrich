@@ -112,7 +112,6 @@ from coreenrich.workflow import (
     workflow_error_marker,
 )
 from coreenrich.token_utils import (
-    PROMPT_NCTX_MARGIN,
     PROMPT_NCTX_OUTPUT_RESERVE,
     InsufficientContextError,
     count_chat_prompt_tokens,
@@ -164,18 +163,7 @@ def construct_llama(model_path: str, plan: dict, llama_cls=None):
         kwargs["n_gpu_layers"] = int(plan["n_gpu_layers"])
     if plan.get("n_batch") is not None:
         kwargs["n_batch"] = int(plan["n_batch"])
-    if plan.get("fit"):
-        kwargs["fit"] = True
-        kwargs.setdefault("n_ctx", 0)
-    try:
-        return llama_cls(model_path=model_path, verbose=False, **kwargs)
-    except TypeError:
-        sanitized = {
-            k: v
-            for k, v in kwargs.items()
-            if k in ("n_ctx", "n_gpu_layers", "n_batch", "fit", "verbose")
-        }
-        return llama_cls(model_path=model_path, **sanitized)
+    return llama_cls(model_path=model_path, verbose=False, **kwargs)
 
 
 def try_construct_llama_plans(
@@ -479,21 +467,10 @@ def _ensure_clean_llama_client(client):
 
 
 def _llamacpp_nonstreaming_completion(client, gen_kwargs: dict):
-    """Call llama.cpp once, dropping optional template kwargs if unsupported."""
+    """Call llama.cpp once without streaming."""
     kwargs = {key: value for key, value in gen_kwargs.items() if value is not None}
-    try:
-        consume_llm_call()
-        return client.create_chat_completion(**kwargs)
-    except TypeError:
-        if "chat_template_kwargs" not in kwargs:
-            raise
-        kwargs.pop("chat_template_kwargs", None)
-        diag(
-            "llama.cpp binding does not accept chat_template_kwargs; "
-            "using the model's default chat template behavior."
-        )
-        consume_llm_call()
-        return client.create_chat_completion(**kwargs)
+    consume_llm_call()
+    return client.create_chat_completion(**kwargs)
 
 
 def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_to_transcript: bool = True) -> dict:
@@ -697,17 +674,15 @@ def generate_chat_response(
                 n_ctx = current_nctx(client)
                 try:
                     if n_ctx > 0:
-                        max_tokens = output_token_budget(n_ctx, prompt_tokens)
+                        output_token_budget(n_ctx, prompt_tokens)
+                        capacity = int(n_ctx)
                     else:
-                        max_tokens = PROMPT_NCTX_OUTPUT_RESERVE
+                        capacity = prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE
                 except InsufficientContextError as exc:
                     if last_response is not None:
                         return last_response
                     raise ModelSetupError(str(exc)) from exc
-                common_kwargs["max_tokens"] = max_tokens
-                if chat_template_kwargs:
-                    common_kwargs["chat_template_kwargs"] = chat_template_kwargs
-                ensure_llm_token_capacity(prompt_tokens + int(max_tokens))
+                ensure_llm_token_capacity(capacity)
 
                 # Prefer a streaming call (if supported) to allow live run output
                 # to be populated as tokens arrive. We aggregate the streamed
@@ -745,8 +720,7 @@ def generate_chat_response(
                     )
                     return last_response
                 diag(
-                    f"Output truncated for length (max_tokens={max_tokens}); "
-                    "retrying with a larger context window."
+                    "Output truncated for length; retrying with a larger context window."
                 )
                 required_nctx = next_required
             return last_response
@@ -880,27 +854,16 @@ def _attempt_stepdown_and_retry_llama(
 
             try:
                 gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
-                if prompt_tokens and cand_nctx > 0:
-                    gen_kwargs["max_tokens"] = output_token_budget(
-                        cand_nctx, prompt_tokens
-                    )
                 if not use_temp:
                     resp = _llamacpp_create_chat_completion_streaming(client, gen_kwargs, stream_to_transcript=True)
                 else:
                     from llama_cpp import Llama
 
-                    try:
-                        temp_llm = Llama(model_path=model_path, n_gpu_layers=cand_layers, n_ctx=cand_nctx)
-                    except TypeError:
-                        temp_llm = Llama(model_path=model_path, n_ctx=cand_nctx, n_gpu_layers=cand_layers)
+                    temp_llm = Llama(model_path=model_path, n_gpu_layers=cand_layers, n_ctx=cand_nctx)
                     try:
                         resp = _llamacpp_create_chat_completion_streaming(temp_llm, gen_kwargs, stream_to_transcript=True)
                     finally:
-                        try:
-                            if hasattr(temp_llm, "__del__"):
-                                temp_llm.__del__()
-                        except Exception:
-                            pass
+                        close_llama_instance(temp_llm)
 
                 diag(f"Fallback succeeded: layers={cand_layers}, n_ctx={cand_nctx}")
                 return resp
@@ -1180,15 +1143,12 @@ def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
         raise RuntimeError(f"CPU-only recreation failed: {e}")
 
 
-def _ensure_temporary_nctx_for_prompts(
-    client, repo_id, prompt_objs, margin: int = PROMPT_NCTX_MARGIN
-) -> bool:
+def _ensure_temporary_nctx_for_prompts(client, repo_id, prompt_objs) -> bool:
     """Temporarily recreate `client` to accommodate prompts' token needs.
 
     Token counts prefer the loaded GGUF tokenizer when the client exposes
     ``tokenize``. Does NOT persist changes to the fit cache.
     """
-    del margin  # reserve is applied inside required_nctx_for_prompt_tokens
     iterable = prompt_objs.values() if isinstance(prompt_objs, dict) else prompt_objs
     required_nctx = 0
     for item in iterable:

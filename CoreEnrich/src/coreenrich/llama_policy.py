@@ -50,8 +50,4 @@ def get_bounded_temperature(
     if temperature is None:
         temperature = 0.7
 
-    settings = {
-        "temperature": temperature,
-    }
-
     return temperature

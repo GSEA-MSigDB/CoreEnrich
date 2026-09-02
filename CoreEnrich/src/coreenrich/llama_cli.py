@@ -173,6 +173,8 @@ class LlamaCLI:
             "--no-warmup",
             "--reasoning-format", "deepseek",
         ]
+        if self.n_gpu_layers is not None:
+            cmd += ["-ngl", str(self.n_gpu_layers)]
         if self.n_ctx:
             cmd += ["-fitc", str(self.n_ctx)]
 

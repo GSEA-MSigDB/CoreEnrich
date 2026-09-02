@@ -97,18 +97,15 @@ def test_try_construct_walks_candidates_after_oom():
     assert inst.kwargs["n_gpu_layers"] == 8
 
 
-def test_construct_llama_sanitizes_unknown_kwargs():
-    class StrictLlama:
-        def __init__(self, model_path, **kwargs):
-            if "verbose" in kwargs:
-                raise TypeError("unexpected verbose")
-            self.kwargs = kwargs
-            self.model_path = model_path
-
+def test_construct_llama_does_not_forward_fit_flag():
     inst = construct_llama(
-        "m.gguf", {"n_ctx": 1024, "n_gpu_layers": 2}, llama_cls=StrictLlama
+        "m.gguf",
+        {"n_ctx": 1024, "n_gpu_layers": 2, "fit": True},
+        llama_cls=_FakeLlama,
     )
-    assert inst.kwargs == {"n_ctx": 1024, "n_gpu_layers": 2}
+    assert inst.kwargs["n_ctx"] == 1024
+    assert inst.kwargs["n_gpu_layers"] == 2
+    assert "fit" not in inst.kwargs
 
 
 def test_swap_keeps_old_instance_when_construct_fails():
@@ -242,7 +239,7 @@ def test_streaming_captures_length_finish_reason():
     assert resp["choices"][0]["finish_reason"] == "length"
 
 
-def test_generate_chat_response_sets_max_tokens_from_budget():
+def test_generate_chat_response_omits_max_tokens():
     class GenClient:
         def __init__(self):
             self.repo_id = None
@@ -280,10 +277,8 @@ def test_generate_chat_response_sets_max_tokens_from_budget():
         temp=0.1,
         is_llamacpp=True,
     )
-    assert client.last_kwargs["max_tokens"] == 2048 - 10
-    assert client.last_kwargs["chat_template_kwargs"] == {
-        "enable_thinking": True
-    }
+    assert "max_tokens" not in client.last_kwargs
+    assert "chat_template_kwargs" not in client.last_kwargs
 
 
 def test_generate_chat_response_sets_hosted_completion_budget():
@@ -377,7 +372,7 @@ def test_generate_chat_response_switches_candidate_when_output_window_is_below_r
     )
     assert client._current_fit["n_ctx"] == 4096
     assert client._current_fit["n_gpu_layers"] == 8
-    assert client.last_kwargs["max_tokens"] == 4096 - 10
+    assert "max_tokens" not in client.last_kwargs
 
 
 def test_generate_chat_response_retries_length_truncation_with_larger_nctx(
@@ -453,8 +448,7 @@ def test_generate_chat_response_retries_length_truncation_with_larger_nctx(
         is_llamacpp=True,
     )
     assert [call["n_ctx"] for call in client.calls] == [2048, 4096, 8192]
-    assert client.calls[0]["max_tokens"] == 2048 - 10
-    assert client.calls[-1]["max_tokens"] == 8192 - 10
+    assert all(call["max_tokens"] is None for call in client.calls)
     assert response["choices"][0]["finish_reason"] == "stop"
     assert response["choices"][0]["message"]["content"] == "complete"
 

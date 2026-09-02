@@ -120,30 +120,19 @@ def _normalize_model_entry(raw: dict) -> dict:
     m = str(raw.get("min_llama_cpp_python", "")).strip()
     if m:
         out["min_llama_cpp_python"] = m
-    for opt in (
-        "llama_flash_attn",
-        "top_p",
-        "min_p",
-        "repeat_penalty",
-        "chat_template_kwargs",
-        "llama_kv_q8",
-    ):
-        if opt in raw:
-            if opt == "chat_template_kwargs":
-                val = raw.get(opt)
-                if isinstance(val, str):
-                    try:
-                        parsed = json.loads(val)
-                    except Exception:
-                        try:
-                            parsed = ast.literal_eval(val)
-                        except Exception:
-                            parsed = val
-                else:
+    if "chat_template_kwargs" in raw:
+        val = raw.get("chat_template_kwargs")
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                try:
+                    parsed = ast.literal_eval(val)
+                except Exception:
                     parsed = val
-                out[opt] = parsed
-            else:
-                out[opt] = raw.get(opt)
+        else:
+            parsed = val
+        out["chat_template_kwargs"] = parsed
     return out
 
 
