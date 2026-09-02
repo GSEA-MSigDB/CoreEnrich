@@ -76,7 +76,7 @@ def test_count_chat_tokens_uses_rendered_model_template():
 def test_required_nctx_and_output_budget():
     prompt_tokens = 1000 + PROMPT_NCTX_TEMPLATE_OVERHEAD
     assert required_nctx_for_prompt_tokens(prompt_tokens) == prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE
-    assert output_token_budget(2048, prompt_tokens) == PROMPT_NCTX_OUTPUT_RESERVE
+    assert output_token_budget(2048, prompt_tokens) == 2048 - prompt_tokens
     assert output_token_budget(1200, prompt_tokens) == 1200 - prompt_tokens
     with pytest.raises(InsufficientContextError, match="completion tokens"):
         output_token_budget(100, prompt_tokens)
@@ -280,7 +280,7 @@ def test_generate_chat_response_sets_max_tokens_from_budget():
         temp=0.1,
         is_llamacpp=True,
     )
-    assert client.last_kwargs["max_tokens"] == PROMPT_NCTX_OUTPUT_RESERVE
+    assert client.last_kwargs["max_tokens"] == 2048 - 10
     assert client.last_kwargs["chat_template_kwargs"] == {
         "enable_thinking": True
     }
@@ -318,6 +318,145 @@ def test_generate_chat_response_sets_hosted_completion_budget():
         client.chat.completions.last_kwargs["max_completion_tokens"]
         == PROMPT_NCTX_OUTPUT_RESERVE
     )
+
+
+def test_generate_chat_response_switches_candidate_when_output_window_is_below_reserve(
+    monkeypatch,
+):
+    class GenClient:
+        def __init__(self):
+            self.repo_id = "owner/model"
+            self._current_fit = {"n_ctx": 512, "n_gpu_layers": 16}
+            self.last_kwargs = None
+            self.chat_template_kwargs = {}
+
+        def tokenize(self, data, add_bos=False):
+            return list(range(10))
+
+        def apply_chat_template(self, messages, **kwargs):
+            return "<rendered-chat>"
+
+        def n_ctx(self):
+            return int(self._current_fit["n_ctx"])
+
+        def reset(self):
+            pass
+
+        def recreate(self, **kwargs):
+            self._current_fit.update(kwargs)
+            return True
+
+        def create_chat_completion(self, **kwargs):
+            self.last_kwargs = kwargs
+            return {
+                "choices": [
+                    {"message": {"content": "ok"}, "finish_reason": "stop"}
+                ]
+            }
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: {
+            "n_ctx": 512,
+            "n_gpu_layers": 16,
+            "candidates": [
+                {"n_gpu_layers": 8, "n_ctx": 4096},
+                {"n_gpu_layers": 0, "n_ctx": 8192},
+            ],
+        },
+    )
+    client = GenClient()
+    generate_chat_response(
+        client,
+        model="phi4",
+        system_prompt="s",
+        user_prompt="u",
+        seed=1,
+        temp=0.1,
+        is_llamacpp=True,
+    )
+    assert client._current_fit["n_ctx"] == 4096
+    assert client._current_fit["n_gpu_layers"] == 8
+    assert client.last_kwargs["max_tokens"] == 4096 - 10
+
+
+def test_generate_chat_response_retries_length_truncation_with_larger_nctx(
+    monkeypatch,
+):
+    class GenClient:
+        def __init__(self):
+            self.repo_id = "owner/model"
+            self._current_fit = {"n_ctx": 2048, "n_gpu_layers": 16}
+            self.calls = []
+            self.chat_template_kwargs = {}
+
+        def tokenize(self, data, add_bos=False):
+            return list(range(10))
+
+        def apply_chat_template(self, messages, **kwargs):
+            return "<rendered-chat>"
+
+        def n_ctx(self):
+            return int(self._current_fit["n_ctx"])
+
+        def reset(self):
+            pass
+
+        def recreate(self, **kwargs):
+            self._current_fit.update(kwargs)
+            return True
+
+        def create_chat_completion(self, **kwargs):
+            self.calls.append(
+                {
+                    "n_ctx": self.n_ctx(),
+                    "max_tokens": kwargs.get("max_tokens"),
+                }
+            )
+            if self.n_ctx() < 8192:
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "partial"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                }
+            return {
+                "choices": [
+                    {
+                        "message": {"content": "complete"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: {
+            "n_ctx": 2048,
+            "n_gpu_layers": 16,
+            "candidates": [
+                {"n_gpu_layers": 8, "n_ctx": 4096},
+                {"n_gpu_layers": 0, "n_ctx": 8192},
+            ],
+        },
+    )
+    client = GenClient()
+    response = generate_chat_response(
+        client,
+        model="phi4",
+        system_prompt="s",
+        user_prompt="u",
+        seed=1,
+        temp=0.1,
+        is_llamacpp=True,
+    )
+    assert [call["n_ctx"] for call in client.calls] == [2048, 4096, 8192]
+    assert client.calls[0]["max_tokens"] == 2048 - 10
+    assert client.calls[-1]["max_tokens"] == 8192 - 10
+    assert response["choices"][0]["finish_reason"] == "stop"
+    assert response["choices"][0]["message"]["content"] == "complete"
 
 
 def test_query_marks_length_truncated(monkeypatch):

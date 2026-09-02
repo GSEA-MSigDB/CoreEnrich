@@ -11,6 +11,7 @@ from coreenrich.option_specs import (
 )
 from coreenrich.promptTemplates import (
     generate_cluster_prompt,
+    generate_individual_cluster_summary_annotation_prompt,
     generate_overall_themes_prompt,
     partition_lera_theme_summaries,
 )
@@ -24,7 +25,7 @@ from coreenrich.response_utils import (
 )
 
 
-def test_cluster_prompt_includes_gene_set_names():
+def test_cluster_prompt_omits_gene_set_names():
     result = generate_cluster_prompt(
         gene_sets=["HALLMARK_APOPTOSIS", "HALLMARK_P53_PATHWAY"],
         gene_count=2,
@@ -32,9 +33,26 @@ def test_cluster_prompt_includes_gene_set_names():
         direction=1,
     )
     prompt = result["prompt"]
-    assert "HALLMARK_APOPTOSIS" in prompt
-    assert "HALLMARK_P53_PATHWAY" in prompt
+    assert "HALLMARK_APOPTOSIS" not in prompt
+    assert "HALLMARK_P53_PATHWAY" not in prompt
     assert "TP53" in prompt
+
+
+def test_annotation_summary_prompt_uses_gene_set_name():
+    result = generate_individual_cluster_summary_annotation_prompt(
+        "HALLMARK_APOPTOSIS",
+        {"response": "some analysis"},
+    )
+    prompt = result["prompt"]
+    assert "For the gene set 'HALLMARK_APOPTOSIS'" in prompt
+    assert "HALLMARK_APOPTOSIS Summary:" in prompt
+
+    with_subclusters = generate_individual_cluster_summary_annotation_prompt(
+        "HALLMARK_APOPTOSIS",
+        {"subcluster_analyses": {"1": {"response": "sc"}}},
+    )
+    assert "For the gene set 'HALLMARK_APOPTOSIS'" in with_subclusters["prompt"]
+    assert "HALLMARK_APOPTOSIS Summary:" in with_subclusters["prompt"]
 
 
 def test_dynamic_prompt_content_cannot_close_untrusted_boundary():

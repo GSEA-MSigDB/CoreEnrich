@@ -7,7 +7,7 @@ from typing import Any, Optional, Dict
 
 _cached_encodings: Dict[str, object] = {}
 
-PROMPT_NCTX_OUTPUT_RESERVE = 512
+PROMPT_NCTX_OUTPUT_RESERVE = 1024
 PROMPT_NCTX_TEMPLATE_OVERHEAD = 64
 PROMPT_NCTX_MARGIN = PROMPT_NCTX_OUTPUT_RESERVE + PROMPT_NCTX_TEMPLATE_OVERHEAD
 MIN_COMPLETION_TOKENS = 32
@@ -196,15 +196,18 @@ def output_token_budget(
     prompt_tokens: int,
     reserve: int = PROMPT_NCTX_OUTPUT_RESERVE,
 ) -> int:
-    """Max generation tokens that still fit in ``n_ctx``.
+    """Return the remaining context available for generation.
 
-    ``prompt_tokens`` should already include chat-template overhead.
+    ``reserve`` is the minimum output window used when *selecting* n_ctx, not a
+    generation cap. Callers should ensure ``n_ctx`` can hold the prompt plus at
+    least ``reserve`` tokens; this helper then allows generation to use the
+    remainder of that window.
     """
+    del reserve
     remaining = int(n_ctx) - int(prompt_tokens)
-    allowed = min(int(reserve), remaining)
-    if allowed < MIN_COMPLETION_TOKENS:
+    if remaining < MIN_COMPLETION_TOKENS:
         raise InsufficientContextError(
             f"Prompt needs {int(prompt_tokens)} tokens plus at least "
             f"{MIN_COMPLETION_TOKENS} completion tokens, but n_ctx is {int(n_ctx)}."
         )
-    return allowed
+    return remaining

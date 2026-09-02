@@ -121,6 +121,8 @@ from coreenrich.token_utils import (
     required_nctx_for_prompt_tokens,
 )
 
+LENGTH_TRUNCATION_MAX_RETRIES = 2
+
 
 class WorkflowArgumentParser(argparse.ArgumentParser):
     """Route CLI usage errors through the typed workflow error contract."""
@@ -675,56 +677,107 @@ def generate_chat_response(
 
     try:
         if is_llamacpp:
-            # Ensure a clean llama.cpp context before each prompt to avoid
-            # stale KV cache / prefix-match fallback behaviour.
-            _ensure_clean_llama_client(client)
             repo_id = getattr(client, "repo_id", None)
-            _ensure_nctx_for_required(
-                client, repo_id, required_nctx_for_prompt_tokens(prompt_tokens)
-            )
-            n_ctx = current_nctx(client)
-            try:
-                if n_ctx > 0:
-                    max_tokens = output_token_budget(n_ctx, prompt_tokens)
-                else:
-                    max_tokens = PROMPT_NCTX_OUTPUT_RESERVE
-            except InsufficientContextError as exc:
-                raise ModelSetupError(str(exc)) from exc
-            common_kwargs["max_tokens"] = max_tokens
-            if chat_template_kwargs:
-                common_kwargs["chat_template_kwargs"] = chat_template_kwargs
-            ensure_llm_token_capacity(prompt_tokens + int(max_tokens))
+            required_nctx = required_nctx_for_prompt_tokens(prompt_tokens)
+            last_response = None
+            for attempt in range(1 + LENGTH_TRUNCATION_MAX_RETRIES):
+                # Ensure a clean llama.cpp context before each prompt to avoid
+                # stale KV cache / prefix-match fallback behaviour.
+                _ensure_clean_llama_client(client)
+                try:
+                    _ensure_nctx_for_required(client, repo_id, required_nctx)
+                except TemporaryNctxError:
+                    if last_response is not None:
+                        diag(
+                            "Cannot expand context after length truncation; "
+                            "keeping the truncated response."
+                        )
+                        return last_response
+                    raise
+                n_ctx = current_nctx(client)
+                try:
+                    if n_ctx > 0:
+                        max_tokens = output_token_budget(n_ctx, prompt_tokens)
+                    else:
+                        max_tokens = PROMPT_NCTX_OUTPUT_RESERVE
+                except InsufficientContextError as exc:
+                    if last_response is not None:
+                        return last_response
+                    raise ModelSetupError(str(exc)) from exc
+                common_kwargs["max_tokens"] = max_tokens
+                if chat_template_kwargs:
+                    common_kwargs["chat_template_kwargs"] = chat_template_kwargs
+                ensure_llm_token_capacity(prompt_tokens + int(max_tokens))
 
-            # Prefer a streaming call (if supported) to allow live run output
-            # to be populated as tokens arrive. We aggregate the streamed
-            # chunks and return a response object with the same shape as
-            # the non-streaming binding so downstream code is unchanged.
-            gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
-            try:
-                response = _llamacpp_create_chat_completion_streaming(
-                    client, gen_kwargs, stream_to_transcript=True
+                # Prefer a streaming call (if supported) to allow live run output
+                # to be populated as tokens arrive. We aggregate the streamed
+                # chunks and return a response object with the same shape as
+                # the non-streaming binding so downstream code is unchanged.
+                gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
+                try:
+                    response = _llamacpp_create_chat_completion_streaming(
+                        client, gen_kwargs, stream_to_transcript=True
+                    )
+                except ResourceLimitError:
+                    raise
+                except Exception as e:
+                    diag(f"Streaming failed: {e}; falling back to non-streaming.")
+                    response = _llamacpp_nonstreaming_completion(client, gen_kwargs)
+                last_response = _finalize_response(response)
+                if (
+                    not is_length_truncated(response)
+                    or attempt == LENGTH_TRUNCATION_MAX_RETRIES
+                ):
+                    return last_response
+                next_required = max(int(required_nctx), int(n_ctx or 0) + 1)
+                try:
+                    grew = _ensure_nctx_for_required(client, repo_id, next_required)
+                except TemporaryNctxError as exc:
+                    diag(
+                        "Output truncated for length and no larger context "
+                        f"candidate is available: {exc}"
+                    )
+                    return last_response
+                if not grew or current_nctx(client) <= int(n_ctx or 0):
+                    diag(
+                        "Output truncated for length and no larger context "
+                        "candidate is available."
+                    )
+                    return last_response
+                diag(
+                    f"Output truncated for length (max_tokens={max_tokens}); "
+                    "retrying with a larger context window."
                 )
-                return _finalize_response(response)
-            except ResourceLimitError:
-                raise
-            except Exception as e:
-                diag(f"Streaming failed: {e}; falling back to non-streaming.")
-                return _finalize_response(
-                    _llamacpp_nonstreaming_completion(client, gen_kwargs)
-                )
+                required_nctx = next_required
+            return last_response
         model_name = model
-        ensure_llm_token_capacity(prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE)
-        consume_llm_call()
-        return _finalize_response(
-            client.chat.completions.create(
+        completion_budget = PROMPT_NCTX_OUTPUT_RESERVE
+        last_response = None
+        for attempt in range(1 + LENGTH_TRUNCATION_MAX_RETRIES):
+            ensure_llm_token_capacity(prompt_tokens + int(completion_budget))
+            consume_llm_call()
+            response = client.chat.completions.create(
                 model=model_name,
                 seed=seed,
                 temperature=bounded_temp,
                 response_format={"type": "text"},
                 messages=messages,
-                max_completion_tokens=PROMPT_NCTX_OUTPUT_RESERVE,
+                max_completion_tokens=int(completion_budget),
             )
-        )
+            last_response = _finalize_response(response)
+            if (
+                not is_length_truncated(response)
+                or attempt == LENGTH_TRUNCATION_MAX_RETRIES
+            ):
+                return last_response
+            next_budget = int(completion_budget) * 2
+            diag(
+                "Output truncated for length "
+                f"(max_completion_tokens={completion_budget}); "
+                f"retrying with {next_budget}."
+            )
+            completion_budget = next_budget
+        return last_response
     except ResourceLimitError:
         raise
     except Exception as exc:
