@@ -3,17 +3,17 @@
 Provides utilities to estimate token counts for system and user prompts.
 When a loaded llama.cpp client is available, prefer its GGUF tokenizer.
 """
+from math import ceil
 from typing import Any, Optional, Dict
 
 _cached_encodings: Dict[str, object] = {}
 
-PROMPT_NCTX_OUTPUT_RESERVE = 1024
+PROMPT_NCTX_OUTPUT_RESERVE_FRAC = 0.15
 PROMPT_NCTX_TEMPLATE_OVERHEAD = 64
-MIN_COMPLETION_TOKENS = 32
 
 
 class InsufficientContextError(ValueError):
-    """Raised when n_ctx cannot hold the prompt plus a minimum completion."""
+    """Raised when n_ctx cannot hold the prompt plus the completion reserve."""
 
 
 def _get_encoding(model: Optional[str] = None):
@@ -179,14 +179,21 @@ def count_chat_prompt_tokens(
     return int(meta["total_tokens"]) + PROMPT_NCTX_TEMPLATE_OVERHEAD
 
 
+def completion_reserve_for_prompt_tokens(prompt_tokens: int) -> int:
+    """Completion tokens to reserve: 15% of the prompt, at least 1."""
+    return max(1, ceil(int(prompt_tokens) * PROMPT_NCTX_OUTPUT_RESERVE_FRAC))
+
+
 def required_nctx_for_prompt_tokens(
-    prompt_tokens: int, reserve: int = PROMPT_NCTX_OUTPUT_RESERVE
+    prompt_tokens: int, reserve: int | None = None
 ) -> int:
     """Minimum n_ctx that can hold ``prompt_tokens`` plus a completion reserve.
 
     ``prompt_tokens`` should already include chat-template overhead from
-    ``count_chat_prompt_tokens``.
+    ``count_chat_prompt_tokens``. The reserve defaults to 15% of the prompt.
     """
+    if reserve is None:
+        reserve = completion_reserve_for_prompt_tokens(prompt_tokens)
     return max(1, int(prompt_tokens) + int(reserve))
 
 
@@ -196,14 +203,14 @@ def output_token_budget(
 ) -> int:
     """Return the remaining context available for generation.
 
-    Callers should already have selected an ``n_ctx`` that can hold the prompt
-    plus ``PROMPT_NCTX_OUTPUT_RESERVE``; this helper then allows generation to
-    use the remainder of that window.
+    Requires the same 15% completion reserve used when selecting an ``n_ctx``
+    candidate.
     """
+    reserve = completion_reserve_for_prompt_tokens(prompt_tokens)
     remaining = int(n_ctx) - int(prompt_tokens)
-    if remaining < MIN_COMPLETION_TOKENS:
+    if remaining < reserve:
         raise InsufficientContextError(
             f"Prompt needs {int(prompt_tokens)} tokens plus at least "
-            f"{MIN_COMPLETION_TOKENS} completion tokens, but n_ctx is {int(n_ctx)}."
+            f"{reserve} completion tokens, but n_ctx is {int(n_ctx)}."
         )
     return remaining

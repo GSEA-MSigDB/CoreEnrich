@@ -112,8 +112,8 @@ from coreenrich.workflow import (
     workflow_error_marker,
 )
 from coreenrich.token_utils import (
-    PROMPT_NCTX_OUTPUT_RESERVE,
     InsufficientContextError,
+    completion_reserve_for_prompt_tokens,
     count_chat_prompt_tokens,
     count_tokens_with_model,
     output_token_budget,
@@ -193,24 +193,51 @@ def try_construct_llama_plans(
     raise RuntimeError("Failed to construct llama.cpp model: no fit candidates.")
 
 
-def swap_llama_transactional(old_llm, model_path: str, plan: dict, llama_cls=None):
-    """Build a new instance first; only then close ``old_llm``.
-
-    Returns ``(new_llm, True)`` on success. On failure returns ``(old_llm, False)``.
-    """
-    try:
-        new_llm = construct_llama(model_path, plan, llama_cls=llama_cls)
-    except Exception as exc:
-        diag(f"Failed to construct replacement llama.cpp instance: {exc}")
-        return old_llm, False
-    close_llama_instance(old_llm)
+def _collect_gc() -> None:
     try:
         import gc
 
         gc.collect()
     except Exception:
         pass
-    return new_llm, True
+
+
+def swap_llama_transactional(
+    old_llm,
+    model_path: str,
+    plan: dict,
+    llama_cls=None,
+    *,
+    restore_plan: dict | None = None,
+):
+    """Release ``old_llm`` before allocating the replacement.
+
+    Fit plans already occupy most of device memory, so constructing the new
+    instance first OOMs even when the target plan would fit alone. On failure,
+    rebuild ``restore_plan`` (the previous fit) so callers keep a usable client.
+
+    Returns ``(new_llm, True)`` on success. On failure returns
+    ``(restored_or_old, False)``.
+    """
+    close_llama_instance(old_llm)
+    _collect_gc()
+    try:
+        new_llm = construct_llama(model_path, plan, llama_cls=llama_cls)
+        return new_llm, True
+    except Exception as exc:
+        diag(f"Failed to construct replacement llama.cpp instance: {exc}")
+        if restore_plan:
+            try:
+                restored = construct_llama(
+                    model_path, restore_plan, llama_cls=llama_cls
+                )
+                return restored, False
+            except Exception as restore_exc:
+                diag(
+                    "Failed to restore previous llama.cpp instance: "
+                    f"{restore_exc}"
+                )
+        return old_llm, False
 
 
 def current_nctx(client) -> int:
@@ -275,20 +302,27 @@ def initialize_client(
             repo_id: str | None = None,
             current_fit: dict | None = None,
             chat_template_kwargs: dict | None = None,
+            fit_candidates: list | None = None,
         ):
             self._llm = llm
             self.model_path = model_path
             self.repo_id = repo_id
             self._current_fit = current_fit or {}
             self.chat_template_kwargs = dict(chat_template_kwargs or {})
+            self._fit_candidates = [
+                c for c in (fit_candidates or []) if isinstance(c, dict)
+            ]
 
         def recreate(self, n_gpu_layers: int | None = None, n_ctx: int | None = None, n_batch: int | None = None) -> bool:
-            """Attempt to recreate the underlying `Llama` instance with new fit kwargs.
+            """Recreate the underlying `Llama` instance with new fit kwargs.
 
-            Constructs the replacement first so a failed attempt leaves the
-            current instance usable. Returns True on success, False otherwise.
+            Frees the live GPU context before allocating the replacement so
+            scale-up does not require two full models in VRAM. On failure the
+            previous plan is restored when possible. Returns True on success.
             """
-            plan = dict(self._current_fit or {})
+            restore_plan = dict(self._current_fit or {})
+            restore_plan.pop("fit", None)
+            plan = dict(restore_plan)
             if n_ctx is not None:
                 plan["n_ctx"] = int(n_ctx)
             if n_gpu_layers is not None:
@@ -298,11 +332,15 @@ def initialize_client(
             plan.pop("fit", None)
             diag(f"Recreating Llama backend: {plan}")
             new_llm, ok = swap_llama_transactional(
-                self._llm, self.model_path, plan
+                self._llm,
+                self.model_path,
+                plan,
+                restore_plan=restore_plan or None,
             )
+            if new_llm is not None:
+                self._llm = new_llm
             if not ok:
                 return False
-            self._llm = new_llm
             self._current_fit = {
                 "n_ctx": plan.get("n_ctx"),
                 "n_gpu_layers": plan.get("n_gpu_layers"),
@@ -400,6 +438,7 @@ def initialize_client(
                 repo_id=repo_id,
                 current_fit=current_fit,
                 chat_template_kwargs=chat_template_kwargs,
+                fit_candidates=list((fit_params or {}).get("candidates") or []),
             )
             return proxy, True, model
         except Exception:
@@ -677,7 +716,7 @@ def generate_chat_response(
                         output_token_budget(n_ctx, prompt_tokens)
                         capacity = int(n_ctx)
                     else:
-                        capacity = prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE
+                        capacity = required_nctx_for_prompt_tokens(prompt_tokens)
                 except InsufficientContextError as exc:
                     if last_response is not None:
                         return last_response
@@ -725,7 +764,7 @@ def generate_chat_response(
                 required_nctx = next_required
             return last_response
         model_name = model
-        completion_budget = PROMPT_NCTX_OUTPUT_RESERVE
+        completion_budget = completion_reserve_for_prompt_tokens(prompt_tokens)
         last_response = None
         for attempt in range(1 + LENGTH_TRUNCATION_MAX_RETRIES):
             ensure_llm_token_capacity(prompt_tokens + int(completion_budget))
@@ -787,40 +826,28 @@ def _attempt_stepdown_and_retry_llama(
             diag("Missing model path/repo; cannot perform step-down recovery.")
             return None
 
-        cached = get_cached_fit_for_model(repo_id)
-        if not cached:
-            diag(f"No cached fit for {repo_id}; computing fresh fit...")
-            try:
-                cached = compute_and_log_fit_for_model(repo_id, model_path)
-            except Exception as e:
-                diag(f"Failed to compute fit for step-down: {e}")
-                return None
-
-        candidates = cached.get("candidates") or []
+        candidates = _fit_candidates_for_client(client, repo_id)
         if not candidates:
             diag(f"No fit candidates for {repo_id}")
             return None
 
+        cached = get_cached_fit_for_model(repo_id) or {}
         cur_layers = None
         if hasattr(client, "_current_fit") and client._current_fit:
             cur_layers = int(client._current_fit.get("n_gpu_layers", cached.get("n_gpu_layers", 0) or 0) or 0)
         else:
             cur_layers = int(cached.get("n_gpu_layers", 0) or 0)
 
-        cur_idx = None
-        for i, c in enumerate(candidates):
-            try:
-                if int(c.get("n_gpu_layers", -999)) == cur_layers:
-                    cur_idx = i
-                    break
-            except Exception:
-                continue
-
-        start_idx = cur_idx + 1 if cur_idx is not None else 0
-        to_try = list(candidates[start_idx:])
+        required_nctx = (
+            required_nctx_for_prompt_tokens(prompt_tokens) if prompt_tokens else 0
+        )
+        to_try = list(candidates)
+        has_recreate = hasattr(client, "recreate")
 
         while to_try:
-            pick = select_fallback_candidate(to_try, 0, cur_layers, raise_on_insufficient_cpu=False)
+            pick = select_fallback_candidate(
+                to_try, required_nctx, cur_layers, raise_on_insufficient_cpu=False
+            )
             if not pick:
                 break
             try:
@@ -839,22 +866,33 @@ def _attempt_stepdown_and_retry_llama(
                 except Exception:
                     pass
                 continue
+            if required_nctx and cand_nctx < required_nctx:
+                try:
+                    to_try.remove(pick)
+                except Exception:
+                    pass
+                continue
 
             diag(f"Trying fallback: n_gpu_layers={cand_layers}, n_ctx={cand_nctx}")
 
             recreated = False
-            if hasattr(client, "recreate"):
+            if has_recreate:
                 try:
                     recreated = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
                 except Exception as e:
                     diag(f"Recreation failed: {e}")
                     recreated = False
-
-            use_temp = not recreated
+                if not recreated:
+                    diag("Fallback reconstruct failed; trying next candidate.")
+                    try:
+                        to_try.remove(pick)
+                    except Exception:
+                        pass
+                    continue
 
             try:
                 gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
-                if not use_temp:
+                if has_recreate:
                     resp = _llamacpp_create_chat_completion_streaming(client, gen_kwargs, stream_to_transcript=True)
                 else:
                     from llama_cpp import Llama
@@ -1027,6 +1065,26 @@ def _required_nctx_from_prompt_obj(client, prompt_obj) -> int:
     return required_nctx_for_prompt_tokens(tokens)
 
 
+def _fit_candidates_for_client(client, repo_id) -> list[dict]:
+    """Return the live candidate table, preferring the client stash over cache."""
+    stashed = getattr(client, "_fit_candidates", None)
+    if isinstance(stashed, list) and stashed:
+        return [c for c in stashed if isinstance(c, dict)]
+    cached = get_cached_fit_for_model(repo_id) or {}
+    cands = [c for c in (cached.get("candidates") or []) if isinstance(c, dict)]
+    if cands:
+        return cands
+    model_path = getattr(client, "model_path", None)
+    if not repo_id or not model_path:
+        return []
+    try:
+        fresh = compute_and_log_fit_for_model(repo_id, model_path) or {}
+    except Exception as exc:
+        diag(f"Failed to compute fit for n_ctx override: {exc}")
+        return []
+    return [c for c in (fresh.get("candidates") or []) if isinstance(c, dict)]
+
+
 def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
     """Temporarily recreate ``client`` when current n_ctx is below ``required_nctx``.
 
@@ -1072,9 +1130,7 @@ def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
     if cur_nctx and cur_nctx >= required_nctx:
         return False
 
-    candidates = [
-        c for c in (cached.get("candidates") or []) if isinstance(c, dict)
-    ]
+    candidates = _fit_candidates_for_client(client, repo_id)
     if not candidates:
         try:
             primary_ctx = int(cached.get("n_ctx") or cur_nctx or 0)
@@ -1092,28 +1148,34 @@ def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
             diag("No candidates in cached fit; skipping override.")
             return False
 
-    pick = select_fallback_candidate(
-        candidates, required_nctx, cur_layers, raise_on_insufficient_cpu=True
-    )
-    if pick is None:
-        diag(f"No candidate found for required n_ctx {required_nctx}.")
-        return False
-
-    cand_layers = int(pick.get("n_gpu_layers", 0) or 0)
-    cand_nctx = int(pick.get("n_ctx", 0) or 0)
-    diag(
-        f"Applying override: layers={cand_layers}, n_ctx={cand_nctx} "
-        f"(required {required_nctx})"
-    )
-
-    try:
-        ok = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
-        if ok:
-            diag("Temporary context recreation succeeded.")
-            return True
-        diag("Temporary recreation failed; trying CPU fallback.")
-    except Exception as e:
-        diag(f"Temporary recreation error: {e}; trying CPU fallback.")
+    to_try = list(candidates)
+    while to_try:
+        pick = select_fallback_candidate(
+            to_try, required_nctx, cur_layers, raise_on_insufficient_cpu=False
+        )
+        if pick is None:
+            diag(f"No candidate found for required n_ctx {required_nctx}.")
+            return False
+        cand_layers = int(pick.get("n_gpu_layers", 0) or 0)
+        cand_nctx = int(pick.get("n_ctx", 0) or 0)
+        if cand_layers == 0 or cand_nctx < required_nctx:
+            break
+        diag(
+            f"Applying override: layers={cand_layers}, n_ctx={cand_nctx} "
+            f"(required {required_nctx})"
+        )
+        try:
+            ok = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
+            if ok:
+                diag("Temporary context recreation succeeded.")
+                return True
+            diag("Temporary recreation failed; trying next candidate.")
+        except Exception as e:
+            diag(f"Temporary recreation error: {e}; trying next candidate.")
+        try:
+            to_try.remove(pick)
+        except ValueError:
+            break
 
     cpu_candidates = [
         c for c in candidates

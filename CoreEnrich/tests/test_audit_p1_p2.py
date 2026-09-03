@@ -256,6 +256,19 @@ def test_mygene_rejects_hits_missing_requested_taxid(monkeypatch):
     assert summaries["TP53"] == ANNOTATION_UNAVAILABLE
 
 
+def test_session_fit_cache_survives_fingerprint_jitter(tmp_path, monkeypatch):
+    import coreenrich.llama_fit as llama_fit
+
+    llama_fit._SESSION_FIT_CACHE.clear()
+    monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "test:fp:1")
+    monkeypatch.setattr(llama_fit, "default_user_fit_cache_path", lambda: tmp_path / "model_fit.json")
+    set_cached_fit_for_model("owner/model", {"n_ctx": 2048, "n_gpu_layers": 12})
+    monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "other-host")
+    hit = get_cached_fit_for_model("owner/model")
+    assert hit is not None
+    assert hit["n_ctx"] == 2048
+
+
 def test_fit_cache_reloads_disk_with_matching_fingerprint(tmp_path, monkeypatch):
     import coreenrich.llama_fit as llama_fit
 

@@ -13,9 +13,9 @@ from coreenrich.runtime import (
 )
 from coreenrich.workflow import ExternalServiceError, ModelSetupError
 from coreenrich.token_utils import (
-    PROMPT_NCTX_OUTPUT_RESERVE,
     PROMPT_NCTX_TEMPLATE_OVERHEAD,
     InsufficientContextError,
+    completion_reserve_for_prompt_tokens,
     count_chat_prompt_tokens,
     count_tokens_with_model,
     output_token_budget,
@@ -75,11 +75,14 @@ def test_count_chat_tokens_uses_rendered_model_template():
 
 def test_required_nctx_and_output_budget():
     prompt_tokens = 1000 + PROMPT_NCTX_TEMPLATE_OVERHEAD
-    assert required_nctx_for_prompt_tokens(prompt_tokens) == prompt_tokens + PROMPT_NCTX_OUTPUT_RESERVE
-    assert output_token_budget(2048, prompt_tokens) == 2048 - prompt_tokens
-    assert output_token_budget(1200, prompt_tokens) == 1200 - prompt_tokens
+    reserve = completion_reserve_for_prompt_tokens(prompt_tokens)
+    assert reserve == 160
+    required = required_nctx_for_prompt_tokens(prompt_tokens)
+    assert required == prompt_tokens + reserve
+    assert output_token_budget(required, prompt_tokens) == reserve
+    assert output_token_budget(required + 100, prompt_tokens) == reserve + 100
     with pytest.raises(InsufficientContextError, match="completion tokens"):
-        output_token_budget(100, prompt_tokens)
+        output_token_budget(required - 1, prompt_tokens)
 
 
 def test_try_construct_walks_candidates_after_oom():
@@ -108,7 +111,42 @@ def test_construct_llama_does_not_forward_fit_flag():
     assert "fit" not in inst.kwargs
 
 
-def test_swap_keeps_old_instance_when_construct_fails():
+def test_swap_releases_old_instance_before_construct():
+    events = []
+
+    class TrackingLlama:
+        def __init__(self, model_path, **kwargs):
+            events.append(("construct", kwargs.get("n_ctx")))
+            if kwargs.get("n_ctx") == 2048:
+                raise RuntimeError("construct failed")
+            self.kwargs = kwargs
+            self.closed = False
+
+        def close(self):
+            events.append(("close", self.kwargs.get("n_ctx")))
+            self.closed = True
+
+    old = TrackingLlama("m.gguf", n_gpu_layers=4, n_ctx=1024)
+    result, ok = swap_llama_transactional(
+        old,
+        "m.gguf",
+        {"n_ctx": 2048, "n_gpu_layers": 2},
+        llama_cls=TrackingLlama,
+        restore_plan={"n_ctx": 1024, "n_gpu_layers": 4},
+    )
+    assert ok is False
+    assert old.closed is True
+    assert result is not old
+    assert result.kwargs["n_ctx"] == 1024
+    assert events == [
+        ("construct", 1024),
+        ("close", 1024),
+        ("construct", 2048),
+        ("construct", 1024),
+    ]
+
+
+def test_swap_keeps_restored_instance_when_construct_fails():
     old = _FakeLlama("m.gguf", n_gpu_layers=4, n_ctx=1024)
 
     def boom(model_path, **kwargs):
@@ -119,7 +157,7 @@ def test_swap_keeps_old_instance_when_construct_fails():
     )
     assert ok is False
     assert result is old
-    assert old.closed is False
+    assert old.closed is True
 
 
 def test_swap_closes_old_instance_on_success():
@@ -134,6 +172,64 @@ def test_swap_closes_old_instance_on_success():
     assert old.closed is True
     assert new is not old
     assert new.kwargs["n_ctx"] == 512
+
+
+def test_ensure_nctx_jumps_to_covering_candidate(monkeypatch):
+    class Client:
+        def __init__(self):
+            self._current_fit = {"n_ctx": 8960, "n_gpu_layers": 49}
+            self.recreate_kwargs = None
+
+        def n_ctx(self):
+            return 8960
+
+        def recreate(self, **kwargs):
+            self.recreate_kwargs = kwargs
+            return True
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: {
+            "n_ctx": 8960,
+            "n_gpu_layers": 49,
+            "candidates": [
+                {"n_gpu_layers": 49, "n_ctx": 8744},
+                {"n_gpu_layers": 48, "n_ctx": 9218},
+                {"n_gpu_layers": 47, "n_ctx": 9680},
+                {"n_gpu_layers": 40, "n_ctx": 13604},
+                {"n_gpu_layers": 0, "n_ctx": 26368},
+            ],
+        },
+    )
+    client = Client()
+    assert _ensure_nctx_for_required(client, "owner/model", 13263) is True
+    assert client.recreate_kwargs == {"n_gpu_layers": 40, "n_ctx": 13604}
+
+
+def test_ensure_nctx_uses_stashed_candidates_when_cache_missing(monkeypatch):
+    class Client:
+        def __init__(self):
+            self._current_fit = {"n_ctx": 1024, "n_gpu_layers": 16}
+            self._fit_candidates = [
+                {"n_gpu_layers": 8, "n_ctx": 4096},
+                {"n_gpu_layers": 0, "n_ctx": 8192},
+            ]
+            self.recreate_kwargs = None
+
+        def n_ctx(self):
+            return 1024
+
+        def recreate(self, **kwargs):
+            self.recreate_kwargs = kwargs
+            return True
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: None,
+    )
+    client = Client()
+    assert _ensure_nctx_for_required(client, "owner/model", 3000) is True
+    assert client.recreate_kwargs == {"n_gpu_layers": 8, "n_ctx": 4096}
 
 
 def test_ensure_nctx_recreates_with_viable_lower_layer_plan(monkeypatch):
@@ -311,7 +407,9 @@ def test_generate_chat_response_sets_hosted_completion_budget():
 
     assert (
         client.chat.completions.last_kwargs["max_completion_tokens"]
-        == PROMPT_NCTX_OUTPUT_RESERVE
+        == completion_reserve_for_prompt_tokens(
+            count_chat_prompt_tokens("s", "u", model="gpt-5.5")
+        )
     )
 
 
@@ -326,7 +424,7 @@ def test_generate_chat_response_switches_candidate_when_output_window_is_below_r
             self.chat_template_kwargs = {}
 
         def tokenize(self, data, add_bos=False):
-            return list(range(10))
+            return list(range(500))
 
         def apply_chat_template(self, messages, **kwargs):
             return "<rendered-chat>"

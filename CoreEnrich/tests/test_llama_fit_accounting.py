@@ -3,10 +3,29 @@ from coreenrich.llama_fit import (
     clamp_context_to_budget,
     cpu_layer_count,
     estimate_fit_for_model,
+    hardware_fit_fingerprint,
     iter_load_candidates,
     select_fallback_candidate,
 )
 import pytest
+
+
+def test_hardware_fingerprint_uses_total_memory_not_available(monkeypatch):
+    class _VM:
+        def __init__(self, available, total):
+            self.available = available
+            self.total = total
+
+    state = {"available": 80 * 1024 * 1024 * 1024, "total": 128 * 1024 * 1024 * 1024}
+    monkeypatch.setattr(
+        "coreenrich.llama_fit.psutil.virtual_memory",
+        lambda: _VM(state["available"], state["total"]),
+    )
+    first = hardware_fit_fingerprint()
+    state["available"] = 8 * 1024 * 1024 * 1024
+    assert hardware_fit_fingerprint() == first
+    state["total"] = 64 * 1024 * 1024 * 1024
+    assert hardware_fit_fingerprint() != first
 
 
 def test_cpu_layer_count_uses_model_layers_not_device_count():

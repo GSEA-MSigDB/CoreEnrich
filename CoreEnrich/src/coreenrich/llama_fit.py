@@ -50,9 +50,23 @@ _LAYER_IDX_PATTERN = re.compile(
 _SESSION_FIT_CACHE: dict[str, Any] = {}
 
 
+def _get_system_memory_total_bytes() -> Optional[int]:
+    """Installed RAM. Used for the hardware fingerprint, not live fit estimates."""
+    try:
+        vm = psutil.virtual_memory()
+        return getattr(vm, "total", None)
+    except Exception:
+        return None
+
+
 def hardware_fit_fingerprint() -> str:
-    """Coarse host fingerprint so persisted fit is not reused after hardware changes."""
-    mem = _get_system_memory_bytes() or 0
+    """Coarse host fingerprint so persisted fit is not reused after hardware changes.
+
+    Uses installed RAM rather than currently available RAM. Available memory
+    drops after the model is loaded, which would otherwise invalidate the
+    in-process fit cache and hide larger-context candidates.
+    """
+    mem = _get_system_memory_total_bytes() or 0
     mem_bucket = mem // (256 * 1024 * 1024)
     machine = ""
     try:
@@ -118,7 +132,10 @@ def save_model_fit(cache: dict[str, Any]) -> None:
 
 def get_cached_fit_for_model(key: str) -> dict[str, Any] | None:
     hit = _SESSION_FIT_CACHE.get(key)
-    if isinstance(hit, dict) and _fit_fingerprint_matches(hit):
+    if isinstance(hit, dict):
+        # Session-local entries were computed in this process; do not
+        # re-check the fingerprint. Available RAM (and thus a fingerprint
+        # that used it) changes after the model is loaded.
         return hit
     disk = load_model_fit()
     entry = disk.get(key)
