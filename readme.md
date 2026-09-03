@@ -29,7 +29,7 @@ See [INSTALL.md](INSTALL.md).
 ## Menus and panels
 
 | Item | What it does |
-|---|---|---|
+|---|---|
 | **Live run output** | Show or hide the panel where model text streams during a run |
 | **Backend log** | Show or hide diagnostics, downloads, and errors |
 | **Model Manager** | Download, remove, or import local GGUF models |
