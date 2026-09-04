@@ -7,14 +7,6 @@ on:
       - ".github/workflows/release-build.yml"
       - "CoreEnrich/build_scripts/**"
       - "CoreEnrich/pyproject.toml"
-      - "CoreEnrich/src/**"
-  push:
-    branches: [main, master]
-    paths:
-      - ".github/workflows/release-build.yml"
-      - "CoreEnrich/build_scripts/**"
-      - "CoreEnrich/pyproject.toml"
-      - "CoreEnrich/src/**"
 
 permissions:
   contents: read

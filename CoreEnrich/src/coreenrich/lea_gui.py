@@ -772,6 +772,18 @@ def _read_result_text(path: str | Path) -> str:
     return data.decode("utf-8")
 
 
+def _saved_html_report_path(path: Path) -> Path | None:
+    """Return the on-disk HTML report for this result, if one exists."""
+    suffix = path.suffix.lower()
+    if suffix in {".html", ".htm"}:
+        return path if path.is_file() else None
+    for html_suffix in (".html", ".htm"):
+        candidate = path.with_suffix(html_suffix)
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _load_path_into_result_view(result_widget, file_path: str) -> bool:
     """Load a result file into the Results tab (QTextBrowser). Returns True on success."""
     path = str(Path(file_path).expanduser().absolute())
@@ -781,32 +793,13 @@ def _load_path_into_result_view(result_widget, file_path: str) -> bool:
     if not (is_web or is_text):
         return False
     try:
-        if path.lower().endswith((".html", ".htm")):
-            json_sibling = Path(path).with_suffix(".json")
-            data = None
-            if json_sibling.is_file():
-                candidate = json.loads(_read_result_text(json_sibling))
-                if isinstance(candidate, dict) and (
-                    "analysis" in candidate
-                    or "themes" in candidate
-                    or "themes_reasoning" in candidate
-                ):
-                    data = candidate
-            if data is not None:
-                doc = _json_results_to_html_document(data, str(json_sibling))
-            else:
-                raw_doc = _read_result_text(path)
-                safe_fragment = sanitize_markdown_html(raw_doc)
-                doc = (
-                    '<!DOCTYPE html><html><head><meta charset="utf-8">'
-                    + _report_viewer_styles()
-                    + '</head><body><div class="wrap">'
-                    + safe_fragment
-                    + "</div></body></html>"
-                )
-            # Never give report HTML a local/remote base URL. This prevents
-            # QTextDocument from resolving active file: or network resources.
-            _set_result_widget_html(result_widget, doc, _RESULT_VIEW_ABOUT_BLANK)
+        saved_html = _saved_html_report_path(Path(path))
+        if saved_html is not None:
+            _set_result_widget_html(
+                result_widget,
+                _read_result_text(saved_html),
+                _RESULT_VIEW_ABOUT_BLANK,
+            )
             _set_result_widget_empty_state(result_widget, False)
             result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
             return True

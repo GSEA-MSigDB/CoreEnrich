@@ -97,3 +97,75 @@ def test_gui_result_reader_rejects_oversized_files(
 
     with pytest.raises(ValueError, match="display limit"):
         lea_gui._read_result_text(result)
+
+
+def _complete_report_html() -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Analysis Results</title>
+</head>
+<body>
+    <details class="summary-box" open>
+        <summary>Results summary</summary>
+        <div class="summary-box-body">
+            <h3>Overall Themes</h3>
+            <div>immune signaling</div>
+        </div>
+    </details>
+    <details class="cluster">
+        <summary>Cluster Cluster_0</summary>
+        <div class="content">
+            <details><summary>Prompt</summary><div class="content">full prompt</div></details>
+            <details open><summary>Response</summary><div class="content">full response</div></details>
+        </div>
+    </details>
+</body>
+</html>
+"""
+
+
+def test_saved_html_report_path_prefers_on_disk_html(tmp_path: Path):
+    from coreenrich.lea_gui import _saved_html_report_path
+
+    html_path = tmp_path / "LEA_Cluster_Analysis.html"
+    json_path = tmp_path / "LEA_Cluster_Analysis.json"
+    html_path.write_text(_complete_report_html(), encoding="utf-8")
+    json_path.write_text('{"themes": "from json", "analysis": {}}', encoding="utf-8")
+
+    assert _saved_html_report_path(html_path) == html_path
+    assert _saved_html_report_path(json_path) == html_path
+
+
+def test_result_viewer_shows_complete_html_not_json_reconstruction(tmp_path: Path):
+    from PySide6.QtWidgets import QApplication, QTextBrowser
+
+    from coreenrich.lea_gui import _load_path_into_result_view
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    html_path = tmp_path / "LEA_Cluster_Analysis.html"
+    json_path = tmp_path / "LEA_Cluster_Analysis.json"
+    html_path.write_text(_complete_report_html(), encoding="utf-8")
+    json_path.write_text(
+        '{"themes": "json-only theme", "analysis": {"Cluster_0": {"summary": "json summary"}}}',
+        encoding="utf-8",
+    )
+
+    browser = QTextBrowser()
+    assert _load_path_into_result_view(browser, str(html_path)) is True
+    shown = browser.toHtml() + browser.toPlainText()
+    assert "Results summary" in shown
+    assert "full prompt" in shown
+    assert "full response" in shown
+    assert "Structured view of analysis JSON" not in shown
+    assert "json-only theme" not in shown
+
+    json_browser = QTextBrowser()
+    assert _load_path_into_result_view(json_browser, str(json_path)) is True
+    json_shown = json_browser.toHtml() + json_browser.toPlainText()
+    assert "Results summary" in json_shown
+    assert "Structured view of analysis JSON" not in json_shown
