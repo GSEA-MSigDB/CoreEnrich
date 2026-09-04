@@ -74,11 +74,10 @@ from coreenrich.promptTemplates import (
 )
 from coreenrich.response_utils import (
     extract_finish_reason,
-    extract_refusal,
     extract_response_text,
     extract_usage,
     is_length_truncated,
-    is_successful_completion,
+    mark_completion,
     process_model_response,
 )
 from coreenrich.reportFormat import generate_report
@@ -526,6 +525,11 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
     Always return a response dict compatible with the previous
     non-streaming shape: `{'choices': [{'message': {'content': full_text}}]}`
     when streaming was used.
+
+    llama-cpp-python (0.3.x) follows the OpenAI stream shape: content chunks
+    have ``finish_reason: None``; the last chunk has an empty delta and
+    ``finish_reason`` of ``stop`` or ``length``. Drain the iterator so that
+    trailing chunk is not dropped.
     """
     # Prepare kwargs and prefer streaming when possible.
     kwargs = dict(gen_kwargs or {})
@@ -550,44 +554,13 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
     try:
         for chunk in stream_or_resp:
             check_run_budget()
-            chunk_text = ""
-            try:
-                if isinstance(chunk, dict):
-                    chunk_usage = extract_usage(chunk)
-                    if chunk_usage:
-                        stream_usage = chunk_usage
-                    choices = chunk.get("choices") or []
-                    if choices:
-                        c0 = choices[0]
-                        # Prefer delta content for streamed chunks
-                        delta = c0.get("delta") if isinstance(c0, dict) else None
-                        if isinstance(delta, dict):
-                            d = delta.get("content") or delta.get("text")
-                            if d:
-                                chunk_text = str(d)
-                        if isinstance(c0, dict):
-                            fr = c0.get("finish_reason")
-                            if fr:
-                                finish_reason = str(fr)
-                        if not chunk_text:
-                            message = c0.get("message") if isinstance(c0, dict) else None
-                            if isinstance(message, dict):
-                                d = message.get("content") or message.get("text")
-                                if d:
-                                    chunk_text = str(d)
-                    # Fallback: top-level 'text' key
-                    if not chunk_text:
-                        t = chunk.get("text") if isinstance(chunk, dict) else None
-                        if t:
-                            chunk_text = str(t)
-                    top_fr = chunk.get("finish_reason") if isinstance(chunk, dict) else None
-                    if top_fr:
-                        finish_reason = str(top_fr)
-                else:
-                    chunk_text = str(chunk)
-            except Exception:
-                chunk_text = ""
-
+            fr = extract_finish_reason(chunk)
+            if fr:
+                finish_reason = fr
+            chunk_usage = extract_usage(chunk)
+            if chunk_usage:
+                stream_usage = chunk_usage
+            chunk_text = _stream_chunk_text(chunk)
             if chunk_text:
                 parts.append(chunk_text)
                 if stream_to_transcript:
@@ -624,6 +597,28 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
     if stream_usage:
         result["usage"] = stream_usage
     return result
+
+
+def _stream_chunk_text(chunk) -> str:
+    """Visible delta/message text from one llama.cpp / OpenAI stream chunk."""
+    if not isinstance(chunk, dict):
+        return ""
+    choices = chunk.get("choices") or []
+    if choices:
+        c0 = choices[0]
+        if isinstance(c0, dict):
+            delta = c0.get("delta")
+            if isinstance(delta, dict):
+                d = delta.get("content") or delta.get("text")
+                if d:
+                    return str(d)
+            message = c0.get("message")
+            if isinstance(message, dict):
+                d = message.get("content") or message.get("text")
+                if d:
+                    return str(d)
+    t = chunk.get("text")
+    return str(t) if t else ""
 
 
 def generate_chat_response(
@@ -739,11 +734,14 @@ def generate_chat_response(
                     response = _llamacpp_nonstreaming_completion(client, gen_kwargs)
                 last_response = _finalize_response(response)
                 if (
-                    not is_length_truncated(response)
+                    not is_length_truncated(last_response)
                     or attempt == LENGTH_TRUNCATION_MAX_RETRIES
                 ):
                     return last_response
-                next_required = max(int(required_nctx), int(n_ctx or 0) + 1)
+                reserve = completion_reserve_for_prompt_tokens(prompt_tokens)
+                next_required = max(
+                    int(required_nctx), int(n_ctx or 0) + int(reserve)
+                )
                 try:
                     grew = _ensure_nctx_for_required(client, repo_id, next_required)
                 except TemporaryNctxError as exc:
@@ -779,7 +777,7 @@ def generate_chat_response(
             )
             last_response = _finalize_response(response)
             if (
-                not is_length_truncated(response)
+                not is_length_truncated(last_response)
                 or attempt == LENGTH_TRUNCATION_MAX_RETRIES
             ):
                 return last_response
@@ -962,34 +960,17 @@ def _query_and_process(
         ) from exc
 
     raw_response_text = extract_response_text(raw_response_obj, is_llamacpp)
-    processed_content = process_model_response(raw_response_text)
-    finish_reason = extract_finish_reason(raw_response_obj)
-    refusal = extract_refusal(raw_response_obj)
+    processed_content = mark_completion(
+        process_model_response(raw_response_text), raw_response_obj
+    )
     usage = extract_usage(raw_response_obj)
-    processed_content["finish_reason"] = finish_reason or "missing"
-    if refusal:
-        processed_content["refusal"] = refusal
     if usage:
         processed_content["usage"] = usage
-    truncated = is_length_truncated(raw_response_obj)
-    empty = not processed_content.get("response")
-    successful = is_successful_completion(raw_response_obj)
-    if not successful or empty:
-        processed_content["incomplete"] = True
-        if refusal:
-            diag("Model explicitly refused the request; marking the result incomplete.")
-        elif truncated:
-            diag(
-                "Generation stopped because the output token budget was exhausted "
-                f"(finish_reason={extract_finish_reason(raw_response_obj)!r})."
-            )
-        elif empty:
-            diag("Model returned an empty response; marking the result incomplete.")
-        else:
-            diag(
-                "Model response did not report an explicit successful termination; "
-                f"marking it incomplete (finish_reason={finish_reason or 'missing'!r})."
-            )
+    if processed_content.get("incomplete"):
+        diag(
+            "Incomplete model response "
+            f"(finish_reason={processed_content.get('finish_reason')!r})."
+        )
     return processed_content, raw_response_text
 
 
@@ -1002,6 +983,8 @@ def _copy_response_metadata(
         target[f"{prefix}finish_reason"] = finish_reason
     if isinstance(usage, dict) and usage:
         target[f"{prefix}usage"] = dict(usage)
+    if processed.get("incomplete"):
+        target["incomplete"] = True
 
 
 def _prompt_to_text_and_meta(prompt_obj):
@@ -1555,8 +1538,6 @@ def generate_cluster_analysis(
 
     result = {"prompt": prompt_text, "response": processed_content["response"], "reasoning": processed_content["reasoning"]}
     _copy_response_metadata(result, processed_content)
-    if processed_content.get("incomplete"):
-        result["incomplete"] = True
     if prompt_meta:
         try:
             result["prompt_tokens"] = int(prompt_meta.get("tokens") or 0)
@@ -1615,8 +1596,6 @@ def generate_self_assessment(
 
     result = {"prompt": prompt_text, "response": processed_content["response"]}
     _copy_response_metadata(result, processed_content)
-    if processed_content.get("incomplete"):
-        result["incomplete"] = True
     if prompt_meta:
         try:
             result["prompt_tokens"] = int(prompt_meta.get("tokens") or 0)
@@ -1668,8 +1647,6 @@ def generate_cluster_summary(
         params.temp,
     )
 
-    if processed_summary.get("incomplete"):
-        analysis_data["incomplete"] = True
     _copy_response_metadata(analysis_data, processed_summary, prefix="summary_")
     return processed_summary["response"].strip(), processed_summary["reasoning"]
 
@@ -1723,8 +1700,6 @@ def generate_overall_themes(
         "themes": processed_overall_themes["response"],
     }
     _copy_response_metadata(result, processed_overall_themes, prefix="themes_")
-    if processed_overall_themes.get("incomplete"):
-        result["incomplete"] = True
     return result
 
 
@@ -2158,8 +2133,6 @@ def main() -> int:
                         "gene_count": subcluster_data["gene_count"],
                     }
                     _copy_response_metadata(entry, processed_content)
-                    if processed_content.get("incomplete"):
-                        entry["incomplete"] = True
                     if subcluster_prompt_meta:
                         try:
                             entry["prompt_tokens"] = int(subcluster_prompt_meta.get("tokens") or 0)
@@ -2222,8 +2195,6 @@ def main() -> int:
                     analysis_dict[cluster_key_inner]["summary_reasoning"] = (
                         processed_summary["reasoning"]
                     )
-                    if processed_summary.get("incomplete"):
-                        analysis_dict[cluster_key_inner]["incomplete"] = True
 
                     # Store the full prompt and response for HTML generation (keep prompt string and token meta)
                     analysis_dict[cluster_key_inner]["integration_prompt"] = summary_prompt_text

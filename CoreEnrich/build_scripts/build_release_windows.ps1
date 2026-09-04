@@ -96,7 +96,7 @@ function Require-VisualStudio2026 {
 Install Visual Studio 2026 Build Tools with the C++ workload, then reopen this
 terminal and re-run the release script:
 
-  winget install --id Microsoft.VisualStudio.2026.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  winget install --id Microsoft.VisualStudio.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 
 The Desktop development with C++ workload (MSVC x64, Windows SDK, CMake) is required.
 "@
@@ -118,7 +118,8 @@ $InstallHint
     $InstallPath = "$InstallPath".Trim()
     if ([string]::IsNullOrWhiteSpace($InstallPath) -or -not (Test-Path $InstallPath)) {
         Write-Error @"
-Visual Studio 2026 is present but the MSVC x64 C++ toolchain is missing.
+Visual Studio 2026 with the MSVC x64 C++ toolchain is required.
+CMake generator 'Visual Studio 18 2026' found no usable install on this machine.
 
 $InstallHint
 "@

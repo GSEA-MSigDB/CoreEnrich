@@ -97,7 +97,7 @@ def _heuristic_split_untagged_reasoning(
 def process_model_response(raw_text: str) -> dict:
     """Processes raw model output to extract reasoning and main response."""
     if not raw_text:
-        return {"reasoning": "", "response": "", "incomplete": True}
+        return {"reasoning": "", "response": ""}
 
     raw_text = html.unescape(str(raw_text))
 
@@ -169,7 +169,6 @@ def process_model_response(raw_text: str) -> dict:
     return {
         "reasoning": reasoning,
         "response": cleaned_response,
-        "incomplete": not bool(cleaned_response),
     }
 
 
@@ -353,18 +352,45 @@ def extract_usage(response_obj) -> dict:
     return result
 
 
+_INCOMPLETE_REASONS = frozenset(
+    {
+        "length",
+        "max_tokens",
+        "length_capped",
+        "content_filter",
+        "error",
+        "abort",
+        "cancelled",
+        "empty",
+    }
+)
+_LENGTH_REASONS = frozenset({"length", "max_tokens", "length_capped"})
+
+
 def is_length_truncated(response_obj) -> bool:
-    reason = extract_finish_reason(response_obj).lower()
-    return reason in {"length", "max_tokens", "length_capped"}
+    """True when generation stopped on the output token budget."""
+    return extract_finish_reason(response_obj).strip().lower() in _LENGTH_REASONS
 
 
-def is_successful_completion(response_obj) -> bool:
-    """Return true only for an explicit normal text-generation termination."""
-    return (
-        extract_finish_reason(response_obj).strip().lower()
-        in {
-            "stop",
-            "end_turn",
-        }
-        and not extract_refusal(response_obj)
-    )
+def mark_completion(processed: dict, response_obj) -> dict:
+    """Stamp finish_reason, refusal, and incomplete onto a parsed response.
+
+    Incomplete only for empty visible text, refusals, or explicit failure
+    reasons (``length``, ``error``, …). llama-cpp-python reports ``stop`` or
+    ``length`` on the last stream chunk; a missing reason is not treated as
+    truncation.
+    """
+    finish_reason = extract_finish_reason(response_obj)
+    refusal = extract_refusal(response_obj)
+    processed["finish_reason"] = finish_reason or "missing"
+    if refusal:
+        processed["refusal"] = refusal
+    if (
+        refusal
+        or finish_reason.strip().lower() in _INCOMPLETE_REASONS
+        or not str(processed.get("response") or "").strip()
+    ):
+        processed["incomplete"] = True
+    else:
+        processed.pop("incomplete", None)
+    return processed

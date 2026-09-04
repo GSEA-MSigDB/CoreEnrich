@@ -41,7 +41,7 @@ Xcode Command Line Tools on macOS, or GCC/Clang plus CMake on Linux.
 On Windows, install the toolchain first:
 
 ```powershell
-winget install --id Microsoft.VisualStudio.2026.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id Microsoft.VisualStudio.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
 Then:

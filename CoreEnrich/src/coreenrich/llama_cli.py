@@ -285,6 +285,8 @@ class LlamaCLI:
                         pass
 
                     proc.wait()
+                    reason = "stop" if proc.returncode == 0 else "error"
+                    yield {"choices": [{"delta": {}, "finish_reason": reason}]}
                     return
                 finally:
                     try:
@@ -304,6 +306,7 @@ class LlamaCLI:
                 out = completed.stderr
             out = (out or "").strip()
 
+            reason = "stop" if completed.returncode == 0 else "error"
             # If the CLI produced structured JSON (e.g. when using --simple-io
             # and --reasoning-format deepseek), prefer returning the parsed
             # JSON object so downstream code can access `message.reasoning_content`.
@@ -312,12 +315,23 @@ class LlamaCLI:
 
                 parsed = json.loads(out)
                 if isinstance(parsed, dict) and "choices" in parsed:
+                    choices = parsed.get("choices") or []
+                    if (
+                        choices
+                        and isinstance(choices[0], dict)
+                        and not choices[0].get("finish_reason")
+                    ):
+                        choices[0]["finish_reason"] = reason
                     return parsed
             except Exception:
                 # not JSON or parse failed — fall back to raw text
                 pass
 
-            return {"choices": [{"message": {"content": out}}]}
+            return {
+                "choices": [
+                    {"message": {"content": out}, "finish_reason": reason}
+                ]
+            }
         finally:
             if use_file:
                 try:

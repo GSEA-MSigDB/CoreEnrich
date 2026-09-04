@@ -18,9 +18,8 @@ from coreenrich.promptTemplates import (
 from coreenrich.reportFormat import format_text
 from coreenrich.response_utils import (
     extract_finish_reason,
-    extract_refusal,
     is_length_truncated,
-    is_successful_completion,
+    mark_completion,
     process_model_response,
 )
 
@@ -138,34 +137,36 @@ def test_extract_finish_reason_and_length_truncation():
     assert extract_finish_reason({"choices": []}) == ""
 
 
-def test_completion_requires_explicit_success_reason():
-    for reason in ("stop", "end_turn"):
-        response = {"choices": [{"finish_reason": reason}]}
-        assert is_successful_completion(response) is True
-    for reason in (
-        "",
-        "length",
-        "content_filter",
-        "tool_calls",
-        "error",
-        "completed",
-        "complete",
-    ):
-        response = {"choices": [{"finish_reason": reason}]}
-        assert is_successful_completion(response) is False
+def test_mark_completion_uses_text_when_finish_reason_is_missing():
+    def _marked(response, text):
+        return mark_completion({"response": text}, response)
+
+    stopped = {"choices": [{"finish_reason": "stop"}]}
+    missing = {"choices": [{"message": {"content": "full narrative"}}]}
+    truncated = {"choices": [{"finish_reason": "length"}]}
     refused = {
         "choices": [
             {
                 "finish_reason": "stop",
-                "message": {
-                    "content": "I cannot provide that analysis.",
-                    "refusal": "Policy refusal",
-                },
+                "message": {"content": "no", "refusal": "Policy refusal"},
             }
         ]
     }
-    assert extract_refusal(refused) == "Policy refusal"
-    assert is_successful_completion(refused) is False
+
+    assert "incomplete" not in _marked(stopped, "x")
+    assert "incomplete" not in _marked(missing, "full narrative")
+    assert _marked(missing, "full narrative")["finish_reason"] == "missing"
+    assert _marked(truncated, "partial")["incomplete"] is True
+    assert _marked(stopped, "")["incomplete"] is True
+    assert _marked(refused, "no")["incomplete"] is True
+    assert _marked(refused, "no")["refusal"] == "Policy refusal"
+    assert _marked({"choices": [{"finish_reason": "error"}]}, "oops")[
+        "incomplete"
+    ] is True
+    for reason in ("stop", "end_turn", "end_of_turn", "eos", ""):
+        assert "incomplete" not in _marked(
+            {"choices": [{"finish_reason": reason}]}, "ok"
+        )
 
 
 def test_partition_lera_theme_summaries_by_direction():

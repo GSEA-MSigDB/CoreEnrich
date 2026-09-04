@@ -335,6 +335,25 @@ def test_streaming_captures_length_finish_reason():
     assert resp["choices"][0]["finish_reason"] == "length"
 
 
+def test_streaming_captures_stop_from_llama_cpp_python_trailing_chunk():
+    """llama-cpp-python 0.3.x: None on content chunks, stop on the last empty delta."""
+
+    class StreamClient:
+        def create_chat_completion(self, **kwargs):
+            return [
+                {"choices": [{"delta": {"role": "assistant"}, "finish_reason": None}]},
+                {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]},
+                {"choices": [{"delta": {"content": " world"}, "finish_reason": None}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ]
+
+    resp = _llamacpp_create_chat_completion_streaming(
+        StreamClient(), {}, stream_to_transcript=False
+    )
+    assert resp["choices"][0]["message"]["content"] == "hello world"
+    assert resp["choices"][0]["finish_reason"] == "stop"
+
+
 def test_generate_chat_response_omits_max_tokens():
     class GenClient:
         def __init__(self):
@@ -551,6 +570,77 @@ def test_generate_chat_response_retries_length_truncation_with_larger_nctx(
     assert response["choices"][0]["message"]["content"] == "complete"
 
 
+def test_generate_chat_response_length_retry_grows_by_completion_reserve(
+    monkeypatch,
+):
+    class GenClient:
+        def __init__(self):
+            self.repo_id = "owner/model"
+            self._current_fit = {"n_ctx": 2048, "n_gpu_layers": 16}
+            self.calls = []
+            self.chat_template_kwargs = {}
+
+        def tokenize(self, data, add_bos=False):
+            return list(range(10))
+
+        def apply_chat_template(self, messages, **kwargs):
+            return "<rendered-chat>"
+
+        def n_ctx(self):
+            return int(self._current_fit["n_ctx"])
+
+        def reset(self):
+            pass
+
+        def recreate(self, **kwargs):
+            self._current_fit.update(kwargs)
+            return True
+
+        def create_chat_completion(self, **kwargs):
+            self.calls.append(self.n_ctx())
+            if self.n_ctx() < 4096:
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "partial"},
+                            "finish_reason": "length",
+                        }
+                    ]
+                }
+            return {
+                "choices": [
+                    {
+                        "message": {"content": "complete"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: {
+            "n_ctx": 2048,
+            "n_gpu_layers": 16,
+            "candidates": [
+                {"n_gpu_layers": 12, "n_ctx": 2049},
+                {"n_gpu_layers": 8, "n_ctx": 4096},
+            ],
+        },
+    )
+    client = GenClient()
+    response = generate_chat_response(
+        client,
+        model="phi4",
+        system_prompt="s",
+        user_prompt="u",
+        seed=1,
+        temp=0.1,
+        is_llamacpp=True,
+    )
+    assert client.calls == [2048, 4096]
+    assert response["choices"][0]["finish_reason"] == "stop"
+
+
 def test_query_marks_length_truncated(monkeypatch):
     def fake_gen(**kwargs):
         return {
@@ -575,6 +665,29 @@ def test_query_marks_length_truncated(monkeypatch):
     assert processed["incomplete"] is True
     assert "partial answer" in processed["response"]
     assert "partial answer" in text
+
+
+def test_query_does_not_mark_complete_text_when_finish_reason_is_missing(monkeypatch):
+    monkeypatch.setattr(
+        "coreenrich.runtime.generate_chat_response",
+        lambda **_kwargs: {
+            "choices": [{"message": {"content": "full narrative"}}]
+        },
+    )
+    processed, text = _query_and_process(
+        client=None,
+        model="gpt",
+        is_llamacpp=True,
+        exact_model="x",
+        system_prompt="s",
+        user_prompt="u",
+        seed=1,
+        temp=0.1,
+    )
+    assert "incomplete" not in processed
+    assert processed["finish_reason"] == "missing"
+    assert processed["response"] == "full narrative"
+    assert "full narrative" in text
 
 
 def test_query_marks_explicit_refusal_incomplete(monkeypatch):

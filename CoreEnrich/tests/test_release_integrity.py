@@ -405,6 +405,7 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "Get-IsolatedWindowsPath" in windows
     assert "Require-VisualStudio2026" in windows
     assert "Visual Studio 18 2026" in windows
+    assert "Microsoft.VisualStudio.BuildTools" in windows
     assert "--confirm-command" in windows
     assert '"install"' in windows
     assert "copy_only=1" in windows

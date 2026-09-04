@@ -208,8 +208,8 @@ def test_process_model_response_keeps_all_think_blocks():
     assert "Answer B" in parsed["response"]
     assert "<think>" not in parsed["response"]
     empty = process_model_response("")
-    assert empty["incomplete"] is True
     assert empty["response"] == ""
+    assert empty["reasoning"] == ""
 
 
 def test_gene_annotation_short_uses_name_not_summary():
