@@ -551,8 +551,10 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
     - If the binding supports `stream=True`, iterate the returned stream,
       emit incremental text to `transcript()` and accumulate a final
       text blob.
-    - If streaming is not supported or iteration fails, fall back to a
-      single non-streaming call and return its response.
+    - If the binding rejects ``stream=True``, fall back to one non-streaming
+      call.
+    - If iteration fails after native generation starts, propagate the error.
+      The llama context may be invalid and must be recreated before reuse.
 
     Always return a response dict compatible with the previous
     non-streaming shape: `{'choices': [{'message': {'content': full_text}}]}`
@@ -609,12 +611,11 @@ def _llamacpp_create_chat_completion_streaming(client, gen_kwargs: dict, stream_
     except ResourceLimitError:
         raise
     except Exception as e:
-        diag(f"Stream iteration failed: {e}; attempting non-streaming fallback.")
-        try:
-            return _llamacpp_nonstreaming_completion(client, gen_kwargs)
-        except Exception as e2:
-            diag(f"Non-streaming fallback also failed: {e2}")
-            raise
+        diag(
+            f"Stream iteration failed: {e}; "
+            "discarding the context before retry."
+        )
+        raise
 
     full_text = "".join(parts)
     reason = finish_reason
@@ -755,15 +756,9 @@ def generate_chat_response(
                 # chunks and return a response object with the same shape as
                 # the non-streaming binding so downstream code is unchanged.
                 gen_kwargs = {k: v for k, v in common_kwargs.items() if v is not None}
-                try:
-                    response = _llamacpp_create_chat_completion_streaming(
-                        client, gen_kwargs, stream_to_transcript=True
-                    )
-                except ResourceLimitError:
-                    raise
-                except Exception as e:
-                    diag(f"Streaming failed: {e}; falling back to non-streaming.")
-                    response = _llamacpp_nonstreaming_completion(client, gen_kwargs)
+                response = _llamacpp_create_chat_completion_streaming(
+                    client, gen_kwargs, stream_to_transcript=True
+                )
                 last_response = _finalize_response(response)
                 if (
                     not is_length_truncated(last_response)

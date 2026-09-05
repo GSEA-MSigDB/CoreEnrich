@@ -38,6 +38,9 @@ DEFAULT_SAFETY_MARGIN = 0.06
 DEFAULT_OVERHEAD_FRAC = 0.05
 DEFAULT_FIXED_OVERHEAD = 100 * 1024 * 1024
 DEFAULT_KV_DTYPE_BYTES = 2
+GPU_RUNTIME_RESERVE_FRAC = 0.10
+GPU_MIN_RUNTIME_RESERVE = 1024 * 1024 * 1024
+FIT_POLICY_VERSION = 1
 MAX_GPU_LOAD_PLANS = 8
 CPU_OS_RESERVE_FRAC = 0.15
 CPU_MIN_OS_RESERVE = 1536 * 1024 * 1024
@@ -76,7 +79,7 @@ def hardware_fit_fingerprint() -> str:
         machine = platform.machine() or ""
     except Exception:
         machine = ""
-    return f"{sys.platform}:{machine}:{mem_bucket}"
+    return f"{FIT_POLICY_VERSION}:{sys.platform}:{machine}:{mem_bucket}"
 
 
 def _fit_fingerprint_matches(entry: dict[str, Any]) -> bool:
@@ -361,6 +364,26 @@ def cpu_layer_count(n_gpu_layers: int, n_layers: int) -> int:
     return max(0, int(n_layers) - int(n_gpu_layers))
 
 
+def _gpu_effective_budget(
+    device_bytes: int,
+    safety_margin: float,
+    overhead_frac: float,
+    fixed_overhead: int,
+) -> int:
+    """VRAM available to weights and KV after generation-time reserves."""
+    overhead = max(int(device_bytes * overhead_frac), fixed_overhead)
+    runtime_reserve = max(
+        int(device_bytes * GPU_RUNTIME_RESERVE_FRAC),
+        GPU_MIN_RUNTIME_RESERVE,
+    )
+    return max(
+        0,
+        int(device_bytes * (1.0 - safety_margin))
+        - overhead
+        - runtime_reserve,
+    )
+
+
 def clamp_context_to_budget(n_ctx_max, train_ctx: int, min_ctx: int) -> int:
     """Return a viable n_ctx, or 0 when the device cannot meet ``min_ctx``.
 
@@ -394,8 +417,15 @@ def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes
             kv_sum += pd["kv_per_token"]
             dev = next(
                 (d for d in devices if d["index"] == pd["index"]), devices[0])
-            available = max(1, int(dev["size"] * (1.0 - safety_margin)) - max(
-                int(dev["size"] * overhead_frac), fixed_overhead_per_dev))
+            available = max(
+                1,
+                _gpu_effective_budget(
+                    int(dev["size"]),
+                    safety_margin,
+                    overhead_frac,
+                    fixed_overhead_per_dev,
+                ),
+            )
             frac = (pd["weights"] + pd["kv_per_token"]
                     * c["n_ctx"]) / available
             if frac > max_frac:
@@ -498,8 +528,20 @@ def estimate_fit_for_model(
     candidates = []
 
     for g in range(L, -1, -1):
-        dev_state = [{"index": d["index"], "vram_eff": int(d["size"] * (1.0 - safety_margin)) - max(int(
-            d["size"] * overhead_frac), fixed_overhead_per_dev), "weights": 0, "layers_assigned": 0} for d in devices]
+        dev_state = [
+            {
+                "index": d["index"],
+                "vram_eff": _gpu_effective_budget(
+                    int(d["size"]),
+                    safety_margin,
+                    overhead_frac,
+                    fixed_overhead_per_dev,
+                ),
+                "weights": 0,
+                "layers_assigned": 0,
+            }
+            for d in devices
+        ]
 
         assign_ok = True
         for li in range(L - 1, L - g - 1, -1):

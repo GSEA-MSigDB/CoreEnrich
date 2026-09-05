@@ -435,6 +435,30 @@ def test_streaming_captures_stop_from_llama_cpp_python_trailing_chunk():
     assert resp["choices"][0]["finish_reason"] == "stop"
 
 
+def test_stream_iteration_failure_does_not_reuse_corrupted_context():
+    class StreamClient:
+        def __init__(self):
+            self.calls = []
+
+        def create_chat_completion(self, **kwargs):
+            self.calls.append(kwargs)
+
+            def chunks():
+                yield {"choices": [{"delta": {"content": "partial"}}]}
+                raise OSError("simulated native stream failure")
+
+            return chunks()
+
+    client = StreamClient()
+    with pytest.raises(OSError, match="simulated native stream failure"):
+        _llamacpp_create_chat_completion_streaming(
+            client, {"messages": []}, stream_to_transcript=False
+        )
+
+    assert len(client.calls) == 1
+    assert client.calls[0]["stream"] is True
+
+
 def test_generate_chat_response_omits_max_tokens():
     class GenClient:
         def __init__(self):

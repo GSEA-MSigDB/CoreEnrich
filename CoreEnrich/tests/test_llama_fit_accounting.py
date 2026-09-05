@@ -1,6 +1,10 @@
 from coreenrich.llama_fit import (
+    FIT_POLICY_VERSION,
+    GPU_MIN_RUNTIME_RESERVE,
+    GPU_RUNTIME_RESERVE_FRAC,
     MAX_GPU_LOAD_PLANS,
     TemporaryNctxError,
+    _gpu_effective_budget,
     clamp_context_to_budget,
     compute_and_log_fit_for_model,
     cpu_layer_count,
@@ -24,10 +28,34 @@ def test_hardware_fingerprint_uses_total_memory_not_available(monkeypatch):
         lambda: _VM(state["available"], state["total"]),
     )
     first = hardware_fit_fingerprint()
+    assert first.startswith(f"{FIT_POLICY_VERSION}:")
     state["available"] = 8 * 1024 * 1024 * 1024
     assert hardware_fit_fingerprint() == first
     state["total"] = 64 * 1024 * 1024 * 1024
     assert hardware_fit_fingerprint() != first
+
+
+def test_gpu_budget_reserves_generation_memory():
+    gib = 1024 * 1024 * 1024
+    device_bytes = 24 * gib
+
+    budget = _gpu_effective_budget(
+        device_bytes,
+        safety_margin=0.06,
+        overhead_frac=0.05,
+        fixed_overhead=100 * 1024 * 1024,
+    )
+
+    expected_runtime_reserve = max(
+        int(device_bytes * GPU_RUNTIME_RESERVE_FRAC),
+        GPU_MIN_RUNTIME_RESERVE,
+    )
+    assert budget == (
+        int(device_bytes * 0.94)
+        - int(device_bytes * 0.05)
+        - expected_runtime_reserve
+    )
+    assert budget < int(device_bytes * 0.89)
 
 
 def test_cpu_layer_count_uses_model_layers_not_device_count():
