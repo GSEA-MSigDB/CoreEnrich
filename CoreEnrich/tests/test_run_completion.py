@@ -85,6 +85,30 @@ def test_save_analysis_results_keeps_complete_report_unflagged(tmp_path: Path):
     assert "Partial analysis" not in html
 
 
+def test_partial_annotations_are_coverage_note_not_partial_run(tmp_path: Path):
+    results = _results(incomplete=False)
+    results["provenance"] = {
+        "annotation": {
+            "service": "MyGene.info",
+            "status": "partial",
+            "requested_genes": 5,
+            "annotated_genes": 4,
+            "unavailable_genes": 1,
+        }
+    }
+
+    status = runtime.save_analysis_results(str(tmp_path), "analysis", results)
+
+    payload = json.loads((tmp_path / "analysis.json").read_text(encoding="utf-8"))
+    html = (tmp_path / "analysis.html").read_text(encoding="utf-8")
+    assert status == "complete"
+    assert payload["run_status"] == "complete"
+    assert "incomplete" not in payload
+    assert "4 genes annotated" in html
+    assert "1 gene without annotations" in html
+    assert "Partial analysis" not in html
+
+
 def test_run_with_cleanup_uses_partial_exit_code(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(runtime, "main", lambda: PARTIAL_EXIT_CODE)
     monkeypatch.setattr(runtime, "clear_run_budget", lambda: None)

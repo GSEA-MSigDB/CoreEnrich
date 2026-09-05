@@ -122,6 +122,28 @@ Completed runs open here automatically. To load an older report:
 Each report opens in its own closable tab. **Font size** − / + adjusts zoom
 (50–200%).
 
+### Post-run self-assessment
+
+To critique a finished LEA, LERA, or Annotate report without re-running the full analysis:
+
+1. Load or select the report on the **Results** tab.
+2. Expand **Self-assessment** and set **Model**, credentials, seed,
+   temperature, and cache options (model choice is independent of CoreEnrich /
+   Annotate; credentials stay shared across tabs).
+3. Click **Run self-assessment**.
+4. A **new** report is written under `~/.coreenrich/self_assess_results/…`;
+   the original report is left unchanged and the assessed report opens in Results.
+
+From the CLI (dev install):
+
+```bash
+python -m coreenrich.self_assess --results path/to/LEA_Cluster_Analysis.json --model phi4
+```
+
+Use `--force` to redo clusters that already have a self-assessment. The source
+run folder must still contain gene context (`Cluster_Data.json` for LEA/Annotate,
+or the LERA residual cluster JSON files).
+
 ## Model Manager
 
 **Model Manager → Manage Cached Models…** opens a dialog where you can:

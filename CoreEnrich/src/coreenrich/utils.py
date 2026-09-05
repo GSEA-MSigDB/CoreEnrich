@@ -1244,6 +1244,8 @@ def get_gene_summaries_for_params(genes, params) -> dict:
             "status": "skipped",
             "reason": "geneinfo=none",
             "requested_genes": len(gene_list),
+            "annotated_genes": 0,
+            "unavailable_genes": 0,
         }
         _record_annotation_provenance(params, status)
         return {gene: "" for gene in gene_list}
@@ -1274,15 +1276,31 @@ def _record_annotation_provenance(params, status: dict) -> None:
         (str(item.get("status") or "partial") for item in batches),
         key=lambda value: state_rank.get(value, 2),
     )
+    requested_genes = sum(
+        int(item.get("requested_genes") or 0) for item in batches
+    )
+    unavailable_genes = sum(
+        int(item.get("unavailable_genes") or 0) for item in batches
+    )
+    annotated_genes = sum(
+        int(
+            item.get("annotated_genes")
+            if item.get("annotated_genes") is not None
+            else max(
+                0,
+                int(item.get("requested_genes") or 0)
+                - int(item.get("unavailable_genes") or 0),
+            )
+        )
+        for item in batches
+        if str(item.get("status") or "").lower() != "skipped"
+    )
     params.annotation_provenance = {
         "service": "MyGene.info",
         "status": overall,
-        "requested_genes": sum(
-            int(item.get("requested_genes") or 0) for item in batches
-        ),
-        "unavailable_genes": sum(
-            int(item.get("unavailable_genes") or 0) for item in batches
-        ),
+        "requested_genes": requested_genes,
+        "annotated_genes": annotated_genes,
+        "unavailable_genes": unavailable_genes,
         "failures": sorted(
             {
                 str(failure)
@@ -1362,6 +1380,8 @@ def get_gene_summaries(
             "status": "skipped",
             "reason": "geneinfo=none",
             "requested_genes": len(gene_list),
+            "annotated_genes": 0,
+            "unavailable_genes": 0,
         }
         return (result, status) if return_status else result
 
@@ -1436,6 +1456,7 @@ def get_gene_summaries(
         "service": "MyGene.info",
         "status": status_name,
         "requested_genes": len(gene_list),
+        "annotated_genes": len(gene_list) - unavailable,
         "unavailable_genes": unavailable,
         "failures": sorted(set(failures)),
     }

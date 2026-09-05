@@ -17,7 +17,7 @@ from coreenrich.lea_io import RUN_LOG_FILENAME
 from coreenrich.lea_paths import METHOD_REPORT_PATTERNS
 from coreenrich.workflow import ERROR_MARKER_PREFIX, PARTIAL_EXIT_CODE
 
-RunKind = Literal["coreenrich", "annotate"]
+RunKind = Literal["coreenrich", "annotate", "self_assess"]
 CredentialSource = Literal["core", "annotate"]
 CloseDecision = Literal["accept", "defer", "ignore"]
 RunOutcome = Literal["success", "partial", "failed", "missing_report"]
@@ -26,6 +26,7 @@ OUTPUT_DIR_MARKER = " output directory: "
 STOP_TERMINATE_WAIT_MS = 8000
 STOP_KILL_WAIT_MS = 2000
 ANNOTATE_REPORT_MANIFEST = "annotate-reports.json"
+SELF_ASSESS_REPORT_BASENAME = "Self_Assessment"
 
 
 @dataclass
@@ -57,7 +58,7 @@ class ActiveRun:
 
 
 class RunArbiter:
-    """Allow at most one CoreEnrich or Annotate worker at a time."""
+    """Allow at most one CoreEnrich, Annotate, or self-assess worker at a time."""
 
     def __init__(self) -> None:
         self.active: ActiveRun | None = None

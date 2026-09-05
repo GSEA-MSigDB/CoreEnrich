@@ -107,6 +107,7 @@ METHOD_REPORT_PATTERNS: dict[str, list[str]] = {
         "*.annotate.*.html",
         "*.annotate.*.json",
     ],
+    "self_assess": ["Self_Assessment.html", "Self_Assessment.json"],
 }
 
 

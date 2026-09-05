@@ -1628,6 +1628,119 @@ class ResultsTab(QWidget):
         )
         results_layout.addWidget(controls_group)
 
+        assess_section, assess_form = MainWindow._make_collapsible_section(
+            "Self-assessment"
+        )
+        self._assess_section = assess_section
+        self.assess_model = QComboBox(self)
+        MainWindow._set_widget_help(
+            self.assess_model,
+            option_specs.SELF_ASSESS_MODEL_HELP,
+            accessible_name=option_specs.MODEL_LABEL,
+        )
+        MainWindow._add_labeled_row(
+            assess_form,
+            option_specs.MODEL_LABEL,
+            self.assess_model,
+            option_specs.SELF_ASSESS_MODEL_HELP,
+        )
+
+        self.assess_key = QLineEdit(self)
+        self.assess_key.setEchoMode(QLineEdit.Password)
+        MainWindow._add_labeled_row(
+            assess_form,
+            option_specs.OPENAI_KEY_LABEL,
+            self.assess_key,
+            option_specs.OPENAI_KEY_HELP,
+        )
+
+        self.assess_hf_token = QLineEdit(self)
+        self.assess_hf_token.setEchoMode(QLineEdit.Password)
+        MainWindow._add_labeled_row(
+            assess_form,
+            option_specs.HF_TOKEN_LABEL,
+            self.assess_hf_token,
+            option_specs.HF_TOKEN_HELP,
+        )
+
+        self.assess_remember_tokens = QCheckBox(
+            "Remember API keys/tokens", self
+        )
+        self.assess_remember_tokens.setChecked(False)
+        self.assess_remember_tokens.toggled.connect(
+            controller.on_assess_remember_tokens_toggled
+        )
+        self.assess_clear_saved_tokens_btn = QPushButton(
+            "Clear saved keys/tokens", self
+        )
+        self.assess_clear_saved_tokens_btn.clicked.connect(
+            controller.clear_saved_tokens
+        )
+        token_actions = MainWindow._make_inline_row(
+            self.assess_remember_tokens,
+            self.assess_clear_saved_tokens_btn,
+        )
+        MainWindow._add_widget_row(
+            assess_form,
+            token_actions,
+            "Persist credentials for future sessions using Windows DPAPI or "
+            "the macOS Keychain. Plaintext persistence is not used.",
+            accessible_name="Remember API keys/tokens",
+        )
+        MainWindow._set_widget_help(
+            self.assess_clear_saved_tokens_btn,
+            "Delete API credentials from secure OS-backed storage.",
+            accessible_name="Clear saved keys/tokens",
+        )
+
+        self.assess_save_model_to_cache = QCheckBox("Save model to cache", self)
+        self.assess_save_model_to_cache.setChecked(
+            option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default
+        )
+        self.assess_save_model_to_cache.toggled.connect(
+            controller.on_assess_save_model_to_cache_toggled
+        )
+        MainWindow._add_widget_row(
+            assess_form,
+            self.assess_save_model_to_cache,
+            option_specs.SAVE_MODEL_TO_CACHE_SPEC.help,
+        )
+
+        self.assess_seed = QSpinBox(self)
+        MainWindow._configure_numeric_widget(
+            self.assess_seed, option_specs.SEED_SPEC
+        )
+        MainWindow._add_labeled_row(
+            assess_form,
+            option_specs.SEED_SPEC.label,
+            self.assess_seed,
+            option_specs.SEED_SPEC.help,
+        )
+
+        self.assess_temp = QDoubleSpinBox(self)
+        MainWindow._configure_numeric_widget(
+            self.assess_temp, option_specs.TEMP_SPEC
+        )
+        MainWindow._add_labeled_row(
+            assess_form,
+            option_specs.TEMP_SPEC.label,
+            self.assess_temp,
+            option_specs.TEMP_SPEC.help,
+        )
+
+        self.self_assess_btn = QPushButton(
+            option_specs.SELF_ASSESS_RESULTS_BUTTON_LABEL, self
+        )
+        self.self_assess_btn.setToolTip(option_specs.SELF_ASSESS_RESULTS_BUTTON_HELP)
+        self.self_assess_btn.clicked.connect(controller.toggle_self_assess_run)
+        MainWindow._add_widget_row(
+            assess_form,
+            self.self_assess_btn,
+            self.self_assess_btn.toolTip(),
+        )
+        results_layout.addWidget(assess_section)
+        self._assess_section_toggle = assess_section.findChild(QToolButton)
+
         self.results_viewer = ResultsViewer(self)
         self.results_viewer.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Expanding
@@ -2207,11 +2320,24 @@ class MainWindow(QMainWindow):
         self.annotate_process.errorOccurred.connect(
             self.on_annotate_process_error)
 
+        self.self_assess_process = QProcess(self)
+        self.self_assess_process.readyReadStandardOutput.connect(
+            self._on_self_assess_stdout)
+        self.self_assess_process.readyReadStandardError.connect(
+            self._on_self_assess_stderr)
+        self.self_assess_process.finished.connect(self._on_self_assess_finished)
+        self.self_assess_process.errorOccurred.connect(
+            self._on_self_assess_process_error)
+
         self.annotate_temp_gmt_path = None
         self._active_run_log_path: Path | None = None
         self._pending_run_log_mirror: list[str] = []
         self._last_workflow_error: dict | None = None
-        self._stderr_control_buffers = {"coreenrich": "", "annotate": ""}
+        self._stderr_control_buffers = {
+            "coreenrich": "",
+            "annotate": "",
+            "self_assess": "",
+        }
         self._run_arbiter = RunArbiter()
         self._close_coordinator = CloseCoordinator()
         self._stop_escalate_timer = QTimer(self)
@@ -2464,6 +2590,7 @@ class MainWindow(QMainWindow):
             self._run_arbiter.busy()
             or self._is_coreenrich_running()
             or self._is_annotate_running()
+            or self._is_self_assess_running()
         )
 
     def _has_background_workers(self) -> bool:
@@ -2562,10 +2689,13 @@ class MainWindow(QMainWindow):
         offered = list(model_catalog.OFFERED_MODELS)
         old_main = self.coreenrich_tab.model.currentText()
         old_annot = self.annotate_tab.annotate_model.currentText()
+        old_assess = self.results_tab.assess_model.currentText()
         self.coreenrich_tab.model.clear()
         self.annotate_tab.annotate_model.clear()
+        self.results_tab.assess_model.clear()
         self.coreenrich_tab.model.addItems(offered)
         self.annotate_tab.annotate_model.addItems(offered)
+        self.results_tab.assess_model.addItems(offered)
         if old_main and old_main in offered:
             self.coreenrich_tab.model.setCurrentText(old_main)
         elif option_specs.MODEL_DEFAULT in offered:
@@ -2575,6 +2705,11 @@ class MainWindow(QMainWindow):
             self.annotate_tab.annotate_model.setCurrentText(old_annot)
         elif option_specs.MODEL_DEFAULT in offered:
             self.annotate_tab.annotate_model.setCurrentText(
+                option_specs.MODEL_DEFAULT)
+        if old_assess and old_assess in offered:
+            self.results_tab.assess_model.setCurrentText(old_assess)
+        elif option_specs.MODEL_DEFAULT in offered:
+            self.results_tab.assess_model.setCurrentText(
                 option_specs.MODEL_DEFAULT)
 
 
@@ -2600,6 +2735,7 @@ class MainWindow(QMainWindow):
     def _apply_credentials_to_tabs(self, creds: SharedCredentials) -> None:
         core = self.coreenrich_tab
         ann = self.annotate_tab
+        res = self.results_tab
         _blockers = (
             QSignalBlocker(core.key),
             QSignalBlocker(core.hf_token),
@@ -2611,6 +2747,10 @@ class MainWindow(QMainWindow):
             QSignalBlocker(ann.annotate_save_model_to_cache),
             QSignalBlocker(ann.annotate_remember_tokens),
             QSignalBlocker(ann.annotate_self_assess),
+            QSignalBlocker(res.assess_key),
+            QSignalBlocker(res.assess_hf_token),
+            QSignalBlocker(res.assess_save_model_to_cache),
+            QSignalBlocker(res.assess_remember_tokens),
         )
         core.key.setText(creds.openai_key)
         core.hf_token.setText(creds.hf_token)
@@ -2622,35 +2762,50 @@ class MainWindow(QMainWindow):
         ann.annotate_save_model_to_cache.setChecked(creds.save_model_to_cache)
         ann.annotate_remember_tokens.setChecked(creds.remember_tokens)
         ann.annotate_self_assess.setChecked(creds.self_assess)
+        res.assess_key.setText(creds.openai_key)
+        res.assess_hf_token.setText(creds.hf_token)
+        res.assess_save_model_to_cache.setChecked(creds.save_model_to_cache)
+        res.assess_remember_tokens.setChecked(creds.remember_tokens)
 
     def _sync_credentials_from(self, source: str) -> SharedCredentials:
-        creds = credentials_from_source(
-            self._credentials_from_tab("core"),
-            self._credentials_from_tab("annotate"),
-            source,
-        )
+        if source == "assess":
+            creds = SharedCredentials(
+                openai_key=self.results_tab.assess_key.text(),
+                hf_token=self.results_tab.assess_hf_token.text(),
+                save_model_to_cache=self.results_tab.assess_save_model_to_cache.isChecked(),
+                remember_tokens=self.results_tab.assess_remember_tokens.isChecked(),
+                self_assess=self.coreenrich_tab.self_assess.isChecked(),
+            )
+        else:
+            creds = credentials_from_source(
+                self._credentials_from_tab("core"),
+                self._credentials_from_tab("annotate"),
+                source,  # type: ignore[arg-type]
+            )
         self._apply_credentials_to_tabs(creds)
         return creds
 
     def _wire_shared_credential_fields(self) -> None:
-        self.coreenrich_tab.key.textChanged.connect(
-            lambda text: self._mirror_line_edit(
-                self.annotate_tab.annotate_key, text
-            )
-        )
-        self.annotate_tab.annotate_key.textChanged.connect(
-            lambda text: self._mirror_line_edit(self.coreenrich_tab.key, text)
-        )
-        self.coreenrich_tab.hf_token.textChanged.connect(
-            lambda text: self._mirror_line_edit(
-                self.annotate_tab.annotate_hf_token, text
-            )
-        )
-        self.annotate_tab.annotate_hf_token.textChanged.connect(
-            lambda text: self._mirror_line_edit(
-                self.coreenrich_tab.hf_token, text
-            )
-        )
+        core = self.coreenrich_tab
+        ann = self.annotate_tab
+        res = self.results_tab
+
+        def _mirror_key(text: str) -> None:
+            self._mirror_line_edit(core.key, text)
+            self._mirror_line_edit(ann.annotate_key, text)
+            self._mirror_line_edit(res.assess_key, text)
+
+        def _mirror_hf(text: str) -> None:
+            self._mirror_line_edit(core.hf_token, text)
+            self._mirror_line_edit(ann.annotate_hf_token, text)
+            self._mirror_line_edit(res.assess_hf_token, text)
+
+        core.key.textChanged.connect(_mirror_key)
+        ann.annotate_key.textChanged.connect(_mirror_key)
+        res.assess_key.textChanged.connect(_mirror_key)
+        core.hf_token.textChanged.connect(_mirror_hf)
+        ann.annotate_hf_token.textChanged.connect(_mirror_hf)
+        res.assess_hf_token.textChanged.connect(_mirror_hf)
 
     @staticmethod
     def _mirror_line_edit(target: QLineEdit, text: str) -> None:
@@ -2677,9 +2832,12 @@ class MainWindow(QMainWindow):
         except SecretStoreError as e:
             with QSignalBlocker(
                 self.coreenrich_tab.remember_tokens
-            ), QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
+            ), QSignalBlocker(
+                self.annotate_tab.annotate_remember_tokens
+            ), QSignalBlocker(self.results_tab.assess_remember_tokens):
                 self.coreenrich_tab.remember_tokens.setChecked(False)
                 self.annotate_tab.annotate_remember_tokens.setChecked(False)
+                self.results_tab.assess_remember_tokens.setChecked(False)
             QMessageBox.warning(
                 self,
                 "Secure Credential Storage",
@@ -2703,8 +2861,11 @@ class MainWindow(QMainWindow):
                 self, "Token Cache", "Saved keys/tokens cleared.")
 
     def on_remember_tokens_toggled(self, checked):
-        with QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
+        with QSignalBlocker(
+            self.annotate_tab.annotate_remember_tokens
+        ), QSignalBlocker(self.results_tab.assess_remember_tokens):
             self.annotate_tab.annotate_remember_tokens.setChecked(checked)
+            self.results_tab.assess_remember_tokens.setChecked(checked)
         if checked:
             self._sync_credentials_from("core")
             self.save_token_cache()
@@ -2712,21 +2873,49 @@ class MainWindow(QMainWindow):
             self.clear_saved_tokens(wipe_fields=False, notify=False)
 
     def on_annotate_remember_tokens_toggled(self, checked):
-        with QSignalBlocker(self.coreenrich_tab.remember_tokens):
+        with QSignalBlocker(
+            self.coreenrich_tab.remember_tokens
+        ), QSignalBlocker(self.results_tab.assess_remember_tokens):
             self.coreenrich_tab.remember_tokens.setChecked(checked)
+            self.results_tab.assess_remember_tokens.setChecked(checked)
         if checked:
             self._sync_credentials_from("annotate")
             self.save_token_cache()
         else:
             self.clear_saved_tokens(wipe_fields=False, notify=False)
 
+    def on_assess_remember_tokens_toggled(self, checked):
+        with QSignalBlocker(
+            self.coreenrich_tab.remember_tokens
+        ), QSignalBlocker(self.annotate_tab.annotate_remember_tokens):
+            self.coreenrich_tab.remember_tokens.setChecked(checked)
+            self.annotate_tab.annotate_remember_tokens.setChecked(checked)
+        if checked:
+            self._sync_credentials_from("assess")
+            self.save_token_cache()
+        else:
+            self.clear_saved_tokens(wipe_fields=False, notify=False)
+
     def on_save_model_to_cache_toggled(self, checked):
-        with QSignalBlocker(self.annotate_tab.annotate_save_model_to_cache):
+        with QSignalBlocker(
+            self.annotate_tab.annotate_save_model_to_cache
+        ), QSignalBlocker(self.results_tab.assess_save_model_to_cache):
             self.annotate_tab.annotate_save_model_to_cache.setChecked(checked)
+            self.results_tab.assess_save_model_to_cache.setChecked(checked)
 
     def on_annotate_save_model_to_cache_toggled(self, checked):
-        with QSignalBlocker(self.coreenrich_tab.save_model_to_cache):
+        with QSignalBlocker(
+            self.coreenrich_tab.save_model_to_cache
+        ), QSignalBlocker(self.results_tab.assess_save_model_to_cache):
             self.coreenrich_tab.save_model_to_cache.setChecked(checked)
+            self.results_tab.assess_save_model_to_cache.setChecked(checked)
+
+    def on_assess_save_model_to_cache_toggled(self, checked):
+        with QSignalBlocker(
+            self.coreenrich_tab.save_model_to_cache
+        ), QSignalBlocker(self.annotate_tab.annotate_save_model_to_cache):
+            self.coreenrich_tab.save_model_to_cache.setChecked(checked)
+            self.annotate_tab.annotate_save_model_to_cache.setChecked(checked)
 
     def on_self_assess_toggled(self, checked):
         with QSignalBlocker(self.annotate_tab.annotate_self_assess):
@@ -3485,6 +3674,217 @@ class MainWindow(QMainWindow):
             self.results_tab.results_viewer.add_result_tab(
                 path, replace_if_placeholder=True)
 
+    def toggle_self_assess_run(self) -> None:
+        active = self._run_arbiter.active
+        if self._is_self_assess_running() or (
+            active is not None and active.kind == "self_assess"
+        ):
+            self.stop_self_assess()
+        else:
+            self.run_self_assess()
+
+    def stop_self_assess(self) -> None:
+        run = self._run_arbiter.active
+        if run is None or run.kind != "self_assess":
+            return
+        self._request_stop_active_run()
+
+    def run_self_assess(self) -> None:
+        results_path = self.results_tab.results_file.text().strip()
+        if not results_path:
+            QMessageBox.warning(
+                self,
+                "Missing results",
+                "Select a finished .json or .html report before running self-assessment.",
+            )
+            return
+        if not Path(results_path).is_file():
+            QMessageBox.warning(
+                self,
+                "Missing results",
+                f"Results file not found:\n{results_path}",
+            )
+            return
+
+        tab = self.results_tab
+        model_name = tab.assess_model.currentText().strip()
+        if not model_name:
+            QMessageBox.warning(
+                self,
+                "Missing model",
+                "Select a model for self-assessment on the Results tab.",
+            )
+            return
+
+        cli_args = [
+            "--results",
+            results_path,
+            "--model",
+            model_name,
+            "--seed",
+            str(tab.assess_seed.value()),
+            "--temp",
+            str(tab.assess_temp.value()),
+            "--save_model_to_cache",
+            str(tab.assess_save_model_to_cache.isChecked()),
+        ]
+
+        run = self._run_arbiter.try_begin(
+            ActiveRun(kind="self_assess", method="self_assess")
+        )
+        if run is None:
+            self._warn_run_busy()
+            return
+
+        self._reset_run_log_mirror()
+        self.analysis_output.clear()
+        self._append_app_log(
+            "Starting post-run self-assessment; "
+            "model text → Live run output, diagnostics → this log…\n"
+        )
+        self._append_analysis_output(
+            "Starting self-assessment (model output will appear below)…\n"
+        )
+
+        if lea_paths.is_pyinstaller_bundle():
+            prog = str(lea_paths.frozen_runtime_executable())
+            argv = ["--lea-self-assess"] + cli_args
+        else:
+            module_path = lea_paths.bundle_root() / "self_assess.py"
+            prog = sys.executable
+            argv = ["-u", str(module_path)] + cli_args
+        self.self_assess_process.setProgram(prog)
+        self.self_assess_process.setArguments(argv)
+        self.self_assess_process.setWorkingDirectory(
+            str(lea_paths.app_writable_root())
+        )
+        env = _qprocess_environment_for_children()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert(CONTROL_TOKEN_ENV, run.control_token)
+        _insert_secret_env(
+            env,
+            tab.assess_key.text(),
+            tab.assess_hf_token.text(),
+        )
+        self.self_assess_process.setProcessEnvironment(env)
+
+        self._refresh_run_controls()
+        self.self_assess_process.start()
+        if not self.self_assess_process.waitForStarted(5000):
+            self._append_app_log("Failed to start the self-assessment process.\n")
+            self._finish_active_run("self_assess")
+            QMessageBox.critical(
+                self, "Error", "Failed to start the self-assessment process."
+            )
+
+    def _on_self_assess_stdout(self):
+        data = bytes(self.self_assess_process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
+        if data:
+            self._append_analysis_output(data)
+
+    def _on_self_assess_stderr(self):
+        data = bytes(self.self_assess_process.readAllStandardError()).decode(
+            "utf-8", errors="replace"
+        )
+        self._append_worker_stderr("self_assess", data)
+
+    def _drain_self_assess_process_buffers(self):
+        out = bytes(self.self_assess_process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
+        err = bytes(self.self_assess_process.readAllStandardError()).decode(
+            "utf-8", errors="replace"
+        )
+        if out:
+            self._append_analysis_output(out)
+        self._append_worker_stderr("self_assess", err, final=True)
+
+    def _on_self_assess_finished(self, exit_code, exit_status):
+        self._drain_self_assess_process_buffers()
+        finished_run = self._finish_active_run("self_assess")
+        if self._close_coordinator.state in {"cancelling", "ready"}:
+            return
+        if finished_run is not None and finished_run.stopping:
+            self._append_app_log("\nSelf-assessment stopped by user.\n")
+            return
+        normal_exit = exit_status == QProcess.NormalExit
+        report = self._resolve_report_for_run(finished_run) if normal_exit else None
+        outcome = classify_run_outcome(
+            exit_code=exit_code,
+            crashed=not normal_exit,
+            report_path=report,
+        )
+        if outcome in {"success", "partial"} and report:
+            self.results_tab.results_file.setText(report)
+            folder = os.path.basename(os.path.dirname(report))
+            tab_title = f"SELF_ASSESS · {folder} · {os.path.basename(report)}"
+            self.results_tab.results_viewer.add_result_tab(
+                report, title=tab_title, replace_if_placeholder=True
+            )
+            self.tabs.setCurrentWidget(self.results_tab)
+            self._append_app_log(
+                f"Loaded self-assessment report into Results: {report}\n"
+            )
+        if outcome == "success":
+            QMessageBox.information(
+                self,
+                "Success",
+                "Self-assessment completed successfully.\n"
+                "A new report was written; the original was left unchanged.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Self-assessment completed successfully."
+            )
+        elif outcome == "partial":
+            self._append_app_log(
+                "\nSelf-assessment completed with one or more empty or truncated "
+                "model responses. The report is marked partial.\n"
+            )
+            QMessageBox.warning(
+                self,
+                "Partial self-assessment",
+                "The run produced a partial report because one or more model "
+                "responses were empty or truncated.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Self-assessment completed with a partial report."
+            )
+        elif outcome == "missing_report":
+            self._append_app_log(
+                "Self-assessment finished with exit code 0, but the expected "
+                "report file was not found in this run's output folder.\n"
+            )
+            QMessageBox.warning(
+                self,
+                "Incomplete run",
+                "The worker exited normally but no self-assessment report was found.",
+            )
+            self._show_os_toast(
+                "CoreEnrich", "Self-assessment finished without a report."
+            )
+        else:
+            detail = (
+                self._last_workflow_error.get("message")
+                if self._last_workflow_error
+                else "See Live run output and Backend log for diagnostics."
+            )
+            QMessageBox.critical(
+                self,
+                "Error",
+                f"Self-assessment failed (exit_code={exit_code}).\n\n{detail}",
+            )
+            self._show_os_toast(
+                "CoreEnrich",
+                f"Self-assessment finished with errors (exit_code={exit_code}).",
+            )
+
+    def _on_self_assess_process_error(self, process_error):
+        self._drain_self_assess_process_buffers()
+        self._append_app_log(f"\nSelf-assessment process error: {process_error}\n")
+        self._finish_active_run("self_assess")
+
     def _resolve_report_for_run(self, run: ActiveRun | None) -> str | None:
         if run is not None and run.output_dir is not None:
             latest = find_report_in_output_dir(run.method, run.output_dir)
@@ -3495,7 +3895,11 @@ class MainWindow(QMainWindow):
         self._active_run_log_path = None
         self._pending_run_log_mirror = []
         self._last_workflow_error = None
-        self._stderr_control_buffers = {"coreenrich": "", "annotate": ""}
+        self._stderr_control_buffers = {
+            "coreenrich": "",
+            "annotate": "",
+            "self_assess": "",
+        }
 
     def _capture_run_log_path_from_stderr(self, kind: str, data: str) -> None:
         run = self._run_arbiter.active
@@ -3684,10 +4088,14 @@ class MainWindow(QMainWindow):
     def _is_annotate_running(self) -> bool:
         return self.annotate_process.state() != QProcess.NotRunning
 
+    def _is_self_assess_running(self) -> bool:
+        return self.self_assess_process.state() != QProcess.NotRunning
+
     def _refresh_run_controls(self) -> None:
         active = self._run_arbiter.active
         core_busy = active is not None and active.kind == "coreenrich"
         ann_busy = active is not None and active.kind == "annotate"
+        assess_busy = active is not None and active.kind == "self_assess"
         stopping = bool(active and active.stopping)
         self._apply_run_stop_button(
             self.coreenrich_tab.run_btn,
@@ -3699,12 +4107,19 @@ class MainWindow(QMainWindow):
             self.annotate_tab._run_label,
             running=ann_busy,
         )
+        self._apply_run_stop_button(
+            self.results_tab.self_assess_btn,
+            option_specs.SELF_ASSESS_RESULTS_BUTTON_LABEL,
+            running=assess_busy,
+        )
         if stopping or self._close_coordinator.state == "cancelling":
             self.coreenrich_tab.run_btn.setEnabled(False)
             self.annotate_tab.run_btn.setEnabled(False)
+            self.results_tab.self_assess_btn.setEnabled(False)
             return
         self.coreenrich_tab.run_btn.setEnabled(active is None or core_busy)
         self.annotate_tab.run_btn.setEnabled(active is None or ann_busy)
+        self.results_tab.self_assess_btn.setEnabled(active is None or assess_busy)
 
     def _set_coreenrich_run_button(self, *, running: bool) -> None:
         self._refresh_run_controls()
@@ -3734,7 +4149,7 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(
             self,
             "Busy",
-            "A CoreEnrich or Annotate run is already in progress.",
+            "A CoreEnrich, Annotate, or self-assessment run is already in progress.",
         )
 
     def _stop_qprocess_cooperative(self, proc: QProcess) -> None:
@@ -3745,7 +4160,11 @@ class MainWindow(QMainWindow):
             self._stop_escalate_timer.start(STOP_TERMINATE_WAIT_MS)
 
     def _escalate_process_kill(self) -> None:
-        for proc in (self.analysis_process, self.annotate_process):
+        for proc in (
+            self.analysis_process,
+            self.annotate_process,
+            self.self_assess_process,
+        ):
             if proc.state() != QProcess.NotRunning:
                 proc.kill()
                 proc.waitForFinished(STOP_KILL_WAIT_MS)
@@ -3756,11 +4175,12 @@ class MainWindow(QMainWindow):
             return
         run.stopping = True
         self._refresh_run_controls()
-        proc = (
-            self.analysis_process
-            if run.kind == "coreenrich"
-            else self.annotate_process
-        )
+        if run.kind == "coreenrich":
+            proc = self.analysis_process
+        elif run.kind == "annotate":
+            proc = self.annotate_process
+        else:
+            proc = self.self_assess_process
         if run.output_dir is not None:
             try:
                 (run.output_dir / CANCEL_REQUEST_FILENAME).write_text(
@@ -3780,7 +4200,9 @@ class MainWindow(QMainWindow):
 
     def _finish_active_run(self, kind: str) -> ActiveRun | None:
         if self._stop_escalate_timer.isActive() and not (
-            self._is_coreenrich_running() or self._is_annotate_running()
+            self._is_coreenrich_running()
+            or self._is_annotate_running()
+            or self._is_self_assess_running()
         ):
             self._stop_escalate_timer.stop()
         finished = self._run_arbiter.finish(kind)

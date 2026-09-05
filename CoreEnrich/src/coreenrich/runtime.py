@@ -1556,24 +1556,6 @@ def save_analysis_results(
     return run_status
 
 
-def _annotation_is_degraded(params) -> bool:
-    provenance = getattr(params, "annotation_provenance", None)
-    return (
-        isinstance(provenance, dict)
-        and str(provenance.get("status") or "").lower()
-        in {"partial", "unavailable"}
-    )
-
-
-def _network_is_degraded(params) -> bool:
-    provenance = getattr(params, "network_provenance", None)
-    return (
-        isinstance(provenance, dict)
-        and str(provenance.get("status") or "").lower()
-        in {"partial", "unavailable"}
-    )
-
-
 def generate_cluster_analysis(
     client,
     model: str,
@@ -2107,9 +2089,8 @@ def main() -> int:
                 "gene_count": len(members),
                 "core_genes": core,
             }
-        annotation_degraded = _annotation_is_degraded(params)
-        if annotation_degraded or _network_is_degraded(params):
-            run_partial = True
+        # Persist gene context for post-hoc self-assessment (temp GMT may be gone).
+        atomic_write_json(Path(output_dir) / "Cluster_Data.json", lea_results)
 
         # Initialize client and determine model type (applied earlier)
         start_time = time.time()
@@ -2327,9 +2308,6 @@ def main() -> int:
                 "pos_phen": params.pos_phen,
                 "neg_phen": params.neg_phen,
             }
-            if annotation_degraded:
-                combined_results["incomplete"] = True
-
             safe_set_name = _safe_filename(cluster_key)
             outfile = f"{safe_set_name}.annotate"
             report_status = save_analysis_results(
@@ -2373,9 +2351,6 @@ def main() -> int:
         output_dir = params.output_dir
         outfile = "LEA_Cluster_Analysis"
         lea_results = require_nonempty_mapping(lea_lm.main(params), what="LEA")
-        if _annotation_is_degraded(params) or _network_is_degraded(params):
-            run_partial = True
-
         atomic_write_json(Path(output_dir) / "Cluster_Data.json", lea_results)
 
         prompts = []
@@ -2512,9 +2487,6 @@ def main() -> int:
         }
         if themes_result.get("incomplete"):
             combined_results["incomplete"] = True
-        if _annotation_is_degraded(params):
-            combined_results["incomplete"] = True
-
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60
@@ -2539,8 +2511,6 @@ def main() -> int:
 
         log_timestamp("LERA main function.")
         lera_pos_results, lera_neg_results = lera_lm.main(params)
-        if _annotation_is_degraded(params):
-            run_partial = True
         if not lera_pos_results and not lera_neg_results:
             raise WorkflowError(
                 "LERA produced no residual clusters; refusing empty success."
@@ -2733,9 +2703,6 @@ def main() -> int:
         }
         if themes_result.get("incomplete"):
             lera_combined_results["incomplete"] = True
-        if _annotation_is_degraded(params):
-            lera_combined_results["incomplete"] = True
-
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60

@@ -180,6 +180,7 @@ def test_annotation_provenance_accumulates_partial_batches():
     )
     assert params.annotation_provenance["status"] == "partial"
     assert params.annotation_provenance["requested_genes"] == 5
+    assert params.annotation_provenance["annotated_genes"] == 4
     assert params.annotation_provenance["unavailable_genes"] == 1
     assert params.annotation_provenance["failures"] == ["HTTP 503"]
     assert len(params.annotation_provenance["batches"]) == 2

@@ -198,7 +198,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
             {% endif %}
             {% if data.provenance.annotation %}
             <h4>External annotation</h4>
-            <p>{{ data.provenance.annotation.service }}: {{ data.provenance.annotation.status }}</p>
+            <p>
+                {{ data.provenance.annotation.service }}: {{ data.provenance.annotation.status }}
+                {% if data.provenance.annotation.status != "skipped" %}
+                — {{ data.provenance.annotation.annotated_genes }} gene{% if data.provenance.annotation.annotated_genes != 1 %}s{% endif %} annotated;
+                {{ data.provenance.annotation.unavailable_genes }} gene{% if data.provenance.annotation.unavailable_genes != 1 %}s{% endif %} without annotations.
+                {% endif %}
+            </p>
             {% endif %}
             {% if data.provenance.finish_reasons %}
             <h4>Model completion reasons</h4>

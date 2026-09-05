@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import coreenrich.option_specs as option_specs
 from PySide6.QtWidgets import (
     QApplication,
     QScrollArea,
@@ -43,6 +44,12 @@ def _build_tabs() -> tuple[QWidget, QTabWidget, CoreEnrichTab, AnnotateTab, Resu
         ]
     )
     results = ResultsTab(controller)
+    results.assess_model.addItems(
+        [
+            "phi4",
+            "unsloth/Qwen3.6-27B-GGUF:Qwen3.6-27B-UD-Q4_K_XL.gguf",
+        ]
+    )
     tabs.addTab(
         MainWindow._make_scrollable_tab_with_actions(core, core.action_bar),
         "CoreEnrich",
@@ -98,18 +105,25 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     assert abs(annotate.annotate_model.width() - annotate.annotate_key.width()) <= 36
 
     tabs.setCurrentIndex(2)
+    results._assess_section_toggle.setChecked(True)
     host.resize(1100, 900)
     app.processEvents()
     wide_viewer = results.results_viewer.width()
     wide_picker = results._results_picker_row.width()
+    wide_assess_model = results.assess_model.width()
     assert wide_viewer > 900
     assert wide_picker > 400
+    assert wide_assess_model > 400
+    assert abs(results.assess_model.width() - results.assess_key.width()) <= 36
 
     host.resize(520, 720)
     app.processEvents()
     assert results.results_viewer.width() < wide_viewer
     assert results._results_picker_row.width() < wide_picker
     assert results.results_file.width() >= 80
+    assert results.assess_model.width() < wide_assess_model
+    assert results.assess_model.width() >= 80
+    assert results.assess_model.currentText() == "phi4"
 
 
 def test_run_action_stays_outside_the_scroll_area():
@@ -130,9 +144,17 @@ def test_run_action_stays_outside_the_scroll_area():
 
 def test_advanced_options_start_collapsed():
     app = _qt_app()
-    _host, _tabs, core, annotate, _results = _build_tabs()
+    _host, _tabs, core, annotate, results = _build_tabs()
     assert core._advanced_toggle is not None
     assert core._advanced_toggle.isChecked() is False
     assert annotate._annotate_advanced_toggle is not None
     assert annotate._annotate_advanced_toggle.isChecked() is False
+    assert results._assess_section_toggle is not None
+    assert results._assess_section_toggle.isChecked() is False
+    assert results.assess_seed.value() == option_specs.SEED_SPEC.gui_default
+    assert results.assess_temp.value() == option_specs.TEMP_SPEC.gui_default
+    assert (
+        results.assess_save_model_to_cache.isChecked()
+        is option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default
+    )
     assert core.filter_preview.objectName() == "statusHint"

@@ -1,5 +1,5 @@
 """
-Single frozen entrypoint for PyInstaller: GUI, runtime worker, or llama smoke test.
+Single frozen entrypoint for PyInstaller: GUI, runtime worker, self-assess, or llama smoke test.
 
 Development: run ``python -m coreenrich.lea_gui``; this module is only required for the bundled exe.
 """
@@ -210,6 +210,14 @@ def main() -> None:
 
         ensure_stdio_streams()
         runtime.run_with_cleanup()
+        return
+    if argv and argv[0] == "--lea-self-assess":
+        sys.argv = [sys.argv[0]] + argv[1:]
+        from coreenrich.lea_io import ensure_stdio_streams
+        from coreenrich import self_assess
+
+        ensure_stdio_streams()
+        self_assess.run_with_cleanup()
         return
     if argv and argv[0] == "--lea-smoke-llama":
         _llama_smoke_main()

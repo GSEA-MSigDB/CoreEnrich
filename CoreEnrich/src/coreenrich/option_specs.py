@@ -470,6 +470,18 @@ CORE_GCT_PICKER_PLACEHOLDER = "Required only when Method is lera."
 
 RESULTS_FILE_PLACEHOLDER = "Select a CoreEnrich .json or .html report."
 
+SELF_ASSESS_RESULTS_BUTTON_LABEL = "Run self-assessment"
+SELF_ASSESS_RESULTS_BUTTON_HELP = (
+    "Run self-assessment on the selected finished report and write a new "
+    "report under ~/.coreenrich/self_assess_results. Uses the model and "
+    "runtime settings in this Self-assessment section. Does not modify the "
+    "original report."
+)
+SELF_ASSESS_MODEL_HELP = (
+    "Model used only for post-run self-assessment of the selected report. "
+    "Independent of the CoreEnrich and Annotate analysis model settings."
+)
+
 ANNOTATE_GMT_PLACEHOLDER = "Optional: choose a .gmt file instead of pasting genes."
 
 ANNOTATE_GENES_PLACEHOLDER = (

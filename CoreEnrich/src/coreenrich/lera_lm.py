@@ -494,6 +494,8 @@ def main(params):
             "status": "skipped",
             "reason": "geneinfo=none",
             "requested_genes": len(all_genes),
+            "annotated_genes": 0,
+            "unavailable_genes": 0,
         }
         diag("Skipping MyGene.info annotation because geneinfo=none.")
 

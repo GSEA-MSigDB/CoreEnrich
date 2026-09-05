@@ -23,7 +23,17 @@ def test_run_arbiter_rejects_second_run():
     assert first is not None
     assert arbiter.busy() is True
     assert arbiter.try_begin(ActiveRun(kind="annotate", method="annotate")) is None
+    assert arbiter.try_begin(ActiveRun(kind="self_assess", method="self_assess")) is None
     assert arbiter.active is first
+
+
+def test_run_arbiter_allows_self_assess_when_idle():
+    arbiter = RunArbiter()
+    run = arbiter.try_begin(ActiveRun(kind="self_assess", method="self_assess"))
+    assert run is not None
+    assert arbiter.busy() is True
+    assert arbiter.finish("self_assess") is run
+    assert arbiter.busy() is False
 
 
 def test_run_arbiter_finish_only_clears_matching_kind():
