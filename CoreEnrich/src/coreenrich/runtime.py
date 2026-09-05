@@ -41,10 +41,12 @@ import coreenrich.option_specs as option_specs
 # Helpers to compute/cache llama.cpp fit parameters when needed
 from coreenrich.llama_fit import (
     apply_manual_fit_overrides,
+    clear_cached_fit_for_model,
     compute_and_log_fit_for_model,
     get_cached_fit_for_model,
     iter_load_candidates,
     select_fallback_candidate,
+    set_cached_fit_for_model,
     TemporaryNctxError,
 )
 
@@ -185,6 +187,7 @@ def try_construct_llama_plans(
         except Exception as exc:
             last_exc = exc
             diag(f"llama.cpp constructor failed for {plan}: {exc}")
+            _collect_gc()
     if last_exc is not None:
         raise RuntimeError(
             f"Failed to construct llama.cpp model after trying fit candidates: {last_exc}"
@@ -373,6 +376,12 @@ def initialize_client(
         model_config = LLAMACPP_MODELS[model]
         repo_id = model_config.get("repo_id")
         filename = model_config.get("filename")
+        persist_validated_fit = (
+            fit_params is None
+            and n_ctx_override is None
+            and n_gpu_layers_override is None
+            and (model_compute or "automatic").strip().lower() == "automatic"
+        )
         model_path = None
         if pre_downloaded_model_path and _path_is_regular_file(pre_downloaded_model_path):
             model_path = _normalize_gguf_path(pre_downloaded_model_path)
@@ -403,7 +412,7 @@ def initialize_client(
                         parsed = compute_and_log_fit_for_model(repo_id, model_path)
                         if parsed:
                             fit_params = parsed
-                            diag(f"Cached fit for {repo_id}")
+                            diag(f"Computed fit for {repo_id}")
                     except Exception as _e:
                         diag(f"Failed to compute fit for {repo_id}: {_e}")
             except Exception as _e:
@@ -422,6 +431,29 @@ def initialize_client(
             )
         except TemporaryNctxError as exc:
             raise ModelSetupError(str(exc)) from exc
+        except Exception:
+            if persist_validated_fit and repo_id:
+                try:
+                    clear_cached_fit_for_model(repo_id)
+                except Exception as cache_exc:
+                    diag(f"Failed to clear rejected llama.cpp fit: {cache_exc}")
+            raise
+        if persist_validated_fit and repo_id and fit_params and plan.get("n_ctx"):
+            loaded_layers = int(plan.get("n_gpu_layers") or 0)
+            loaded_nctx = int(plan.get("n_ctx") or 0)
+            validated_fit = dict(fit_params)
+            validated_fit.update(
+                {"n_gpu_layers": loaded_layers, "n_ctx": loaded_nctx}
+            )
+            try:
+                set_cached_fit_for_model(repo_id, validated_fit)
+                fit_params = validated_fit
+                diag(
+                    "Saved validated llama.cpp load plan: "
+                    f"layers={loaded_layers}, n_ctx={loaded_nctx}"
+                )
+            except Exception as exc:
+                diag(f"Failed to save validated llama.cpp load plan: {exc}")
         current_fit = {
             "n_ctx": plan.get("n_ctx"),
             "n_gpu_layers": plan.get("n_gpu_layers"),
@@ -743,7 +775,12 @@ def generate_chat_response(
                     int(required_nctx), int(n_ctx or 0) + int(reserve)
                 )
                 try:
-                    grew = _ensure_nctx_for_required(client, repo_id, next_required)
+                    grew = _ensure_nctx_for_required(
+                        client,
+                        repo_id,
+                        next_required,
+                        preferred_nctx=max(next_required, int(n_ctx or 0) * 2),
+                    )
                 except TemporaryNctxError as exc:
                     diag(
                         "Output truncated for length and no larger context "
@@ -839,12 +876,13 @@ def _attempt_stepdown_and_retry_llama(
         required_nctx = (
             required_nctx_for_prompt_tokens(prompt_tokens) if prompt_tokens else 0
         )
+        target_nctx = max(required_nctx, current_nctx(client))
         to_try = list(candidates)
         has_recreate = hasattr(client, "recreate")
 
         while to_try:
             pick = select_fallback_candidate(
-                to_try, required_nctx, cur_layers, raise_on_insufficient_cpu=False
+                to_try, target_nctx, cur_layers, raise_on_insufficient_cpu=False
             )
             if not pick:
                 break
@@ -864,19 +902,26 @@ def _attempt_stepdown_and_retry_llama(
                 except Exception:
                     pass
                 continue
-            if required_nctx and cand_nctx < required_nctx:
+            if target_nctx and cand_nctx < target_nctx:
                 try:
                     to_try.remove(pick)
                 except Exception:
                     pass
                 continue
 
-            diag(f"Trying fallback: n_gpu_layers={cand_layers}, n_ctx={cand_nctx}")
+            fallback_nctx = target_nctx or cand_nctx
+            diag(
+                "Trying fallback: "
+                f"n_gpu_layers={cand_layers}, n_ctx={fallback_nctx} "
+                f"(capacity {cand_nctx})"
+            )
 
             recreated = False
             if has_recreate:
                 try:
-                    recreated = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
+                    recreated = client.recreate(
+                        n_gpu_layers=cand_layers, n_ctx=fallback_nctx
+                    )
                 except Exception as e:
                     diag(f"Recreation failed: {e}")
                     recreated = False
@@ -895,13 +940,19 @@ def _attempt_stepdown_and_retry_llama(
                 else:
                     from llama_cpp import Llama
 
-                    temp_llm = Llama(model_path=model_path, n_gpu_layers=cand_layers, n_ctx=cand_nctx)
+                    temp_llm = Llama(
+                        model_path=model_path,
+                        n_gpu_layers=cand_layers,
+                        n_ctx=fallback_nctx,
+                    )
                     try:
                         resp = _llamacpp_create_chat_completion_streaming(temp_llm, gen_kwargs, stream_to_transcript=True)
                     finally:
                         close_llama_instance(temp_llm)
 
-                diag(f"Fallback succeeded: layers={cand_layers}, n_ctx={cand_nctx}")
+                diag(
+                    f"Fallback succeeded: layers={cand_layers}, n_ctx={fallback_nctx}"
+                )
                 return resp
             except ResourceLimitError:
                 raise
@@ -1068,12 +1119,20 @@ def _fit_candidates_for_client(client, repo_id) -> list[dict]:
     return [c for c in (fresh.get("candidates") or []) if isinstance(c, dict)]
 
 
-def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
+def _ensure_nctx_for_required(
+    client,
+    repo_id,
+    required_nctx: int,
+    *,
+    preferred_nctx: int | None = None,
+) -> bool:
     """Temporarily recreate ``client`` when current n_ctx is below ``required_nctx``.
 
     Does NOT persist changes to the fit cache. Returns True if recreation
     succeeded (temporary), False otherwise. Raises TemporaryNctxError for
-    fatal cases where CPU-only n_ctx is insufficient.
+    fatal cases where CPU-only n_ctx is insufficient. ``preferred_nctx`` may
+    request additional growth after output truncation, but is always clamped
+    to the selected candidate's estimated capacity.
     """
     if not required_nctx:
         return False
@@ -1131,24 +1190,46 @@ def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
             diag("No candidates in cached fit; skipping override.")
             return False
 
+    desired_nctx = max(
+        int(required_nctx), int(preferred_nctx or required_nctx)
+    )
+    eligible_capacities = [
+        int(c.get("n_ctx", 0) or 0)
+        for c in candidates
+        if (
+            int(c.get("n_gpu_layers", 0) or 0) < cur_layers
+            or (
+                cur_layers == 0
+                and int(c.get("n_gpu_layers", 0) or 0) == 0
+            )
+        )
+    ]
+    allocation_nctx = (
+        desired_nctx
+        if any(capacity >= desired_nctx for capacity in eligible_capacities)
+        else int(required_nctx)
+    )
+
     to_try = list(candidates)
     while to_try:
         pick = select_fallback_candidate(
-            to_try, required_nctx, cur_layers, raise_on_insufficient_cpu=False
+            to_try, allocation_nctx, cur_layers, raise_on_insufficient_cpu=False
         )
         if pick is None:
-            diag(f"No candidate found for required n_ctx {required_nctx}.")
+            diag(f"No candidate found for required n_ctx {allocation_nctx}.")
             return False
         cand_layers = int(pick.get("n_gpu_layers", 0) or 0)
         cand_nctx = int(pick.get("n_ctx", 0) or 0)
-        if cand_layers == 0 or cand_nctx < required_nctx:
+        if cand_layers == 0 or cand_nctx < allocation_nctx:
             break
         diag(
-            f"Applying override: layers={cand_layers}, n_ctx={cand_nctx} "
-            f"(required {required_nctx})"
+            f"Applying override: layers={cand_layers}, n_ctx={allocation_nctx} "
+            f"(candidate capacity {cand_nctx})"
         )
         try:
-            ok = client.recreate(n_gpu_layers=cand_layers, n_ctx=cand_nctx)
+            ok = client.recreate(
+                n_gpu_layers=cand_layers, n_ctx=allocation_nctx
+            )
             if ok:
                 diag("Temporary context recreation succeeded.")
                 return True
@@ -1170,16 +1251,16 @@ def _ensure_nctx_for_required(client, repo_id, required_nctx: int) -> bool:
 
     cpu_pick = max(cpu_candidates, key=lambda x: x.get("n_ctx", 0))
     cpu_nctx = int(cpu_pick.get("n_ctx", 0) or 0)
-    if cpu_nctx < required_nctx:
+    if cpu_nctx < allocation_nctx:
         raise TemporaryNctxError(
-            f"Required prompt size ({required_nctx}) exceeds CPU-only n_ctx")
+            f"Required prompt size ({allocation_nctx}) exceeds CPU-only n_ctx")
 
     diag(
-        f"Applying CPU-only override: layers=0, n_ctx={cpu_nctx} "
-        f"(required {required_nctx})"
+        f"Applying CPU-only override: layers=0, n_ctx={allocation_nctx} "
+        f"(candidate capacity {cpu_nctx})"
     )
     try:
-        ok = client.recreate(n_gpu_layers=0, n_ctx=cpu_nctx)
+        ok = client.recreate(n_gpu_layers=0, n_ctx=allocation_nctx)
         if ok:
             diag("Temporary CPU-only recreation succeeded.")
             return True

@@ -38,6 +38,7 @@ DEFAULT_SAFETY_MARGIN = 0.06
 DEFAULT_OVERHEAD_FRAC = 0.05
 DEFAULT_FIXED_OVERHEAD = 100 * 1024 * 1024
 DEFAULT_KV_DTYPE_BYTES = 2
+MAX_GPU_LOAD_PLANS = 8
 CPU_OS_RESERVE_FRAC = 0.15
 CPU_MIN_OS_RESERVE = 1536 * 1024 * 1024
 CPU_RUNTIME_OVERHEAD_FRAC = 0.30
@@ -572,58 +573,102 @@ def select_fallback_candidate(candidates: list[dict], required_nctx: int, cur_la
 def iter_load_candidates(
     fit: dict | None, *, model_compute: str | None = None
 ) -> list[dict[str, Any]]:
-    """Ordered llama.cpp constructor plans, primary first then step-downs.
+    """Return bounded constructor plans that progressively reduce allocation.
 
-    Candidates with ``n_ctx <= 0`` are skipped except a final CPU autofit
-    plan (``n_ctx=0``, ``fit=True``). Plans with more GPU layers than the
-    primary estimate are not retried after that primary is listed.
+    Candidate ``n_ctx`` values are capacities, not startup targets. Fallbacks
+    first halve context at the same layer count, then keep that smaller context
+    fixed while reducing layer offload. Exponential layer step-downs avoid
+    probing every row in a large fit table. The complete table remains
+    available for later prompt-driven context expansion.
     """
+    compute = (model_compute or "automatic").strip().lower()
     if not fit:
-        if (model_compute or "automatic").strip().lower() == "gpu_only":
+        if compute == "gpu_only":
             raise TemporaryNctxError(
                 "gpu_only was requested but no GPU-backed llama.cpp plan is available."
             )
         return [{"n_gpu_layers": 0, "n_ctx": 0, "fit": True}]
 
     ordered: list[dict[str, Any]] = []
-    seen: set[tuple[int, int, bool]] = set()
+    seen: set[tuple[int, int]] = set()
 
-    def add(n_gpu_layers, n_ctx, *, use_fit: bool = False) -> None:
+    def add(n_gpu_layers, n_ctx) -> None:
         layers = int(n_gpu_layers or 0)
         ctx = int(n_ctx or 0)
-        key = (layers, ctx, use_fit)
+        key = (layers, ctx)
         if key in seen:
             return
-        if ctx <= 0 and not use_fit:
+        if ctx <= 0:
             return
         seen.add(key)
-        plan: dict[str, Any] = {"n_gpu_layers": layers, "n_ctx": ctx}
-        if use_fit:
-            plan["fit"] = True
-        ordered.append(plan)
+        ordered.append({"n_gpu_layers": layers, "n_ctx": ctx})
 
     primary_layers = int(fit.get("n_gpu_layers") or 0)
     primary_ctx = int(fit.get("n_ctx") or 0)
-    add(primary_layers, primary_ctx)
-
     cands = [
         c
         for c in (fit.get("candidates") or [])
         if isinstance(c, dict) and int(c.get("n_ctx") or 0) > 0
     ]
-    cands.sort(
-        key=lambda c: (int(c.get("n_gpu_layers") or 0), int(c.get("n_ctx") or 0)),
-        reverse=True,
-    )
-    for cand in cands:
-        layers = int(cand.get("n_gpu_layers") or 0)
-        if primary_ctx > 0 and layers > primary_layers:
-            continue
-        add(layers, cand.get("n_ctx"))
 
-    compute = (model_compute or "automatic").strip().lower()
+    if primary_ctx <= 0:
+        primary_capacity = max(
+            (
+                int(c.get("n_ctx") or 0)
+                for c in cands
+                if int(c.get("n_gpu_layers") or 0) == primary_layers
+            ),
+            default=0,
+        )
+        primary_ctx = primary_capacity
+
+    add(primary_layers, primary_ctx)
+    halved_ctx = (primary_ctx // 2 // CPU_CTX_ALIGNMENT) * CPU_CTX_ALIGNMENT
+    fallback_ctx = min(primary_ctx, max(DEFAULT_MIN_CTX, halved_ctx))
+    if fallback_ctx < primary_ctx:
+        add(primary_layers, fallback_ctx)
+
+    if primary_layers > 0:
+        by_layer: dict[int, dict] = {}
+        for cand in cands:
+            layers = int(cand.get("n_gpu_layers") or 0)
+            capacity = int(cand.get("n_ctx") or 0)
+            if 0 < layers < primary_layers:
+                previous = by_layer.get(layers)
+                if previous is None or capacity > int(previous.get("n_ctx") or 0):
+                    by_layer[layers] = cand
+
+        remaining_layers = sorted(by_layer, reverse=True)
+        drop = 1
+        while remaining_layers and len(
+            [p for p in ordered if int(p["n_gpu_layers"]) > 0]
+        ) < MAX_GPU_LOAD_PLANS:
+            target = primary_layers - drop
+            choices = [layers for layers in remaining_layers if layers <= target]
+            if not choices:
+                break
+            layers = max(choices)
+            add(layers, min(fallback_ctx, int(by_layer[layers]["n_ctx"])))
+            remaining_layers.remove(layers)
+            drop *= 2
+
+        if remaining_layers and len(
+            [p for p in ordered if int(p["n_gpu_layers"]) > 0]
+        ) < MAX_GPU_LOAD_PLANS:
+            layers = min(remaining_layers)
+            add(layers, min(fallback_ctx, int(by_layer[layers]["n_ctx"])))
+
     if compute != "gpu_only":
-        add(0, 0, use_fit=True)
+        cpu_capacity = max(
+            (
+                int(c.get("n_ctx") or 0)
+                for c in cands
+                if int(c.get("n_gpu_layers") or 0) == 0
+            ),
+            default=primary_ctx,
+        )
+        if cpu_capacity > 0:
+            add(0, min(fallback_ctx, cpu_capacity))
     gpu_plans = [plan for plan in ordered if int(plan.get("n_gpu_layers") or 0) > 0]
     if compute == "gpu_only":
         if not gpu_plans:
@@ -637,11 +682,8 @@ def iter_load_candidates(
 def compute_and_log_fit_for_model(key: str, model_path: str) -> dict[str, Any]:
     try:
         res = estimate_fit_for_model(model_path)
-        # Construction-time validation happens in initialize_client by
-        # allocating a real llama.cpp context for each candidate. Do not
-        # assign n_ctx onto llama_model_default_params — that does not
-        # create a context and cannot prove the plan is viable.
-        set_cached_fit_for_model(key, res)
+        # Persistence is deferred until initialize_client has allocated a real
+        # llama.cpp context. The estimate alone does not prove loadability.
         return res
     except Exception as e:
         diag(f"Failed to estimate fit for {model_path}: {e}")
