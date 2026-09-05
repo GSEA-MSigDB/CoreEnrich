@@ -95,11 +95,37 @@ def _llama_smoke_main() -> None:
         print(f"LLAMA_CPP_IMPORT_OK=0 ERR=runtime_env:{e!r}", flush=True)
         raise SystemExit(1) from e
     try:
-        from llama_cpp import llama_supports_gpu_offload
+        from llama_cpp import llama_print_system_info, llama_supports_gpu_offload
 
         print("LLAMA_CPP_MODULE_OK=1", flush=True)
     except Exception as e:
         print(f"LLAMA_CPP_IMPORT_OK=0 ERR={e!r}", flush=True)
+        raise SystemExit(1) from e
+    try:
+        raw_system_info = llama_print_system_info()
+        system_info = (
+            raw_system_info.decode("utf-8", errors="replace")
+            if isinstance(raw_system_info, bytes)
+            else str(raw_system_info)
+        )
+        compact_info = system_info.upper().replace(" ", "")
+        avx512_enabled = any(
+            f"{feature}=1" in compact_info
+            for feature in (
+                "AVX512",
+                "AVX512_VBMI",
+                "AVX512_VNNI",
+                "AVX512_BF16",
+            )
+        )
+        print(f"LLAMA_SYSTEM_INFO={system_info}", flush=True)
+        if avx512_enabled:
+            print("PORTABLE_CPU=0 ERR=AVX512_ENABLED", flush=True)
+            raise SystemExit(1)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"PORTABLE_CPU=0 ERR={e!r}", flush=True)
         raise SystemExit(1) from e
     try:
         gpu = bool(llama_supports_gpu_offload())
@@ -108,7 +134,7 @@ def _llama_smoke_main() -> None:
         raise SystemExit(1) from e
     print(
         f"LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND={int(_llama_gpu_backend_built())} "
-        f"GPU_OFFLOAD={int(gpu)}",
+        f"GPU_OFFLOAD={int(gpu)} PORTABLE_CPU=1",
         flush=True,
     )
     raise SystemExit(0)

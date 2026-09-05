@@ -309,7 +309,21 @@ if ([string]::IsNullOrWhiteSpace($VulkanSdkDir)) {
 $env:VULKAN_SDK = $VulkanSdkDir
 $env:LEA_BUNDLE_VULKAN = "1"
 $env:FORCE_CMAKE = "1"
-$env:CMAKE_ARGS = "-DGGML_VULKAN=ON -DGGML_METAL=OFF"
+# GitHub-hosted runners may expose AVX-512. GGML_NATIVE=ON would bake those
+# instructions into ggml-cpu.dll, which crashes with STATUS_ILLEGAL_INSTRUCTION
+# on supported AVX2-only CPUs such as Ryzen 5000. Build the portable AVX2 path.
+$env:CMAKE_ARGS = @(
+    "-DGGML_VULKAN=ON",
+    "-DGGML_METAL=OFF",
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_AVX=ON",
+    "-DGGML_AVX2=ON",
+    "-DGGML_BMI2=ON",
+    "-DGGML_AVX512=OFF",
+    "-DGGML_AVX512_VBMI=OFF",
+    "-DGGML_AVX512_VNNI=OFF",
+    "-DGGML_AVX512_BF16=OFF"
+) -join " "
 $env:CMAKE_GENERATOR = "Visual Studio 18 2026"
 $env:CMAKE_GENERATOR_PLATFORM = "x64"
 

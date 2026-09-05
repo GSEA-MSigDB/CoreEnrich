@@ -135,7 +135,10 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
+                stdout=(
+                    "LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 "
+                    "GPU_OFFLOAD=0 PORTABLE_CPU=1\n"
+                ),
                 stderr="",
             )
         return subprocess.CompletedProcess(
@@ -173,13 +176,32 @@ def test_frozen_smoke_requires_gpu_backend_not_live_device(monkeypatch):
         release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
 
 
+def test_frozen_smoke_rejects_nonportable_cpu_backend(monkeypatch):
+    monkeypatch.setattr(
+        release_integrity,
+        "_run_frozen_smoke",
+        lambda _exe, _argument: subprocess.CompletedProcess(
+            [],
+            0,
+            stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
+            stderr="",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="CPU backend is not portable"):
+        release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+
+
 def test_frozen_smoke_requires_matplotlib_pil_marker(monkeypatch):
     def fake_run(_exe, argument):
         if argument == "--lea-smoke-llama":
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
+                stdout=(
+                    "LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 "
+                    "GPU_OFFLOAD=0 PORTABLE_CPU=1\n"
+                ),
                 stderr="",
             )
         return subprocess.CompletedProcess(
@@ -203,6 +225,18 @@ def test_pyinstaller_spec_keeps_pillow_for_matplotlib():
     assert '"PIL.Image"' in utils
 
 
+def test_windows_release_build_disables_host_native_and_avx512():
+    script = (BUILD_SCRIPTS / "build_release_windows.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "-DGGML_NATIVE=OFF" in script
+    assert "-DGGML_AVX2=ON" in script
+    assert "-DGGML_AVX512=OFF" in script
+    assert "-DGGML_AVX512_VBMI=OFF" in script
+    assert "-DGGML_AVX512_VNNI=OFF" in script
+    assert "-DGGML_AVX512_BF16=OFF" in script
+
+
 def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
     calls: list[tuple[str, str | None]] = []
 
@@ -212,7 +246,10 @@ def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
             return subprocess.CompletedProcess(
                 [],
                 0,
-                stdout="LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 GPU_OFFLOAD=0\n",
+                stdout=(
+                    "LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 "
+                    "GPU_OFFLOAD=0 PORTABLE_CPU=1\n"
+                ),
                 stderr="",
             )
         return subprocess.CompletedProcess(

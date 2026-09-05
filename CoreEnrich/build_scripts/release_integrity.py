@@ -674,6 +674,11 @@ def smoke_frozen_worker(
             "Frozen llama GPU backend library is missing. "
             f"Output:\n{llama_output}"
         )
+    if "PORTABLE_CPU=1" not in llama_output:
+        raise RuntimeError(
+            "Frozen llama CPU backend is not portable across supported AVX2 hosts. "
+            f"Output:\n{llama_output}"
+        )
 
     io_smoke = run("--lea-smoke-io")
     io_output = f"{io_smoke.stdout or ''}{io_smoke.stderr or ''}"
