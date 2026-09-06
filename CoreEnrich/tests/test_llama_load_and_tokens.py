@@ -4,6 +4,7 @@ from coreenrich.resource_limits import ResourceLimitError
 from coreenrich.llama_fit import TemporaryNctxError
 from coreenrich.runtime import (
     _attempt_stepdown_and_retry_llama,
+    _ensure_clean_llama_client,
     _ensure_nctx_for_required,
     _llamacpp_create_chat_completion_streaming,
     _query_and_process,
@@ -112,6 +113,22 @@ def test_construct_llama_does_not_forward_fit_flag():
     assert "fit" not in inst.kwargs
 
 
+def test_clean_llama_client_uses_binding_reset():
+    class Inner:
+        def __init__(self):
+            self.reset_calls = 0
+
+        def reset(self):
+            self.reset_calls += 1
+
+    inner = Inner()
+    client = type("Proxy", (), {"_llm": inner})()
+
+    _ensure_clean_llama_client(client)
+
+    assert inner.reset_calls == 1
+
+
 def test_runtime_stepdown_keeps_context_fixed_across_recreate_failures(
     monkeypatch,
 ):
@@ -154,6 +171,48 @@ def test_runtime_stepdown_keeps_context_fixed_across_recreate_failures(
     assert client.recreate_calls == [
         {"n_gpu_layers": 8, "n_ctx": 2048},
         {"n_gpu_layers": 4, "n_ctx": 2048},
+    ]
+
+
+def test_runtime_stepdown_preserves_backend_context_allocation(monkeypatch):
+    class Client:
+        repo_id = "owner/model"
+        model_path = "m.gguf"
+        _current_fit = {"n_gpu_layers": 37, "n_ctx": 12064}
+        _fit_candidates = [
+            {"n_gpu_layers": 36, "n_ctx": 13253},
+            {"n_gpu_layers": 35, "n_ctx": 13990},
+        ]
+
+        def __init__(self):
+            self.recreate_calls = []
+
+        def n_ctx(self):
+            return 12288
+
+        def recreate(self, **kwargs):
+            self.recreate_calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(
+        "coreenrich.runtime._llamacpp_create_chat_completion_streaming",
+        lambda *_args, **_kwargs: {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        },
+    )
+    client = Client()
+
+    response = _attempt_stepdown_and_retry_llama(
+        client,
+        "model",
+        {"messages": []},
+        RuntimeError("simulated OOM"),
+        prompt_tokens=100,
+    )
+
+    assert response["choices"][0]["message"]["content"] == "ok"
+    assert client.recreate_calls == [
+        {"n_gpu_layers": 36, "n_ctx": 12288}
     ]
 
 
@@ -249,7 +308,7 @@ def test_ensure_nctx_jumps_to_covering_candidate(monkeypatch):
     )
     client = Client()
     assert _ensure_nctx_for_required(client, "owner/model", 13263) is True
-    assert client.recreate_kwargs == {"n_gpu_layers": 40, "n_ctx": 13263}
+    assert client.recreate_kwargs == {"n_gpu_layers": 40, "n_ctx": 13312}
 
 
 def test_ensure_nctx_uses_stashed_candidates_when_cache_missing(monkeypatch):
@@ -275,7 +334,7 @@ def test_ensure_nctx_uses_stashed_candidates_when_cache_missing(monkeypatch):
     )
     client = Client()
     assert _ensure_nctx_for_required(client, "owner/model", 3000) is True
-    assert client.recreate_kwargs == {"n_gpu_layers": 8, "n_ctx": 3000}
+    assert client.recreate_kwargs == {"n_gpu_layers": 8, "n_ctx": 3072}
 
 
 def test_ensure_nctx_recreates_with_viable_lower_layer_plan(monkeypatch):
@@ -304,7 +363,34 @@ def test_ensure_nctx_recreates_with_viable_lower_layer_plan(monkeypatch):
     )
     client = Client()
     assert _ensure_nctx_for_required(client, "owner/model", 3000) is True
-    assert client.recreate_kwargs == {"n_gpu_layers": 8, "n_ctx": 3000}
+    assert client.recreate_kwargs == {"n_gpu_layers": 8, "n_ctx": 3072}
+
+
+def test_ensure_nctx_preserves_explicit_cpu_only_fit(monkeypatch):
+    class Client:
+        def __init__(self):
+            self._current_fit = {"n_ctx": 1024, "n_gpu_layers": 0}
+            self._fit_candidates = [
+                {"n_gpu_layers": 8, "n_ctx": 4096},
+                {"n_gpu_layers": 0, "n_ctx": 8192},
+            ]
+            self.recreate_kwargs = None
+
+        def n_ctx(self):
+            return 1024
+
+        def recreate(self, **kwargs):
+            self.recreate_kwargs = kwargs
+            return True
+
+    monkeypatch.setattr(
+        "coreenrich.runtime.get_cached_fit_for_model",
+        lambda _repo: {"n_ctx": 1024, "n_gpu_layers": 16},
+    )
+    client = Client()
+
+    assert _ensure_nctx_for_required(client, "owner/model", 3000) is True
+    assert client.recreate_kwargs == {"n_gpu_layers": 0, "n_ctx": 3072}
 
 
 def test_ensure_nctx_keeps_growth_target_fixed_across_failed_candidates(
@@ -337,8 +423,8 @@ def test_ensure_nctx_keeps_growth_target_fixed_across_failed_candidates(
         client, "owner/model", 3000, preferred_nctx=4000
     ) is True
     assert client.recreate_calls == [
-        {"n_gpu_layers": 8, "n_ctx": 4000},
-        {"n_gpu_layers": 4, "n_ctx": 4000},
+        {"n_gpu_layers": 8, "n_ctx": 4096},
+        {"n_gpu_layers": 4, "n_ctx": 4096},
     ]
 
 
@@ -592,7 +678,7 @@ def test_generate_chat_response_switches_candidate_when_output_window_is_below_r
         temp=0.1,
         is_llamacpp=True,
     )
-    assert client._current_fit["n_ctx"] == required_nctx_for_prompt_tokens(500)
+    assert client._current_fit["n_ctx"] == 768
     assert client._current_fit["n_gpu_layers"] == 8
     assert "max_tokens" not in client.last_kwargs
 

@@ -40,6 +40,8 @@ from coreenrich.llama_policy import (
 import coreenrich.option_specs as option_specs
 # Helpers to compute/cache llama.cpp fit parameters when needed
 from coreenrich.llama_fit import (
+    align_context_capacity,
+    align_context_request,
     apply_manual_fit_overrides,
     clear_cached_fit_for_model,
     compute_and_log_fit_for_model,
@@ -497,43 +499,9 @@ def initialize_client(
 
 
 def _ensure_clean_llama_client(client):
-    """Ensure a llama.cpp `client` has a clean KV context before use.
-
-    Unwraps mutable proxies exposing `_llm` and calls the safe operations:
-    - `reset()` if available
-    - underlying `._ctx.kv_cache_clear()` if available
-    - zero `n_tokens` and clear `input_ids` arrays when present
-    """
+    """Reset Python and native KV/SWA state before an independent prompt."""
     llama = getattr(client, "_llm", client)
-
-    reset_fn = getattr(llama, "reset", None)
-    if callable(reset_fn):
-        try:
-            reset_fn()
-        except Exception as e:
-            diag(f"KV reset failed: {e}")
-
-    ctx = getattr(llama, "_ctx", None)
-    kv_clear = getattr(ctx, "kv_cache_clear", None)
-    if callable(kv_clear):
-        try:
-            kv_clear()
-        except Exception as e:
-            diag(f"KV cache clear failed: {e}")
-
-    # Zero counters and clear input buffer if present
-    try:
-        if hasattr(llama, "n_tokens"):
-            setattr(llama, "n_tokens", 0)
-    except Exception:
-        pass
-
-    try:
-        input_ids = getattr(llama, "input_ids", None)
-        if input_ids is not None:
-            input_ids.fill(0)
-    except Exception:
-        pass
+    llama.reset()
 
 
 def _llamacpp_nonstreaming_completion(client, gen_kwargs: dict):
@@ -871,7 +839,10 @@ def _attempt_stepdown_and_retry_llama(
         required_nctx = (
             required_nctx_for_prompt_tokens(prompt_tokens) if prompt_tokens else 0
         )
-        target_nctx = max(required_nctx, current_nctx(client))
+        target_nctx = max(
+            align_context_request(required_nctx) if required_nctx else 0,
+            current_nctx(client),
+        )
         to_try = list(candidates)
         has_recreate = hasattr(client, "recreate")
 
@@ -1096,11 +1067,21 @@ def _required_nctx_from_prompt_obj(client, prompt_obj) -> int:
 
 def _fit_candidates_for_client(client, repo_id) -> list[dict]:
     """Return the live candidate table, preferring the client stash over cache."""
+    def normalize(candidates) -> list[dict]:
+        normalized = []
+        for candidate in candidates or []:
+            if not isinstance(candidate, dict):
+                continue
+            item = dict(candidate)
+            item["n_ctx"] = align_context_capacity(item.get("n_ctx", 0) or 0)
+            normalized.append(item)
+        return normalized
+
     stashed = getattr(client, "_fit_candidates", None)
     if isinstance(stashed, list) and stashed:
-        return [c for c in stashed if isinstance(c, dict)]
+        return normalize(stashed)
     cached = get_cached_fit_for_model(repo_id) or {}
-    cands = [c for c in (cached.get("candidates") or []) if isinstance(c, dict)]
+    cands = normalize(cached.get("candidates"))
     if cands:
         return cands
     model_path = getattr(client, "model_path", None)
@@ -1111,7 +1092,7 @@ def _fit_candidates_for_client(client, repo_id) -> list[dict]:
     except Exception as exc:
         diag(f"Failed to compute fit for n_ctx override: {exc}")
         return []
-    return [c for c in (fresh.get("candidates") or []) if isinstance(c, dict)]
+    return normalize(fresh.get("candidates"))
 
 
 def _ensure_nctx_for_required(
@@ -1138,14 +1119,15 @@ def _ensure_nctx_for_required(
         diag("Missing repo ID; skipping prompt-fit override.")
         return False
 
-    cur_layers = 0
+    cur_layers: int | None = None
     cur_nctx = 0
     try:
         if hasattr(client, "_current_fit") and client._current_fit:
-            cur_layers = int(client._current_fit.get("n_gpu_layers", 0) or 0)
+            if client._current_fit.get("n_gpu_layers") is not None:
+                cur_layers = int(client._current_fit["n_gpu_layers"])
             cur_nctx = int(client._current_fit.get("n_ctx", 0) or 0)
     except Exception:
-        cur_layers = 0
+        cur_layers = None
         cur_nctx = 0
     live_nctx = current_nctx(client)
     if live_nctx:
@@ -1154,11 +1136,12 @@ def _ensure_nctx_for_required(
         return False
 
     cached = get_cached_fit_for_model(repo_id) or {}
-    if not cur_layers:
+    if cur_layers is None:
         try:
-            cur_layers = int(cached.get("n_gpu_layers", 0) or 0)
+            if cached.get("n_gpu_layers") is not None:
+                cur_layers = int(cached["n_gpu_layers"])
         except Exception:
-            cur_layers = 0
+            cur_layers = None
     if not cur_nctx:
         try:
             cur_nctx = int(cached.get("n_ctx", 0) or 0)
@@ -1166,6 +1149,8 @@ def _ensure_nctx_for_required(
             cur_nctx = 0
     if cur_nctx and cur_nctx >= required_nctx:
         return False
+    if cur_layers is None:
+        cur_layers = 0
 
     candidates = _fit_candidates_for_client(client, repo_id)
     if not candidates:
@@ -1185,8 +1170,9 @@ def _ensure_nctx_for_required(
             diag("No candidates in cached fit; skipping override.")
             return False
 
-    desired_nctx = max(
-        int(required_nctx), int(preferred_nctx or required_nctx)
+    required_nctx = align_context_request(required_nctx)
+    desired_nctx = align_context_request(
+        max(int(required_nctx), int(preferred_nctx or required_nctx))
     )
     eligible_capacities = [
         int(c.get("n_ctx", 0) or 0)

@@ -361,7 +361,30 @@ def _guess_kv_feature_size_from_tensors(tensors: list[dict], d_model: int) -> in
 
 def cpu_layer_count(n_gpu_layers: int, n_layers: int) -> int:
     """Return layers that remain on CPU after GPU offload."""
-    return max(0, int(n_layers) - int(n_gpu_layers))
+    gpu_repeating = max(
+        0,
+        min(int(n_gpu_layers), int(n_layers) + 1) - 1,
+    )
+    return max(0, int(n_layers) - gpu_repeating)
+
+
+def _output_layer_bytes(tensors: list[dict]) -> tuple[int, int]:
+    """Return ``(GPU allocation, file-backed bytes moved off CPU)``.
+
+    llama.cpp treats the output layer as the first GPU layer. When the GGUF
+    ties output weights to ``token_embd.weight``, it duplicates that tensor on
+    the GPU while retaining the input embedding on the CPU.
+    """
+    by_name = {
+        str(t.get("name") or "").lower(): int(t.get("nbytes") or 0)
+        for t in tensors
+    }
+    output = by_name.get("output.weight", 0)
+    output_norm = by_name.get("output_norm.weight", 0)
+    if output:
+        return output + output_norm, output + output_norm
+    token_embedding = by_name.get("token_embd.weight", 0)
+    return token_embedding + output_norm, output_norm
 
 
 def _gpu_effective_budget(
@@ -387,7 +410,8 @@ def _gpu_effective_budget(
 def clamp_context_to_budget(n_ctx_max, train_ctx: int, min_ctx: int) -> int:
     """Return a viable n_ctx, or 0 when the device cannot meet ``min_ctx``.
 
-    Never inflate context above the estimated per-device budget.
+    llama.cpp allocates context in 256-token blocks. Report only the largest
+    block that stays within the estimated per-device budget.
     """
     if n_ctx_max is None:
         return 0
@@ -399,10 +423,23 @@ def clamp_context_to_budget(n_ctx_max, train_ctx: int, min_ctx: int) -> int:
         return 0
     if n_ctx_max <= 0 or train_ctx <= 0:
         return 0
-    n_ctx = min(n_ctx_max, int(train_ctx))
+    n_ctx = align_context_capacity(min(n_ctx_max, int(train_ctx)))
     if n_ctx < int(min_ctx):
         return 0
     return n_ctx
+
+
+def align_context_capacity(n_ctx: int) -> int:
+    """Round a calculated capacity down to a whole llama.cpp context block."""
+    return max(0, int(n_ctx)) // CPU_CTX_ALIGNMENT * CPU_CTX_ALIGNMENT
+
+
+def align_context_request(n_ctx: int) -> int:
+    """Return the actual context allocation llama.cpp will make."""
+    value = max(1, int(n_ctx))
+    return (
+        (value + CPU_CTX_ALIGNMENT - 1) // CPU_CTX_ALIGNMENT
+    ) * CPU_CTX_ALIGNMENT
 
 
 def _cluster_candidates(candidates: list[dict], devices: list[dict], total_bytes: int, kv_feature_size: int, kv_bytes_per_elem: int, overhead_frac: float, safety_margin: float, fixed_overhead_per_dev: int, system_mem: Optional[int], n_layers: int = 0) -> dict:
@@ -501,6 +538,7 @@ def estimate_fit_for_model(
         if idx is not None and 0 <= idx < L:
             per_layer_bytes[idx] += t["nbytes"]
 
+    output_gpu_bytes, output_moved_bytes = _output_layer_bytes(tensors)
     kv_feature_size = _guess_kv_feature_size_from_tensors(tensors, d_model)
     vram_bytes = vram_bytes or _get_system_vram_bytes()
     if sys.platform == "darwin":
@@ -527,7 +565,7 @@ def estimate_fit_for_model(
     fixed_overhead_per_dev = max(1, fixed_overhead // num_devs)
     candidates = []
 
-    for g in range(L, -1, -1):
+    for g in range(L + 1, -1, -1):
         dev_state = [
             {
                 "index": d["index"],
@@ -544,7 +582,17 @@ def estimate_fit_for_model(
         ]
 
         assign_ok = True
-        for li in range(L - 1, L - g - 1, -1):
+        if g > 0:
+            best = max(dev_state, key=lambda s: s["vram_eff"] - s["weights"])
+            if best["vram_eff"] - best["weights"] < output_gpu_bytes:
+                assign_ok = False
+            else:
+                best["weights"] += output_gpu_bytes
+
+        gpu_repeating = max(0, min(g, L + 1) - 1)
+        for li in range(L - 1, L - gpu_repeating - 1, -1):
+            if not assign_ok:
+                break
             best = max(dev_state, key=lambda s: s["vram_eff"] - s["weights"])
             if best["vram_eff"] - best["weights"] < per_layer_bytes[li]:
                 assign_ok = False
@@ -570,10 +618,18 @@ def estimate_fit_for_model(
             'inf')], default=C_train)
         n_ctx_clamped = clamp_context_to_budget(n_ctx_max, C_train, min_ctx)
 
+        gpu_repeating_bytes = sum(
+            per_layer_bytes[L - gpu_repeating:]
+        ) if gpu_repeating else 0
         cpu_weights = max(
-            0, total_bytes - sum(s["weights"] for s in dev_state))
-        if L - g > 0:
-            cpu_limit = _estimate_cpu_n_ctx(cpu_weights, kv_feature_size, L - g, C_train,
+            0,
+            total_bytes
+            - gpu_repeating_bytes
+            - (output_moved_bytes if g > 0 else 0),
+        )
+        cpu_layers = cpu_layer_count(g, L)
+        if cpu_layers > 0:
+            cpu_limit = _estimate_cpu_n_ctx(cpu_weights, kv_feature_size, cpu_layers, C_train,
                                             min_ctx, safety_margin, overhead_frac, fixed_overhead, kv_bytes_per_elem)
             n_ctx_clamped = min(
                 n_ctx_clamped, cpu_limit) if n_ctx_clamped > 0 else 0

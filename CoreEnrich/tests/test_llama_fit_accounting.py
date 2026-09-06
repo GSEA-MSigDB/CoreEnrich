@@ -4,7 +4,10 @@ from coreenrich.llama_fit import (
     GPU_RUNTIME_RESERVE_FRAC,
     MAX_GPU_LOAD_PLANS,
     TemporaryNctxError,
+    _fit_fingerprint_matches,
     _gpu_effective_budget,
+    align_context_capacity,
+    align_context_request,
     clamp_context_to_budget,
     compute_and_log_fit_for_model,
     cpu_layer_count,
@@ -35,6 +38,12 @@ def test_hardware_fingerprint_uses_total_memory_not_available(monkeypatch):
     assert hardware_fit_fingerprint() != first
 
 
+def test_alignment_policy_rejects_old_fit_cache():
+    current = hardware_fit_fingerprint()
+    old = f"1:{current.split(':', 1)[1]}"
+    assert not _fit_fingerprint_matches({"hardware_fingerprint": old})
+
+
 def test_gpu_budget_reserves_generation_memory():
     gib = 1024 * 1024 * 1024
     device_bytes = 24 * gib
@@ -59,17 +68,25 @@ def test_gpu_budget_reserves_generation_memory():
 
 
 def test_cpu_layer_count_uses_model_layers_not_device_count():
-    assert cpu_layer_count(n_gpu_layers=20, n_layers=32) == 12
-    assert cpu_layer_count(n_gpu_layers=32, n_layers=32) == 0
+    assert cpu_layer_count(n_gpu_layers=20, n_layers=32) == 13
+    assert cpu_layer_count(n_gpu_layers=32, n_layers=32) == 1
+    assert cpu_layer_count(n_gpu_layers=33, n_layers=32) == 0
     assert cpu_layer_count(n_gpu_layers=0, n_layers=16) == 16
     assert cpu_layer_count(n_gpu_layers=40, n_layers=32) == 0
 
 
 def test_clamp_context_rejects_over_budget_minimum():
     assert clamp_context_to_budget(n_ctx_max=4096, train_ctx=8192, min_ctx=512) == 4096
+    assert clamp_context_to_budget(n_ctx_max=4250, train_ctx=8192, min_ctx=512) == 4096
     assert clamp_context_to_budget(n_ctx_max=100, train_ctx=8192, min_ctx=512) == 0
     assert clamp_context_to_budget(n_ctx_max=0, train_ctx=8192, min_ctx=512) == 0
     assert clamp_context_to_budget(n_ctx_max=2048, train_ctx=1024, min_ctx=512) == 1024
+
+
+def test_context_request_matches_llama_allocation_alignment():
+    assert align_context_capacity(12517) == 12288
+    assert align_context_request(12064) == 12288
+    assert align_context_request(12288) == 12288
 
 
 def test_iter_load_candidates_none_is_cpu_autofit():
@@ -209,6 +226,46 @@ def test_cpu_only_estimate_does_not_cap_initial_context(monkeypatch):
 
     assert fit["n_ctx"] == 16000
     assert fit["candidates"] == [{"n_gpu_layers": 0, "n_ctx": 16000}]
+
+
+def test_gpu_fit_counts_output_before_repeating_layers(monkeypatch):
+    tensors = [
+        {"name": "blk.0.ffn.weight", "nbytes": 100, "shape": [8, 8]},
+        {"name": "blk.1.ffn.weight", "nbytes": 200, "shape": [8, 8]},
+        {"name": "token_embd.weight", "nbytes": 50, "shape": [8, 16]},
+        {"name": "output_norm.weight", "nbytes": 10, "shape": [8]},
+    ]
+    monkeypatch.setattr(
+        "coreenrich.llama_fit._parse_model_metadata",
+        lambda _path: (
+            {
+                "n_layers": 2,
+                "n_embd": 8,
+                "n_ctx_train": 2048,
+                "model_size": 360,
+            },
+            tensors,
+        ),
+    )
+    gib = 1024 * 1024 * 1024
+    monkeypatch.setattr(
+        "coreenrich.llama_fit._get_vulkan_device_heaps",
+        lambda: [{"index": 0, "size": 10 * gib, "name": "GPU"}],
+    )
+    monkeypatch.setattr("coreenrich.llama_fit._get_system_memory_bytes", lambda: None)
+
+    fit = estimate_fit_for_model("unused.gguf", vram_bytes=10 * gib)
+    by_layers = {c["n_gpu_layers"]: c for c in fit["candidates"]}
+
+    assert by_layers[1]["per_device"][0]["weights"] == 60
+    assert by_layers[1]["per_device"][0]["kv_per_token"] == 0
+    assert by_layers[1]["cpu_weights"] == 350
+    assert by_layers[2]["per_device"][0]["weights"] == 260
+    assert by_layers[2]["per_device"][0]["kv_per_token"] == 32
+    assert by_layers[2]["cpu_weights"] == 150
+    assert by_layers[3]["per_device"][0]["weights"] == 360
+    assert by_layers[3]["per_device"][0]["kv_per_token"] == 64
+    assert by_layers[3]["cpu_weights"] == 50
 
 
 def test_computed_fit_is_not_cached_before_constructor_validation(monkeypatch):
