@@ -69,7 +69,7 @@ Hover any control for the same text in a tooltip.
 
 | Option | What it does |
 |---|---|
-| **Model** | Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI models (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`) need an API key and send prompts to OpenAI. |
+| **Model** | Default: `gemma4-12b`. Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI models (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`) need an API key and send prompts to OpenAI. |
 | **OpenAI API key** | Required for hosted models. Optional otherwise. |
 | **Hugging Face token** | Optional; helps with gated or rate-limited model downloads. |
 | **Remember API keys/tokens** | Off by default. When on, Windows stores credentials with DPAPI; macOS uses Keychain. |
@@ -137,7 +137,7 @@ To critique a finished LEA, LERA, or Annotate report without re-running the full
 From the CLI (dev install):
 
 ```bash
-python -m coreenrich.self_assess --results path/to/LEA_Cluster_Analysis.json --model phi4
+python -m coreenrich.self_assess --results path/to/LEA_Cluster_Analysis.json --model gemma4-12b
 ```
 
 Use `--force` to redo clusters that already have a self-assessment. The source

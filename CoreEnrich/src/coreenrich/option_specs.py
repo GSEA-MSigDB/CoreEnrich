@@ -264,7 +264,7 @@ MODEL_COMPUTE_SPEC = ChoiceOptionSpec(
     help="Model compute mode: automatic (llama-native), gpu_only, or cpu_only.",
 )
 
-MODEL_DEFAULT = "phi4"
+MODEL_DEFAULT = "gemma4-12b"
 
 NES_FILTER_MODE_SPEC = ChoiceOptionSpec(
     label="NES filter",
@@ -392,7 +392,7 @@ SAVE_MODEL_TO_CACHE_SPEC = ToggleOptionSpec(
 )
 
 MODEL_HELP = (
-    "Model to use for analysis: phi4 (Phi-4-mini-reasoning via llama.cpp; "
+    "Model to use for analysis: gemma4-12b (Gemma 4 12B via llama.cpp; "
     "default), glm47flash (GLM-4.7-Flash via llama.cpp), qwen36 "
     "(Qwen3.6-27B via llama.cpp), or OpenAI models per API doc "
     "(gpt-5.5, gpt-5.4, gpt-5.4-mini; requires API key)."
