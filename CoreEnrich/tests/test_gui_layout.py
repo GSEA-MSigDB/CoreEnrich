@@ -5,9 +5,13 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import coreenrich.option_specs as option_specs
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import (
     QApplication,
+    QFormLayout,
+    QGroupBox,
     QScrollArea,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -72,6 +76,7 @@ def _same_column_width(left: int, right: int, *, slack: int = 24) -> bool:
 def test_form_fields_stretch_and_shrink_when_window_resizes():
     app = _qt_app()
     host, tabs, core, annotate, results = _build_tabs()
+    core.set_experimental_enabled(True)
     host.show()
 
     host.resize(1100, 900)
@@ -158,3 +163,92 @@ def test_advanced_options_start_collapsed():
         is option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default
     )
     assert core.filter_preview.objectName() == "statusHint"
+
+
+def test_lera_controls_hidden_until_experimental_enabled():
+    _qt_app()
+    _host, _tabs, core, _annotate, _results = _build_tabs()
+
+    assert core.experimental_enabled() is False
+    assert core._core_analysis_form.isRowVisible(core.method) is False
+    assert core._core_files_form.isRowVisible(core._gct_picker_row) is False
+    assert core.current_method() == option_specs.CORE_METHOD_SPEC.gui_default
+
+    core.gct_path.setText("/tmp/example.gct")
+    args = core.build_cli_args()
+    assert "--gct" not in args
+    assert args[args.index("--method") + 1] == "lea"
+
+    core.set_experimental_enabled(True)
+    assert core.experimental_enabled() is True
+    assert core._core_analysis_form.isRowVisible(core.method) is True
+    assert core._core_files_form.isRowVisible(core._gct_picker_row) is True
+
+    core.method.setCurrentText("lera")
+    args = core.build_cli_args()
+    assert args[args.index("--method") + 1] == "lera"
+    assert args[args.index("--gct") + 1] == "/tmp/example.gct"
+
+    core.set_experimental_enabled(False)
+    assert core.experimental_enabled() is False
+    assert core.method.currentText() == "lea"
+    assert core.current_method() == "lea"
+    assert core._core_analysis_form.isRowVisible(core.method) is False
+    assert core._core_files_form.isRowVisible(core._gct_picker_row) is False
+    args = core.build_cli_args()
+    assert "--gct" not in args
+    assert args[args.index("--method") + 1] == "lea"
+
+
+def test_preferred_window_size_fits_1080p_screens():
+    full_hd = MainWindow._preferred_window_size(QSize(1920, 1040))
+    assert full_hd == QSize(1024, 820)
+    assert full_hd.width() <= 1920 - MainWindow._SCREEN_MARGIN
+    assert full_hd.height() <= 1040 - MainWindow._SCREEN_MARGIN
+
+    scaled_125 = MainWindow._preferred_window_size(QSize(1536, 824))
+    assert scaled_125.width() == 1024
+    assert scaled_125.height() <= 824 - MainWindow._SCREEN_MARGIN
+    assert scaled_125.height() >= 700
+
+    scaled_150 = MainWindow._preferred_window_size(QSize(1280, 680))
+    assert scaled_150.width() <= 1280 - MainWindow._SCREEN_MARGIN
+    assert scaled_150.height() <= 680 - MainWindow._SCREEN_MARGIN
+    assert scaled_150.height() > 0
+
+    live, backend = MainWindow._default_dock_heights(820)
+    assert live >= MainWindow._DOCK_MIN_HEIGHT
+    assert backend >= MainWindow._DOCK_MIN_HEIGHT
+    assert live + backend <= 160
+
+
+def test_form_groups_scroll_instead_of_clipping_when_short():
+    app = _qt_app()
+    host, tabs, core, _annotate, _results = _build_tabs()
+    host.resize(1024, 380)
+    host.show()
+    app.processEvents()
+
+    for box in core.findChildren(QGroupBox):
+        if not box.isVisible():
+            continue
+        assert box.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Minimum
+        form = box.layout()
+        if not isinstance(form, QFormLayout):
+            continue
+        for row in range(form.rowCount()):
+            if not form.isRowVisible(row):
+                continue
+            field_item = form.itemAt(row, QFormLayout.ItemRole.FieldRole)
+            field = field_item.widget() if field_item is not None else None
+            if field is None or not field.isVisible():
+                continue
+            bottom = field.mapTo(box, field.rect().bottomRight()).y()
+            assert bottom <= box.height() + 4
+
+    scroll = tabs.widget(0).layout().itemAt(0).widget()
+    assert isinstance(scroll, QScrollArea)
+    assert scroll.verticalScrollBar().maximum() > 0
+    assert core.action_bar.isVisible()
+    assert core.run_btn.isVisible()
+    assert core.run_btn.height() >= 20

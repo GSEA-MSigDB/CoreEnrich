@@ -78,6 +78,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -1109,6 +1110,7 @@ class CoreEnrichTab(QWidget):
         self._gsea_load_thread: GseaLoadThread | None = None
         self._gsea_load_threads: list[GseaLoadThread] = []
         self._gsea_load_generation = 0
+        self._experimental_enabled = False
         self._filter_preview_timer = QTimer(self)
         self._filter_preview_timer.setSingleShot(True)
         self._filter_preview_timer.setInterval(150)
@@ -1419,8 +1421,29 @@ class CoreEnrichTab(QWidget):
         self.run_btn = QPushButton(self._run_label, self)
         self.run_btn.clicked.connect(controller.toggle_coreenrich_run)
         self.action_bar = MainWindow._make_action_bar(self.run_btn)
+        self.set_experimental_enabled(False)
+
+    def experimental_enabled(self) -> bool:
+        return self._experimental_enabled
+
+    def set_experimental_enabled(self, enabled: bool) -> None:
+        """Show LERA method/GCT controls only when View > Experimental is on."""
+        enabled = bool(enabled)
+        self._experimental_enabled = enabled
+        MainWindow._set_form_field_visible(
+            self._core_analysis_form, self.method, enabled
+        )
+        MainWindow._set_form_field_visible(
+            self._core_files_form, self._gct_picker_row, enabled
+        )
+        if not enabled:
+            default_method = option_specs.CORE_METHOD_SPEC.gui_default
+            if self.method.currentText() != default_method:
+                self.method.setCurrentText(default_method)
 
     def current_method(self) -> str:
+        if not self._experimental_enabled:
+            return option_specs.CORE_METHOD_SPEC.gui_default
         return self.method.currentText()
 
     def _update_nes_filter_mode_state(self, *_args) -> None:
@@ -1566,7 +1589,7 @@ class CoreEnrichTab(QWidget):
         cli_args: list[str] = []
         if self.zip_path.text():
             cli_args += ["--zip", self.zip_path.text()]
-        if self.gct_path.text():
+        if self._experimental_enabled and self.gct_path.text():
             cli_args += ["--gct", self.gct_path.text()]
         cli_args += ["--nes_mode", self.nes_mode.currentText()]
         cli_args += ["--nes_percentile", str(self.nes_percentile.value())]
@@ -1574,7 +1597,7 @@ class CoreEnrichTab(QWidget):
         cli_args += ["--pval", str(self.pval.value())]
         cli_args += ["--fdr", str(self.fdr.value())]
         cli_args += ["--cluster_max", str(self.cluster_max.value())]
-        cli_args += ["--method", self.method.currentText()]
+        cli_args += ["--method", self.current_method()]
         cli_args += ["--model", self.model.currentText()]
         cli_args += ["--geneinfo", self.geneinfo.currentText()]
         cli_args += ["--organism", self.organism.currentText()]
@@ -1966,6 +1989,10 @@ class AnnotateTab(QWidget):
 
 
 class MainWindow(QMainWindow):
+    _SCREEN_MARGIN = 48
+    _DEFAULT_WINDOW = QSize(1024, 820)
+    _MIN_WINDOW = QSize(640, 560)
+    _DOCK_MIN_HEIGHT = 64
 
     @staticmethod
     def _make_scrollable_tab(content: QWidget) -> QScrollArea:
@@ -1991,13 +2018,14 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         layout.addWidget(MainWindow._make_scrollable_tab(content), 1)
         action_bar.setParent(wrap)
-        layout.addWidget(action_bar)
+        layout.addWidget(action_bar, 0)
         return wrap
 
     @staticmethod
     def _make_action_bar(run_btn: QPushButton) -> QWidget:
         bar = QWidget()
         bar.setObjectName("actionBar")
+        bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.addStretch(1)
@@ -2021,7 +2049,7 @@ class MainWindow(QMainWindow):
         title: str, *, start_open: bool = False
     ) -> tuple[QWidget, QFormLayout]:
         section = QWidget()
-        section.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        section.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         outer = QVBoxLayout(section)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(4)
@@ -2051,6 +2079,7 @@ class MainWindow(QMainWindow):
         form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(8)
+        form.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         body.setVisible(start_open)
 
         def _on_toggled(checked: bool) -> None:
@@ -2073,30 +2102,120 @@ class MainWindow(QMainWindow):
             restored = self.restoreGeometry(geometry)
         if isinstance(state, QByteArray) and not state.isEmpty():
             self.restoreState(state)
+        if restored:
+            self._clamp_widget_to_screen()
         return restored
+
+    @staticmethod
+    def _preferred_window_size(available: QSize) -> QSize:
+        """Default size for a 1080p desktop, capped to the current screen."""
+        avail_w = max(0, available.width())
+        avail_h = max(0, available.height())
+        margin = MainWindow._SCREEN_MARGIN
+        max_w = avail_w - margin if avail_w > margin else avail_w
+        max_h = avail_h - margin if avail_h > margin else avail_h
+        width = min(MainWindow._DEFAULT_WINDOW.width(), max_w)
+        height = min(MainWindow._DEFAULT_WINDOW.height(), max_h)
+        min_w = min(
+            MainWindow._MIN_WINDOW.width(),
+            avail_w or MainWindow._MIN_WINDOW.width(),
+        )
+        min_h = min(
+            MainWindow._MIN_WINDOW.height(),
+            avail_h or MainWindow._MIN_WINDOW.height(),
+        )
+        return QSize(max(width, min_w), max(height, min_h))
+
+    @staticmethod
+    def _default_dock_heights(window_height: int) -> tuple[int, int]:
+        total = min(160, max(128, int(max(0, window_height) * 0.20)))
+        live = max(MainWindow._DOCK_MIN_HEIGHT, int(total * 0.55))
+        backend = max(MainWindow._DOCK_MIN_HEIGHT, total - live)
+        return live, backend
 
     def _apply_initial_window_size(self) -> None:
         screen = self.screen() or QApplication.primaryScreen()
         if not screen:
-            self.resize(600, 900)
+            self.resize(self._DEFAULT_WINDOW)
+            self._apply_default_dock_sizes()
             return
 
         geo = screen.availableGeometry()
-        max_size = QSize(max(520, int(geo.width() * 0.62)),
-                         max(560, int(geo.height() * 0.92)))
-        preferred_size = QSize(min(820, max_size.width()),
-                               min(880, max_size.height()))
-        target_size = self.sizeHint().expandedTo(preferred_size).boundedTo(max_size)
-        self.resize(target_size)
+        target = self._preferred_window_size(geo.size())
+        self.resize(target)
+        x = geo.x() + max(0, (geo.width() - target.width()) // 2)
+        y = geo.y() + max(0, (geo.height() - target.height()) // 2)
+        self.move(x, y)
+        self._apply_default_dock_sizes()
+
+    def _clamp_widget_to_screen(self) -> None:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        deco_w = max(0, frame.width() - self.width())
+        deco_h = max(0, frame.height() - self.height())
+        max_client_w = max(1, avail.width() - deco_w)
+        max_client_h = max(1, avail.height() - deco_h)
+        new_w = min(self.width(), max_client_w)
+        new_h = min(self.height(), max_client_h)
+        if new_w != self.width() or new_h != self.height():
+            self.resize(new_w, new_h)
+            frame = self.frameGeometry()
+        x = frame.x()
+        y = frame.y()
+        if frame.right() > avail.right():
+            x -= frame.right() - avail.right()
+        if frame.bottom() > avail.bottom():
+            y -= frame.bottom() - avail.bottom()
+        if x < avail.x():
+            x = avail.x()
+        if y < avail.y():
+            y = avail.y()
+        if x != self.x() or y != self.y():
+            self.move(x, y)
+
+    def _apply_default_dock_sizes(self) -> None:
+        live = getattr(self, "_dock_analysis_output", None)
+        backend = getattr(self, "_dock_backend_log", None)
+        if live is None or backend is None:
+            return
+        live_h, backend_h = self._default_dock_heights(self.height())
+        docks: list[QDockWidget] = []
+        sizes: list[int] = []
+        if live.isVisible() and not live.isFloating():
+            docks.append(live)
+            sizes.append(live_h)
+        if backend.isVisible() and not backend.isFloating():
+            docks.append(backend)
+            sizes.append(backend_h)
+        if docks:
+            self.resizeDocks(docks, sizes, Qt.Orientation.Vertical)
+
+    def _ensure_usable_layout(self) -> None:
+        """Keep the form readable on 1080p: clamp to the screen and shrink oversized docks."""
+        self._clamp_widget_to_screen()
+        dock_h = 0
+        for dock in (
+            getattr(self, "_dock_analysis_output", None),
+            getattr(self, "_dock_backend_log", None),
+        ):
+            if dock is not None and dock.isVisible() and not dock.isFloating():
+                dock_h += dock.height()
+        tabs_h = self.tabs.height() if getattr(self, "tabs", None) is not None else 0
+        if tabs_h < 360 or dock_h > int(max(1, self.height()) * 0.40):
+            self._apply_default_dock_sizes()
 
     @staticmethod
     def _make_group_form(title: str) -> tuple[QGroupBox, QFormLayout]:
         group = QGroupBox(title)
-        group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         form = QFormLayout(group)
         form.setContentsMargins(12, 16, 12, 12)
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(8)
+        form.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft |
@@ -2125,6 +2244,14 @@ class MainWindow(QMainWindow):
             field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             return
         field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+    @staticmethod
+    def _set_form_field_visible(
+        form: QFormLayout,
+        field: QWidget,
+        visible: bool,
+    ) -> None:
+        form.setRowVisible(field, visible)
 
     @staticmethod
     def _set_widget_help(
@@ -2364,6 +2491,16 @@ class MainWindow(QMainWindow):
 
     def _setup_menus(self) -> None:
         self._view_menu = self.menuBar().addMenu("&View")
+        self._act_experimental = self._view_menu.addAction("&Experimental")
+        self._act_experimental.setCheckable(True)
+        self._act_experimental.setChecked(False)
+        self._act_experimental.setToolTip(
+            "Show experimental options, including LERA method and GCT input."
+        )
+        self._act_experimental.setStatusTip(
+            "Show experimental options, including LERA method and GCT input."
+        )
+        self._act_experimental.toggled.connect(self._on_experimental_toggled)
         self._models_menu = self.menuBar().addMenu("&Model Manager")
         self._help_menu = self.menuBar().addMenu("&Help")
         self._act_manage_model_cache = self._models_menu.addAction(
@@ -2398,6 +2535,7 @@ class MainWindow(QMainWindow):
         )
         self.analysis_output.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.analysis_output.setMinimumHeight(0)
         _af = QFont()
         _af.setStyleHint(QFont.StyleHint.Monospace)
         self.analysis_output.setFont(_af)
@@ -2412,8 +2550,10 @@ class MainWindow(QMainWindow):
         analysis_toolbar.addWidget(self._btn_pop_analysis)
         analysis_toolbar.addStretch(1)
         analysis_wrap = QWidget()
+        analysis_wrap.setMinimumHeight(0)
         _analysis_lay = QVBoxLayout(analysis_wrap)
-        _analysis_lay.setContentsMargins(4, 4, 4, 4)
+        _analysis_lay.setContentsMargins(4, 2, 4, 2)
+        _analysis_lay.setSpacing(2)
         _analysis_lay.addLayout(analysis_toolbar)
         _analysis_lay.addWidget(self.analysis_output, 1)
 
@@ -2428,7 +2568,7 @@ class MainWindow(QMainWindow):
         self._dock_analysis_output.setAllowedAreas(
             Qt.DockWidgetArea.AllDockWidgetAreas)
         self.addDockWidget(Qt.BottomDockWidgetArea, self._dock_analysis_output)
-        self._dock_analysis_output.setMinimumHeight(100)
+        self._dock_analysis_output.setMinimumHeight(self._DOCK_MIN_HEIGHT)
         self._dock_analysis_output.topLevelChanged.connect(
             self._on_analysis_output_floating_changed
         )
@@ -2439,6 +2579,7 @@ class MainWindow(QMainWindow):
         self.app_log.setPlaceholderText("Backend checks and diagnostics…")
         self.app_log.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.app_log.setMinimumHeight(0)
         _lf = QFont()
         _lf.setStyleHint(QFont.StyleHint.Monospace)
         self.app_log.setFont(_lf)
@@ -2452,8 +2593,10 @@ class MainWindow(QMainWindow):
         log_toolbar.addWidget(self._btn_pop_log)
         log_toolbar.addStretch(1)
         log_wrap = QWidget()
+        log_wrap.setMinimumHeight(0)
         _log_lay = QVBoxLayout(log_wrap)
-        _log_lay.setContentsMargins(4, 4, 4, 4)
+        _log_lay.setContentsMargins(4, 2, 4, 2)
+        _log_lay.setSpacing(2)
         _log_lay.addLayout(log_toolbar)
         _log_lay.addWidget(self.app_log, 1)
 
@@ -2472,13 +2615,13 @@ class MainWindow(QMainWindow):
             self._dock_backend_log,
             Qt.Orientation.Vertical,
         )
-        self._dock_backend_log.setMinimumHeight(100)
+        self._dock_backend_log.setMinimumHeight(self._DOCK_MIN_HEIGHT)
         self._dock_backend_log.topLevelChanged.connect(
             self._on_backend_log_floating_changed
         )
         self.resizeDocks(
             [self._dock_analysis_output, self._dock_backend_log],
-            [150, 120],
+            list(self._default_dock_heights(self._DEFAULT_WINDOW.height())),
             Qt.Orientation.Vertical,
         )
 
@@ -2526,8 +2669,20 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _restore_experimental_setting(self) -> None:
+        settings = QSettings("MSigDB", "CoreEnrich")
+        enabled = bool(settings.value("view/experimental", False, type=bool))
+        with QSignalBlocker(self._act_experimental):
+            self._act_experimental.setChecked(enabled)
+        self.coreenrich_tab.set_experimental_enabled(enabled)
+
+    def _on_experimental_toggled(self, checked: bool) -> None:
+        self.coreenrich_tab.set_experimental_enabled(checked)
+        self._update_coreenrich_method_state()
+        QSettings("MSigDB", "CoreEnrich").setValue("view/experimental", checked)
+
     def _update_coreenrich_method_state(self, *_args) -> None:
-        method = self.coreenrich_tab.method.currentText().strip().lower()
+        method = self.coreenrich_tab.current_method().strip().lower()
         cluster_method = self.coreenrich_tab.cluster_method.currentText().strip().lower()
 
         is_lea = method == "lea"
@@ -2564,9 +2719,14 @@ class MainWindow(QMainWindow):
         self._refresh_model_dropdowns()
         self._restore_saved_token_state()
         self._wire_shared_credential_fields()
+        self._restore_experimental_setting()
         self._update_coreenrich_method_state()
-        if not self._restore_window_geometry():
+        restored = self._restore_window_geometry()
+        if not restored:
             self._apply_initial_window_size()
+            QTimer.singleShot(0, self._apply_default_dock_sizes)
+        else:
+            QTimer.singleShot(0, self._ensure_usable_layout)
 
     def _on_palette_changed(self, *_args) -> None:
         apply_app_stylesheet()
@@ -2637,6 +2797,9 @@ class MainWindow(QMainWindow):
         settings = QSettings("MSigDB", "CoreEnrich")
         settings.setValue("mainWindow/geometry", self.saveGeometry())
         settings.setValue("mainWindow/state", self.saveState())
+        settings.setValue(
+            "view/experimental", self._act_experimental.isChecked()
+        )
 
     def _toggle_dock_float(self, dock: QDockWidget) -> None:
         """Toggle a dock between floating and last docked position (any side or tab)."""
