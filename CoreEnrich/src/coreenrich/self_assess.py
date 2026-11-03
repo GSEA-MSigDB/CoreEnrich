@@ -140,6 +140,8 @@ def has_usable_self_assessment(cluster: dict) -> bool:
         return False
     if sa.get("status") == "not_applicable":
         return False
+    if sa.get("incomplete") is True:
+        return False
     response = sa.get("response")
     return isinstance(response, str) and bool(response.strip())
 
@@ -188,6 +190,7 @@ def rebuild_annotate_cluster_data_from_gmt(source_dir: Path) -> dict[str, dict]:
         return {}
 
     from coreenrich.gsea_parse import parse_gmt_file
+    from coreenrich.utils import ANNOTATION_UNAVAILABLE
 
     rows = parse_gmt_file(str(gmt))
     rebuilt: dict[str, dict] = {}
@@ -195,7 +198,7 @@ def rebuild_annotate_cluster_data_from_gmt(source_dir: Path) -> dict[str, dict]:
         rebuilt[set_name] = {
             "gene_sets": [set_name],
             "gene_count": len(members),
-            "core_genes": {g: "" for g in members},
+            "core_genes": {g: ANNOTATION_UNAVAILABLE for g in members},
         }
     return rebuilt
 
@@ -580,7 +583,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=option_specs.SEED_SPEC.help,
     )
     parser.add_argument(
+        "--temperature",
         "--temp",
+        dest="temp",
         type=float,
         default=option_specs.TEMP_SPEC.parser_default,
         help=option_specs.TEMP_SPEC.help,

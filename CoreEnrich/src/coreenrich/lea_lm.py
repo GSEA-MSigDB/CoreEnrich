@@ -15,9 +15,11 @@ from coreenrich.gsea_parse import (
     find_edb_and_rnk,
     leading_edge_hit_indices,
     parse_edb_file,
+    read_ranked_list_file,
     validate_hit_indices,
 )
 from coreenrich.lea_io import diag
+from coreenrich.run_progress import open_phase, progress_tick
 from coreenrich.lea_paths import get_output_dir
 from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
 from coreenrich.workflow import WorkflowError
@@ -35,6 +37,33 @@ from coreenrich.utils import (
     prepare_lea_kmeans_features,
     subcluster_genes,
 )
+
+
+def cluster_direction(data_rnk, genes) -> int:
+    """Return the majority sign of nonzero ranks.
+
+    A single large score cannot outvote the rest of the cluster. Ties, zeros,
+    and missing ranks stay 0, which the prompts treat as no clear direction.
+    """
+    if not genes:
+        return 0
+    ranks = data_rnk.loc[data_rnk["Gene"].isin(list(genes)), "Rank"]
+    positive = 0
+    negative = 0
+    for value in ranks.tolist():
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            positive += 1
+        elif number < 0:
+            negative += 1
+    if positive > negative:
+        return 1
+    if negative > positive:
+        return -1
+    return 0
 
 
 def build_kmeans_lea_cluster_data(
@@ -67,14 +96,7 @@ def build_kmeans_lea_cluster_data(
             if pd.to_numeric(cluster[col], errors="coerce").fillna(0).ne(0).any()
         ]
 
-        mean_rank = 0
-        if cluster_genes:
-            cluster_ranks = data_rnk.loc[
-                data_rnk["Gene"].isin(cluster_genes), "Rank"
-            ]
-            if not cluster_ranks.empty:
-                mean_rank = cluster_ranks.mean()
-        direction = 1 if mean_rank >= 0 else -1
+        direction = cluster_direction(data_rnk, cluster_genes)
 
         if geneinfo_fetches_annotations(geneinfo):
             if gene_summaries_fn is not None:
@@ -155,15 +177,22 @@ def main(params):
     out_dir = getattr(params, "output_dir", None) or str(get_output_dir("lea"))
     os.makedirs(out_dir, exist_ok=True)
 
-    gsea_results = parse_edb_file(edb_file)
-    gsea_results_filtered = filter_gsea_results(
-        gsea_results,
-        params.pval,
-        params.fdr,
-        nes_mode=getattr(params, "nes_mode", "percentile"),
-        nes=params.nes,
-        nes_percentile=getattr(params, "nes_percentile", 15),
-    )
+    gsea_phase = open_phase("GSEA processing", "parsing and filtering gene sets")
+    try:
+        gsea_results = parse_edb_file(edb_file)
+        gsea_results_filtered = filter_gsea_results(
+            gsea_results,
+            params.pval,
+            params.fdr,
+            nes_mode=getattr(params, "nes_mode", "percentile"),
+            nes=params.nes,
+            nes_percentile=getattr(params, "nes_percentile", 15),
+        )
+    except Exception:
+        gsea_phase.fail()
+        raise
+    else:
+        gsea_phase.succeed()
 
     passing_sets = gsea_results_filtered.index.tolist()
 
@@ -180,34 +209,48 @@ def main(params):
         f"{len(passing_sets)} gene sets passed filters "
         f"(+NES {pos_n}, -NES {neg_n})"
     )
-    data_rnk = pd.read_csv(rnk_file, sep="\t", header=None, names=["Gene", "Rank"])
+    data_rnk = read_ranked_list_file(rnk_file)
     ensure_organism(params, data_rnk["Gene"].tolist())
     rnk_length = len(data_rnk)
 
     hit_indices_dict = {}
-    for geneset in passing_sets:
-        raw_hits = str(gsea_results_filtered.loc[geneset, "HIT_INDICES"]).split()
-        hit_indices_dict[geneset] = validate_hit_indices(
-            [int(i) for i in raw_hits if i], rnk_length, str(geneset)
-        )
-
-    leading_edge_df = pd.DataFrame(
-        np.full((len(data_rnk), len(passing_sets)), np.nan),
-        index=data_rnk["Gene"],
-        columns=passing_sets,
+    leading_phase = open_phase(
+        "Leading-edge extraction", f"{len(passing_sets)} gene sets"
     )
-
-    for geneset, indices in hit_indices_dict.items():
-        rank_at_es = gsea_results_filtered.loc[geneset, "RANK_AT_ES"]
-        nes = gsea_results_filtered.loc[geneset, "NES"]
-        relevant_indices = leading_edge_hit_indices(indices, rank_at_es, nes)
-
-        for index in relevant_indices:
-            leading_edge_df.loc[data_rnk.iloc[index]["Gene"], geneset] = (
-                data_rnk.iloc[index]["Rank"]
+    try:
+        for geneset_index, geneset in enumerate(passing_sets, start=1):
+            progress_tick(
+                str(geneset),
+                completed=geneset_index,
+                total=len(passing_sets),
+            )
+            raw_hits = str(gsea_results_filtered.loc[geneset, "HIT_INDICES"]).split()
+            hit_indices_dict[geneset] = validate_hit_indices(
+                [int(i) for i in raw_hits if i], rnk_length, str(geneset)
             )
 
-    leading_edge_df.to_csv(f"{out_dir}/leading_edge_output.tsv", sep="\t")
+        leading_edge_df = pd.DataFrame(
+            np.full((len(data_rnk), len(passing_sets)), np.nan),
+            index=data_rnk["Gene"],
+            columns=passing_sets,
+        )
+
+        for geneset, indices in hit_indices_dict.items():
+            rank_at_es = gsea_results_filtered.loc[geneset, "RANK_AT_ES"]
+            nes = gsea_results_filtered.loc[geneset, "NES"]
+            relevant_indices = leading_edge_hit_indices(indices, rank_at_es, nes)
+
+            for index in relevant_indices:
+                leading_edge_df.loc[data_rnk.iloc[index]["Gene"], geneset] = (
+                    data_rnk.iloc[index]["Rank"]
+                )
+
+        leading_edge_df.to_csv(f"{out_dir}/leading_edge_output.tsv", sep="\t")
+    except Exception:
+        leading_phase.fail()
+        raise
+    else:
+        leading_phase.succeed()
 
     if params.cluster_method == "kmeans":
         feature_df = prepare_lea_kmeans_features(leading_edge_df)
@@ -293,16 +336,8 @@ def main(params):
             elif isinstance(cluster_info.get("core_genes"), list):
                 core_genes_list = cluster_info["core_genes"]
 
-            mean_rank = 0
-            if core_genes_list:
-                cluster_ranks = data_rnk.loc[
-                    data_rnk["Gene"].isin(core_genes_list), "Rank"
-                ]
-                if not cluster_ranks.empty:
-                    mean_rank = cluster_ranks.mean()
-
-            flattened_cluster_data[cluster_key]["direction"] = (
-                1 if mean_rank >= 0 else -1
+            flattened_cluster_data[cluster_key]["direction"] = cluster_direction(
+                data_rnk, core_genes_list
             )
             diag(
                 f"{cluster_key} Direction: {flattened_cluster_data[cluster_key]['direction']}"
@@ -313,6 +348,7 @@ def main(params):
         return flattened_cluster_data
 
     elif params.cluster_method == "network":
+        network_phase = open_phase("Clustering", "network subclustering")
         leading_edge_df_filled = clean_and_prepare_data_jaccard(leading_edge_df)
         leading_edge_df_filled.to_csv(
             f"{out_dir}/leading_edge_output_binarized.tsv", sep="\t"
@@ -325,6 +361,7 @@ def main(params):
             diag("No leading-edge genes found for network clustering.")
             if remove_gsea_workdir:
                 shutil.rmtree(gsea_work_dir, ignore_errors=True)
+            network_phase.succeed()
             return {}
 
         humannet_graph = load_humannet_for_params(params)
@@ -406,16 +443,8 @@ def main(params):
             elif isinstance(cluster_info.get("core_genes"), list):
                 core_genes_list = cluster_info["core_genes"]
 
-            mean_rank = 0
-            if core_genes_list:
-                cluster_ranks = data_rnk.loc[
-                    data_rnk["Gene"].isin(core_genes_list), "Rank"
-                ]
-                if not cluster_ranks.empty:
-                    mean_rank = cluster_ranks.mean()
-
-            flattened_cluster_data[cluster_key]["direction"] = (
-                1 if mean_rank >= 0 else -1
+            flattened_cluster_data[cluster_key]["direction"] = cluster_direction(
+                data_rnk, core_genes_list
             )
             diag(
                 f"{cluster_key} Direction: {flattened_cluster_data[cluster_key]['direction']}"
@@ -423,6 +452,7 @@ def main(params):
 
         if remove_gsea_workdir:
             shutil.rmtree(gsea_work_dir, ignore_errors=True)
+        network_phase.succeed()
         return flattened_cluster_data
 
     else:

@@ -107,6 +107,34 @@ def test_tqdm_none_deltas_match_huggingface_helpers():
     assert events[-1][0] == 1
 
 
+def test_controlled_bar_keeps_network_bytes_when_reconstruction_lags():
+    from coreenrich.model_download import _TransferSession, _controlled_tqdm
+
+    events = []
+    seen: list[int] = []
+    session = _TransferSession(
+        cancel_event=None,
+        stall_seconds=30,
+        on_log=lambda *_args: None,
+        on_progress=lambda done, _total: seen.append(done),
+    )
+
+    class _QtBar(HubDownloadProgress):
+        def __init__(self, **kwargs):
+            super().__init__(
+                on_progress=lambda *args: events.append(args),
+                authoritative_size=1_000,
+                **kwargs,
+            )
+
+    bar = _controlled_tqdm(_QtBar, session)(total=1_000)
+    bar.update_transfer(400)
+    bar.update(50)
+    assert events[-1][0] == 400
+    assert session.done == 400
+    assert seen[-1] == 400
+
+
 def test_xet_reporter_routes_transfer_through_custom_class():
     from huggingface_hub.utils._xet_progress_reporting import (
         XetDownloadProgressReporter,

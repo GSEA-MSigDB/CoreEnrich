@@ -8,6 +8,7 @@ from coreenrich.runtime import (
     _ensure_nctx_for_required,
     _llamacpp_create_chat_completion_streaming,
     _query_and_process,
+    close_llama_instance,
     construct_llama,
     generate_chat_response,
     swap_llama_transactional,
@@ -251,7 +252,7 @@ def test_swap_releases_old_instance_before_construct():
     ]
 
 
-def test_swap_keeps_restored_instance_when_construct_fails():
+def test_swap_drops_closed_instance_when_restore_is_unavailable():
     old = _FakeLlama("m.gguf", n_gpu_layers=4, n_ctx=1024)
 
     def boom(model_path, **kwargs):
@@ -261,8 +262,21 @@ def test_swap_keeps_restored_instance_when_construct_fails():
         old, "m.gguf", {"n_ctx": 2048, "n_gpu_layers": 2}, llama_cls=boom
     )
     assert ok is False
-    assert result is old
+    assert result is None
     assert old.closed is True
+
+
+def test_close_llama_instance_does_not_call_destructor():
+    class _NoClose:
+        def __init__(self):
+            self.deleted = False
+
+        def __del__(self):
+            self.deleted = True
+
+    obj = _NoClose()
+    close_llama_instance(obj)
+    assert obj.deleted is False
 
 
 def test_swap_closes_old_instance_on_success():

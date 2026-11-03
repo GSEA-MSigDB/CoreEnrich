@@ -196,6 +196,31 @@ def test_run_budget_caps_cumulative_tokens_and_honors_cancellation(tmp_path: Pat
         clear_run_budget()
 
 
+def test_run_provenance_records_network_status():
+    params = type(
+        "P",
+        (),
+        {
+            "model": "phi4",
+            "method": "lea",
+            "run_budget": None,
+            "annotation_provenance": {
+                "service": "MyGene.info",
+                "status": "skipped",
+            },
+            "network_provenance": {
+                "service": "HumanNet",
+                "status": "unavailable",
+                "reason": "missing graph",
+            },
+        },
+    )()
+    prov = build_run_provenance(params, [])
+    assert prov["annotation"]["status"] == "skipped"
+    assert prov["network"]["service"] == "HumanNet"
+    assert prov["network"]["status"] == "unavailable"
+
+
 def test_provenance_hashes_input_files(tmp_path: Path):
     src = tmp_path / "input.zip"
     src.write_bytes(b"abc")

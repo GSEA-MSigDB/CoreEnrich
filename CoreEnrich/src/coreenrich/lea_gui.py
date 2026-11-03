@@ -1,12 +1,12 @@
 """CoreEnrich GUI. Prefer ./run_gui.sh. Direct launch re-execs into the project venv (LEA_VENV or ./.venv). Opt out: LEA_NO_VENV_REEXEC=1."""
 
-import glob
 import html as html_module
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -24,7 +24,6 @@ from coreenrich.secret_store import (
 from coreenrich.gguf_utils import (
     configure_huggingface_hub_env,
     ensure_model_available,
-    list_cached_files_for_repo,
     model_has_cache_artifacts,
     remove_cached_model_artifacts,
 )
@@ -33,21 +32,40 @@ from coreenrich.gui_run import (
     CloseCoordinator,
     RunArbiter,
     SharedCredentials,
-    STOP_KILL_WAIT_MS,
     STOP_TERMINATE_WAIT_MS,
     classify_run_outcome,
     credentials_from_source,
     find_report_in_output_dir,
     find_reports_in_output_dir,
+    visible_worker_stderr,
     parse_output_directory_marker,
+    parse_progress_marker,
     parse_workflow_error_marker,
+    progress_bar_counts,
+)
+from coreenrich.model_download import (
+    FAILED,
+    INTERRUPTED,
+    INVALID,
+    READY,
+    DownloadBusy,
+    RateEstimator,
+    format_eta,
+    format_progress_detail,
+    format_transfer,
+    inspect_model_status,
+    remove_partial_download,
 )
 from coreenrich.gsea_parse import (
     count_by_nes_sign,
     filter_gsea_results,
     load_gsea_results_table,
 )
-from coreenrich.html_safety import is_safe_external_url, sanitize_markdown_html
+from coreenrich.html_safety import (
+    is_safe_external_url,
+    neutralize_local_report_resources,
+    sanitize_markdown_html,
+)
 from coreenrich.workflow import CONTROL_TOKEN_ENV
 from coreenrich.resource_limits import CANCEL_REQUEST_FILENAME
 from PySide6.QtCore import (
@@ -368,6 +386,7 @@ class ModelDownloadThread(QThread):
     finished_ok = Signal(str, str)
     finished_err = Signal(str, str)
     progress = Signal(object, object, object, object, str)
+    log_line = Signal(str)
 
     def __init__(
         self,
@@ -383,6 +402,11 @@ class ModelDownloadThread(QThread):
         self._filename = filename
         self._token = token
         self._cache_dir = cache_dir
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        self.requestInterruption()
 
     def run(self):
         try:
@@ -399,10 +423,24 @@ class ModelDownloadThread(QThread):
             except Exception:
                 pass
 
+            from coreenrich.model_catalog import pinned_revision_for_repo
+            from coreenrich.model_download import resolve_immutable_revision
+
+            # Same commit the downloader will fetch. A size lookup against
+            # "main" can disagree with an unpinned custom model's resolved SHA.
+            resolved_revision = resolve_immutable_revision(
+                self._repo_id,
+                self._token,
+                pinned_revision_for_repo(self._repo_id, self._filename),
+            )
+
             authoritative_size: int | None = None
             try:
                 meta_url = hf_hub_url(
-                    repo_id=self._repo_id, filename=self._filename, repo_type="model"
+                    repo_id=self._repo_id,
+                    filename=self._filename,
+                    revision=resolved_revision,
+                    repo_type="model",
                 )
                 meta = get_hf_file_metadata(
                     meta_url, token=self._token, timeout=60.0)
@@ -434,6 +472,9 @@ class ModelDownloadThread(QThread):
                 token=self._token,
                 cache_dir=cache_dir,
                 tqdm_class=_HfQtProgress,
+                on_event=lambda _event, line: worker.log_line.emit(line + "\n"),
+                cancel_event=self._cancel,
+                revision=resolved_revision,
             )
             self.finished_ok.emit(self._canonical, str(local_path))
         except Exception as exc:
@@ -744,8 +785,12 @@ def _set_result_widget_empty_state(widget, is_empty: bool) -> None:
 
 
 def _set_result_widget_html(
-    widget, html_doc: str, base_url: QUrl | None = None
+    widget,
+    html_doc: str,
+    base_url: QUrl | None = None,
+    report_dir: Path | None = None,
 ) -> None:
+    html_doc = neutralize_local_report_resources(html_doc, report_dir=report_dir)
     if _QWEB_RESULT_VIEW and isinstance(widget, _QWEB_RESULT_VIEW):
         widget.setHtml(html_doc, base_url or _RESULT_VIEW_ABOUT_BLANK)
     elif isinstance(widget, QTextBrowser):
@@ -800,6 +845,7 @@ def _load_path_into_result_view(result_widget, file_path: str) -> bool:
                 result_widget,
                 _read_result_text(saved_html),
                 _RESULT_VIEW_ABOUT_BLANK,
+                report_dir=saved_html.parent,
             )
             _set_result_widget_empty_state(result_widget, False)
             result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
@@ -814,7 +860,12 @@ def _load_path_into_result_view(result_widget, file_path: str) -> bool:
             else:
                 doc = _result_plain_text_document(json.dumps(data, indent=2))
                 base = None
-            _set_result_widget_html(result_widget, doc, base)
+            _set_result_widget_html(
+                result_widget,
+                doc,
+                base,
+                report_dir=Path(path).parent,
+            )
             _set_result_widget_empty_state(result_widget, False)
             result_widget.setProperty(_RESULT_VIEW_PATH_PROP, path)
             return True
@@ -1337,7 +1388,7 @@ class CoreEnrichTab(QWidget):
         self.clear_saved_tokens_btn = QPushButton(
             "Clear saved keys/tokens", self)
         self.clear_saved_tokens_btn.clicked.connect(
-            controller.clear_saved_tokens)
+            lambda _checked=False: controller.clear_saved_tokens())
         token_actions = MainWindow._make_inline_row(
             self.remember_tokens, self.clear_saved_tokens_btn
         )
@@ -1591,7 +1642,7 @@ class CoreEnrichTab(QWidget):
             cli_args += ["--zip", self.zip_path.text()]
         if self._experimental_enabled and self.gct_path.text():
             cli_args += ["--gct", self.gct_path.text()]
-        cli_args += ["--nes_mode", self.nes_mode.currentText()]
+        cli_args += ["--nes-mode", self.nes_mode.currentText()]
         cli_args += ["--nes_percentile", str(self.nes_percentile.value())]
         cli_args += ["--nes", str(self.nes.value())]
         cli_args += ["--pval", str(self.pval.value())]
@@ -1607,7 +1658,7 @@ class CoreEnrichTab(QWidget):
         cli_args += ["--save_model_to_cache",
                      str(self.save_model_to_cache.isChecked())]
         cli_args += ["--seed", str(self.seed.value())]
-        cli_args += ["--temp", str(self.temp.value())]
+        cli_args += ["--temperature", str(self.temp.value())]
         if self.pos_phen.text():
             cli_args += ["--pos_phen", self.pos_phen.text()]
         if self.neg_phen.text():
@@ -1697,7 +1748,7 @@ class ResultsTab(QWidget):
             "Clear saved keys/tokens", self
         )
         self.assess_clear_saved_tokens_btn.clicked.connect(
-            controller.clear_saved_tokens
+            lambda _checked=False: controller.clear_saved_tokens()
         )
         token_actions = MainWindow._make_inline_row(
             self.assess_remember_tokens,
@@ -1769,6 +1820,26 @@ class ResultsTab(QWidget):
             QSizePolicy.Expanding, QSizePolicy.Expanding
         )
         results_layout.addWidget(self.results_viewer, 1)
+
+    def set_run_configuration_enabled(self, enabled: bool) -> None:
+        """Lock self-assessment inputs while that run is active.
+
+        The run button stays enabled so Stop remains available, and the
+        report viewer stays usable.
+        """
+        self._results_picker_row.setEnabled(enabled)
+        self.load_results_btn.setEnabled(enabled)
+        for widget in (
+            self.assess_model,
+            self.assess_key,
+            self.assess_hf_token,
+            self.assess_remember_tokens,
+            self.assess_clear_saved_tokens_btn,
+            self.assess_save_model_to_cache,
+            self.assess_seed,
+            self.assess_temp,
+        ):
+            widget.setEnabled(enabled)
 
 
 class AnnotateTab(QWidget):
@@ -1861,7 +1932,7 @@ class AnnotateTab(QWidget):
             "Clear saved keys/tokens", self
         )
         self.annotate_clear_saved_tokens_btn.clicked.connect(
-            controller.clear_saved_tokens
+            lambda _checked=False: controller.clear_saved_tokens()
         )
         token_actions = MainWindow._make_inline_row(
             self.annotate_remember_tokens,
@@ -1984,7 +2055,7 @@ class AnnotateTab(QWidget):
             str(self.annotate_save_model_to_cache.isChecked()),
         ]
         cli_args += ["--seed", str(self.annotate_seed.value())]
-        cli_args += ["--temp", str(self.annotate_temp.value())]
+        cli_args += ["--temperature", str(self.annotate_temp.value())]
         return cli_args
 
 
@@ -2474,7 +2545,6 @@ class MainWindow(QMainWindow):
         self._close_poll_timer.setInterval(200)
         self._close_poll_timer.timeout.connect(self._poll_graceful_close)
 
-        self._model_cache_index: dict[str, list[Path]] | None = None
         self._ui_append_pending: dict[QPlainTextEdit, list[str]] = {}
         self._ui_append_timer = QTimer(self)
         self._ui_append_timer.setSingleShot(True)
@@ -2526,6 +2596,33 @@ class MainWindow(QMainWindow):
         ), "Annotate")
 
     def _setup_output_docks(self) -> None:
+        self._run_phase_label = QLabel("Idle")
+        self._run_phase_label.setObjectName("statusHint")
+        self._run_operation_label = QLabel("")
+        self._run_operation_label.setWordWrap(True)
+        self._run_progress = QProgressBar()
+        self._run_progress.setTextVisible(True)
+        self._run_progress.setRange(0, 100)
+        self._run_progress.setValue(0)
+        self._run_progress.setFormat("")
+        progress_wrap = QWidget()
+        progress_layout = QVBoxLayout(progress_wrap)
+        progress_layout.setContentsMargins(8, 6, 8, 6)
+        progress_layout.setSpacing(2)
+        progress_layout.addWidget(self._run_phase_label)
+        progress_layout.addWidget(self._run_operation_label)
+        progress_layout.addWidget(self._run_progress)
+        self._dock_run_progress = QDockWidget("Run progress", self)
+        self._dock_run_progress.setObjectName("run_progress")
+        self._dock_run_progress.setWidget(progress_wrap)
+        self._dock_run_progress.setFeatures(
+            QDockWidget.DockWidgetMovable
+            | QDockWidget.DockWidgetFloatable
+            | QDockWidget.DockWidgetClosable
+        )
+        self._dock_run_progress.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self._dock_run_progress)
+
         # --- Live run output (CoreEnrich + Annotate stdout): dock above Backend log (vertical stack at bottom)
         # QPlainTextEdit matches Backend log so the dock resizes and scrolls like a log view.
         self.analysis_output = QPlainTextEdit()
@@ -2635,6 +2732,9 @@ class MainWindow(QMainWindow):
         self._act_backend_log = self._dock_backend_log.toggleViewAction()
         self._act_backend_log.setText("Backend &log")
         self._view_menu.addAction(self._act_backend_log)
+        self._act_run_progress = self._dock_run_progress.toggleViewAction()
+        self._act_run_progress.setText("Run &progress")
+        self._view_menu.addAction(self._act_run_progress)
 
         self._act_about = self._help_menu.addAction("&About")
         self._act_about.triggered.connect(self._show_about_dialog)
@@ -2980,9 +3080,6 @@ class MainWindow(QMainWindow):
     def _sync_token_fields_from_main(self):
         self._sync_credentials_from("core")
 
-    def _sync_token_fields_to_main(self):
-        self._sync_credentials_from("annotate")
-
     def save_token_cache(self):
         try:
             save_token_state(
@@ -3016,12 +3113,20 @@ class MainWindow(QMainWindow):
             )
             return
         if wipe_fields:
+            with QSignalBlocker(
+                self.coreenrich_tab.remember_tokens
+            ), QSignalBlocker(
+                self.annotate_tab.annotate_remember_tokens
+            ), QSignalBlocker(self.results_tab.assess_remember_tokens):
+                self.coreenrich_tab.remember_tokens.setChecked(False)
+                self.annotate_tab.annotate_remember_tokens.setChecked(False)
+                self.results_tab.assess_remember_tokens.setChecked(False)
             self.coreenrich_tab.key.clear()
             self.coreenrich_tab.hf_token.clear()
             self._sync_token_fields_from_main()
         if notify:
             QMessageBox.information(
-                self, "Token Cache", "Saved keys/tokens cleared.")
+                self, "Saved keys", "Saved keys/tokens cleared.")
 
     def on_remember_tokens_toggled(self, checked):
         with QSignalBlocker(
@@ -3088,94 +3193,79 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.coreenrich_tab.self_assess):
             self.coreenrich_tab.self_assess.setChecked(checked)
 
-    def _rebuild_model_cache_index(self) -> dict[str, list[Path]]:
-        cache_root = lea_paths.get_model_cache_dir()
-        index: dict[str, list[Path]] = {}
-        if not cache_root.exists():
-            self._model_cache_index = index
-            return index
-        for p in cache_root.rglob("*"):
-            if not p.is_file():
-                continue
-            key = p.name.lower()
-            index.setdefault(key, []).append(p)
-        self._model_cache_index = index
-        return index
-
-    def _get_model_cache_index(self) -> dict[str, list[Path]]:
-        if self._model_cache_index is None:
-            return self._rebuild_model_cache_index()
-        return self._model_cache_index
-
-    def _invalidate_model_cache_index(self) -> None:
-        self._model_cache_index = None
-
-    def _find_cached_files_for_model(self, canonical_model_name: str) -> list[Path]:
-        cfg = model_catalog.LLAMACPP_MODELS.get(canonical_model_name) or {}
-        filename = cfg.get("filename")
-        repo_id = str(cfg.get("repo_id") or "").strip()
-        if not filename or not repo_id:
-            return []
-        return list_cached_files_for_repo(repo_id, str(filename))
-
     def _delete_cached_model_files(
         self, canonical_model_name: str
     ) -> tuple[int, list[str]]:
-        removed, errors = remove_cached_model_artifacts(canonical_model_name)
-        self._invalidate_model_cache_index()
-        return removed, errors
+        return remove_cached_model_artifacts(canonical_model_name)
 
-    def _build_cached_model_rows(self) -> list[dict]:
-        rows: list[dict] = []
-        for canonical_name in model_catalog.LLAMACPP_MODELS:
-            files = self._find_cached_files_for_model(canonical_name)
-            size_bytes = 0
-            for p in files:
-                try:
-                    size_bytes += p.stat().st_size
-                except Exception:
-                    pass
-            rows.append(
-                {
-                    "canonical": canonical_name,
-                    "count": len(files),
-                    "size_bytes": size_bytes,
-                    "repo_id": (
-                        model_catalog.LLAMACPP_MODELS.get(canonical_name) or {}
-                    ).get("repo_id", ""),
-                    "filename": (
-                        model_catalog.LLAMACPP_MODELS.get(canonical_name) or {}
-                    ).get("filename", ""),
-                }
-            )
-        return rows
+    def _model_cache_status(self, canonical_model_name: str):
+        cfg = model_catalog.LLAMACPP_MODELS.get(canonical_model_name) or {}
+        repo_id = str(cfg.get("repo_id") or "")
+        filename = str(cfg.get("filename") or "")
+        if not repo_id or not filename:
+            return None
+        return inspect_model_status(repo_id, filename)
+
+    def _model_is_in_use(self, canonical_model_name: str) -> bool:
+        run = self._run_arbiter.active
+        if run is None:
+            return False
+        if run.kind == "coreenrich":
+            selected = self.coreenrich_tab.model.currentText()
+        elif run.kind == "annotate":
+            selected = self.annotate_tab.annotate_model.currentText()
+        else:
+            selected = self.results_tab.assess_model.currentText()
+        return model_catalog.resolve_model_name(selected) == canonical_model_name
 
     def _refresh_model_cache_list_widget(self, list_widget: QListWidget) -> None:
         list_widget.clear()
 
-        # Build list rows
+        status_labels = {
+            READY: "Ready",
+            "not_downloaded": "Not downloaded",
+            "queued": "Queued",
+            "downloading": "Downloading",
+            INTERRUPTED: "Interrupted",
+            "verifying": "Verifying",
+            FAILED: "Failed",
+            INVALID: "Invalid",
+        }
         rows = []
         for canonical, meta in model_catalog.LLAMACPP_MODELS.items():
-            cached = model_has_cache_artifacts(canonical)
+            status = self._model_cache_status(canonical)
+            state = status.state if status is not None else "not_downloaded"
             rows.append({
                 "canonical": canonical,
                 "repo_id": meta.get("repo_id", ""),
                 "filename": meta.get("filename", ""),
-                "count": 1 if cached else 0,
+                "state": state,
+                "status": status,
             })
 
         for row in rows:
-            status = "Cached" if row["count"] > 0 else "Not cached"
+            status = row["status"]
+            state_label = status_labels.get(row["state"], row["state"])
+            detail = ""
+            if status is not None and status.expected_bytes:
+                detail = " · " + format_transfer(
+                    status.downloaded_bytes, status.expected_bytes
+                )
+            elif status is not None and status.detail and row["state"] != READY:
+                detail = " · " + status.detail
+            if status is not None and status.error_kind == "stall":
+                detail += " · stalled"
             label = (
                 f"{row['canonical']}\n"
-                f"{status} · {row['repo_id']}\n"
+                f"{state_label}{detail} · {row['repo_id']}\n"
                 f"{row['filename']}"
             )
 
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, row["canonical"])
+            item.setData(Qt.UserRole + 1, row["state"])
             palette = list_widget.palette()
-            if row["count"] > 0:
+            if row["state"] == READY:
                 item.setForeground(palette.color(QPalette.ColorRole.WindowText))
             else:
                 item.setForeground(
@@ -3195,6 +3285,7 @@ class MainWindow(QMainWindow):
             "download_t0": None,
             "download_display_ctx": "",
             "download_last_log_pct": -1,
+            "rate": RateEstimator(),
         }
         lay = QVBoxLayout(dlg)
         credentials_group, credentials_form = self._make_group_form("API credentials")
@@ -3279,11 +3370,17 @@ class MainWindow(QMainWindow):
         remove_custom_btn = QPushButton("Remove Custom", dlg)
         refresh_btn = QPushButton("Refresh", dlg)
         action_btn = QPushButton("Download Model", dlg)
+        cancel_btn = QPushButton("Cancel Download", dlg)
+        remove_partial_btn = QPushButton("Remove Download", dlg)
         close_btn = QPushButton("Close", dlg)
+        cancel_btn.setEnabled(False)
+        remove_partial_btn.setEnabled(False)
         btn_row.addWidget(import_btn)
         btn_row.addWidget(remove_custom_btn)
         btn_row.addWidget(refresh_btn)
         btn_row.addWidget(action_btn)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(remove_partial_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(close_btn)
         lay.addLayout(btn_row)
@@ -3295,8 +3392,10 @@ class MainWindow(QMainWindow):
             close_btn.setEnabled(not busy)
             remove_custom_btn.setEnabled(
                 not busy and _is_current_item_custom())
+            remove_partial_btn.setEnabled(not busy and _partial_removal_allowed())
             action_btn.setEnabled(
                 not busy and list_widget.currentItem() is not None)
+            cancel_btn.setEnabled(busy)
             if busy:
                 action_btn.setText("Downloading Model...")
             else:
@@ -3328,31 +3427,31 @@ class MainWindow(QMainWindow):
             bar.setTextVisible(True)
             if thread_state["download_t0"] is None:
                 thread_state["download_t0"] = time.monotonic()
-            elapsed = time.monotonic() - thread_state["download_t0"]
-            speed_txt = ""
-            speed_basis = max(0, int(overall_done))
-            if elapsed > 0.25 and speed_basis > 0:
-                mib_s = (speed_basis / (1024**2)) / elapsed
-                speed_txt = f"  ·  {mib_s:.1f} MiB/s"
-            if overall_total > 0:
+                thread_state["rate"] = RateEstimator()
+            rate = thread_state["rate"]
+            measured_done = overall_done if overall_total > 0 else part_done
+            measured_total = overall_total if overall_total > 0 else (
+                part_total if part_total > 0 else None
+            )
+            rate.push(measured_done)
+            speed = rate.speed_bps()
+            eta = rate.eta_seconds(measured_total)
+            detail = format_progress_detail(
+                measured_done,
+                measured_total,
+                speed_bps=speed,
+                eta_seconds=eta,
+            )
+            if measured_total:
                 bar.setMaximum(100)
-                pct = min(100, max(0, int(100.0 * overall_done / overall_total)))
+                pct = min(100, max(0, int(100.0 * measured_done / measured_total)))
                 bar.setValue(pct)
-                bar.setFormat(
-                    f"{overall_done / (1024**2):.1f} / {overall_total / (1024**2):.1f} MiB ({pct}%){speed_txt}"
-                )
-            elif part_total > 0:
-                bar.setMaximum(100)
-                pct = min(100, max(0, int(100.0 * part_done / part_total)))
-                bar.setValue(pct)
-                bar.setFormat(
-                    f"{phase}: {part_done / (1024**2):.1f} / {part_total / (1024**2):.1f} MiB ({pct}%){speed_txt}"
-                )
+                prefix = "" if overall_total > 0 else f"{phase}: "
+                bar.setFormat(prefix + detail)
             else:
                 bar.setMaximum(0)
                 bar.setValue(0)
-                bar.setFormat(
-                    f"{phase}: {part_done / (1024**2):.1f} MiB …{speed_txt}")
+                bar.setFormat(f"{phase}: {detail}")
 
             log_pct = bar.value() if bar.maximum() > 0 else -1
             last_log_pct = thread_state.get("download_last_log_pct", -1)
@@ -3361,8 +3460,11 @@ class MainWindow(QMainWindow):
             if last_log_pct < 0 or log_pct >= last_log_pct + 10:
                 thread_state["download_last_log_pct"] = log_pct
                 ctx = thread_state.get("download_display_ctx", "download")
+                from coreenrich.model_download import utc_timestamp
+
                 self._append_app_log(
-                    f"Model manager: {ctx}: {bar.format()}\n")
+                    f"{utc_timestamp()} Model manager progress: {ctx}: {bar.format()}\n"
+                )
 
         def _reset_download_progress() -> None:
             thread_state["download_t0"] = None
@@ -3370,24 +3472,46 @@ class MainWindow(QMainWindow):
             thread_state["download_last_log_pct"] = -1
             _apply_download_progress_idle()
 
+        def _selected_state() -> str:
+            selected = list_widget.currentItem()
+            if not selected:
+                return "not_downloaded"
+            state = selected.data(Qt.UserRole + 1)
+            if state:
+                return str(state)
+            status = self._model_cache_status(selected.data(Qt.UserRole))
+            return status.state if status is not None else "not_downloaded"
+
+        def _partial_removal_allowed() -> bool:
+            return _selected_state() in {INTERRUPTED, FAILED, INVALID}
+
         def _update_action_btn():
             selected = list_widget.currentItem()
             if not selected:
                 action_btn.setText("Download Model")
                 action_btn.setEnabled(False)
                 remove_custom_btn.setEnabled(False)
+                remove_partial_btn.setEnabled(False)
                 return
             if thread_state["download"] and thread_state["download"].isRunning():
                 action_btn.setText("Downloading Model...")
                 action_btn.setEnabled(False)
                 remove_custom_btn.setEnabled(False)
+                remove_partial_btn.setEnabled(False)
+                cancel_btn.setEnabled(True)
                 return
-            canonical = selected.data(Qt.UserRole)
-            cached = model_has_cache_artifacts(canonical)
-            action_btn.setText(
-                "Delete Cached Model" if cached else "Download Model")
+            state = _selected_state()
+            labels = {
+                READY: "Delete Cached Model",
+                INTERRUPTED: "Resume Download",
+                FAILED: "Retry Download",
+                INVALID: "Re-download",
+            }
+            action_btn.setText(labels.get(state, "Download Model"))
             action_btn.setEnabled(True)
             remove_custom_btn.setEnabled(_is_current_item_custom())
+            remove_partial_btn.setEnabled(state in {INTERRUPTED, FAILED, INVALID})
+            cancel_btn.setEnabled(False)
 
         def _do_refresh():
             self._refresh_model_dropdowns()
@@ -3442,23 +3566,27 @@ class MainWindow(QMainWindow):
                     f"Model manager: downloaded model '{model_name}' to {local_path}.\n"
                 )
 
-                self._invalidate_model_cache_index()
                 _do_refresh()
                 QMessageBox.information(
                     dlg, "Model Manager", f"Download complete:\n{local_path}"
                 )
 
             def _on_err(model_name: str, message: str):
+                from coreenrich.model_download import utc_timestamp
+
                 self._append_app_log(
-                    f"Model manager: failed to download '{model_name}': {message}\n"
+                    f"{utc_timestamp()} Model manager: download '{model_name}' "
+                    f"stopped: {message}\n"
                 )
-                self._invalidate_model_cache_index()
                 _do_refresh()
                 _reset_download_progress()
+                if message.startswith("Download cancelled"):
+                    QMessageBox.information(dlg, "Model Manager", message)
+                    return
                 QMessageBox.warning(
                     dlg,
                     "Model Manager",
-                    f"Failed to download model '{model_name}':\n{message}",
+                    f"Could not download model '{model_name}':\n{message}",
                 )
 
             def _on_finished():
@@ -3469,12 +3597,30 @@ class MainWindow(QMainWindow):
                 if t is not None:
                     t.deleteLater()
 
+            def _on_download_log(line: str) -> None:
+                text = line if line.endswith("\n") else line + "\n"
+                self._append_app_log(text)
+                if "download stalled:" in line.lower():
+                    download_status_label.setText(line.strip())
+
             thread_state["download"].progress.connect(_on_download_progress)
+            thread_state["download"].log_line.connect(_on_download_log)
             thread_state["download"].finished_ok.connect(_on_ok)
             thread_state["download"].finished_err.connect(_on_err)
             thread_state["download"].finished.connect(_on_finished)
             _set_download_busy(True)
             thread_state["download"].start()
+
+        def _refuse_if_model_in_use(canonical: str) -> bool:
+            if not self._model_is_in_use(canonical):
+                return False
+            QMessageBox.warning(
+                dlg,
+                "Model Manager",
+                f"'{canonical}' is being used by the active analysis. "
+                "Stop that run before removing the model.",
+            )
+            return True
 
         def _delete_selected():
             selected = list_widget.currentItem()
@@ -3484,6 +3630,8 @@ class MainWindow(QMainWindow):
                 )
                 return
             canonical = selected.data(Qt.UserRole)
+            if _refuse_if_model_in_use(canonical):
+                return
             removed, errors = self._delete_cached_model_files(canonical)
             self._append_app_log(
                 f"Model manager: removed {removed} file(s) for model '{canonical}'.\n"
@@ -3502,16 +3650,52 @@ class MainWindow(QMainWindow):
             if not selected:
                 return
             canonical = selected.data(Qt.UserRole)
-            if model_has_cache_artifacts(canonical):
+            if _selected_state() == READY:
                 _delete_selected()
             else:
                 _download_selected()
+
+        def _cancel_download():
+            download = thread_state.get("download")
+            if download is not None and download.isRunning():
+                download.cancel()
+                self._append_app_log("Model manager: cancellation requested.\n")
+
+        def _remove_partial_selected():
+            selected = list_widget.currentItem()
+            if not selected:
+                return
+            canonical = selected.data(Qt.UserRole)
+            if _refuse_if_model_in_use(canonical):
+                return
+            cfg = model_catalog.LLAMACPP_MODELS.get(canonical) or {}
+            repo_id = str(cfg.get("repo_id") or "")
+            filename = str(cfg.get("filename") or "")
+            if repo_id and filename:
+                try:
+                    removed = remove_partial_download(repo_id, filename)
+                except DownloadBusy as exc:
+                    QMessageBox.warning(dlg, "Model Manager", str(exc))
+                    return
+                if not removed:
+                    QMessageBox.information(
+                        dlg,
+                        "Model Manager",
+                        "This model is already verified and was left in place.",
+                    )
+                    return
+            self._append_app_log(
+                f"Model manager: removed incomplete download for '{canonical}'.\n"
+            )
+            _do_refresh()
 
         def _remove_custom_selected():
             selected = list_widget.currentItem()
             if not selected:
                 return
             canonical = selected.data(Qt.UserRole)
+            if _refuse_if_model_in_use(canonical):
+                return
 
             # Remove any physical cached model binaries first
             self._delete_cached_model_files(canonical)
@@ -3538,27 +3722,24 @@ class MainWindow(QMainWindow):
         def _on_model_manager_key_changed(text: str):
             self.coreenrich_tab.key.setText(text)
             self.annotate_tab.annotate_key.setText(text)
-            if (
-                self.coreenrich_tab.remember_tokens.isChecked()
-                or self.annotate_tab.annotate_remember_tokens.isChecked()
-            ):
-                self.save_token_cache()
 
         def _on_model_manager_hf_token_changed(text: str):
             self.coreenrich_tab.hf_token.setText(text)
             self.annotate_tab.annotate_hf_token.setText(text)
-            if (
-                self.coreenrich_tab.remember_tokens.isChecked()
-                or self.annotate_tab.annotate_remember_tokens.isChecked()
-            ):
+
+        def _persist_model_manager_credentials():
+            if model_manager_remember_tokens.isChecked():
                 self.save_token_cache()
 
         def _on_model_manager_remember_tokens_toggled(checked: bool):
-            with QSignalBlocker(self.coreenrich_tab.remember_tokens), QSignalBlocker(
-                self.annotate_tab.annotate_remember_tokens
+            with (
+                QSignalBlocker(self.coreenrich_tab.remember_tokens),
+                QSignalBlocker(self.annotate_tab.annotate_remember_tokens),
+                QSignalBlocker(self.results_tab.assess_remember_tokens),
             ):
                 self.coreenrich_tab.remember_tokens.setChecked(checked)
                 self.annotate_tab.annotate_remember_tokens.setChecked(checked)
+                self.results_tab.assess_remember_tokens.setChecked(checked)
             if checked:
                 self.save_token_cache()
             else:
@@ -3574,7 +3755,7 @@ class MainWindow(QMainWindow):
         list_widget.itemDoubleClicked.connect(
             lambda item: (
                 _download_selected()
-                if not model_has_cache_artifacts(item.data(Qt.UserRole))
+                if item.data(Qt.UserRole + 1) != READY
                 else None
             )
         )
@@ -3584,11 +3765,17 @@ class MainWindow(QMainWindow):
         )
         remove_custom_btn.clicked.connect(_remove_custom_selected)
         action_btn.clicked.connect(_action_selected)
+        cancel_btn.clicked.connect(_cancel_download)
+        remove_partial_btn.clicked.connect(_remove_partial_selected)
         close_btn.clicked.connect(dlg.accept)
 
         model_manager_key.textChanged.connect(_on_model_manager_key_changed)
         model_manager_hf_token.textChanged.connect(
             _on_model_manager_hf_token_changed)
+        model_manager_key.editingFinished.connect(
+            _persist_model_manager_credentials)
+        model_manager_hf_token.editingFinished.connect(
+            _persist_model_manager_credentials)
         model_manager_remember_tokens.toggled.connect(
             _on_model_manager_remember_tokens_toggled
         )
@@ -3604,6 +3791,7 @@ class MainWindow(QMainWindow):
             if dl is not None and dl.isRunning():
                 event.ignore()
                 return
+            _persist_model_manager_credentials()
             QDialog.closeEvent(dlg, event)
 
         dlg.closeEvent = _dlg_close_event
@@ -3613,34 +3801,8 @@ class MainWindow(QMainWindow):
         self, parent_dlg: QDialog, list_widget: QListWidget
     ):
         # Import dialog: parse HF repo/URL and optional filename from user input.
-        def _parse_hf_input(repo_text: str) -> tuple[str, str | None]:
-            s = (repo_text or "").strip()
-            if not s:
-                return "", None
-            try:
-                from urllib.parse import unquote, urlparse
-
-                u = urlparse(s)
-                if u.scheme and u.netloc:
-                    host = u.netloc.lower()
-                    if host.endswith("huggingface.co") or host.endswith("hf.co"):
-                        parts = [p for p in u.path.split("/") if p]
-                        if len(parts) >= 2:
-                            repo_id = f"{parts[0]}/{parts[1]}"
-                            if "resolve" in parts:
-                                idx = parts.index("resolve")
-                                if idx + 1 < len(parts):
-                                    filename = "/".join(parts[idx + 1:])
-                                    return repo_id, unquote(filename)
-                            if len(parts) > 2:
-                                filename = "/".join(parts[2:])
-                                return repo_id, unquote(filename)
-                            return repo_id, None
-            except Exception:
-                pass
-            if "/" in s and " " not in s:
-                return s, None
-            return s, None
+        def _parse_hf_input(repo_text: str) -> tuple[str, str | None, str | None]:
+            return model_catalog.parse_huggingface_model_reference(repo_text)
 
         import_dlg = QDialog(parent_dlg)
         import_dlg.setWindowTitle("Import Hugging Face GGUF")
@@ -3704,7 +3866,7 @@ class MainWindow(QMainWindow):
                 )
 
         def _detect():
-            repo_id, _hint = _parse_hf_input(repo.text().strip())
+            repo_id, _hint, _revision = _parse_hf_input(repo.text().strip())
             if not repo_id:
                 QMessageBox.warning(
                     import_dlg, "Detect File", "Enter HF repo (owner/repo or HF URL)."
@@ -3732,7 +3894,7 @@ class MainWindow(QMainWindow):
 
         def _on_repo_changed(text: str) -> None:
             try:
-                repo_id, hint = _parse_hf_input(text)
+                repo_id, hint, _revision = _parse_hf_input(text)
                 if hint and not filename.text().strip():
                     filename.setText(hint)
             except Exception:
@@ -3742,7 +3904,7 @@ class MainWindow(QMainWindow):
 
         def _save():
             try:
-                repo_id, hint = _parse_hf_input(repo.text().strip())
+                repo_id, hint, revision = _parse_hf_input(repo.text().strip())
                 fname = filename.text().strip() or (hint or "")
                 if not repo_id:
                     QMessageBox.warning(
@@ -3759,11 +3921,10 @@ class MainWindow(QMainWindow):
                     repo_id=repo_id,
                     filename=fname,
                     default_temperature=0.01,
-                    hf_token=self.coreenrich_tab.hf_token.text().strip(),
+                    revision=revision,
                 )
                 import_dlg.accept()
                 # Refresh UI after model is registered
-                self._invalidate_model_cache_index()
                 self._refresh_model_cache_list_widget(list_widget)
                 self._refresh_model_dropdowns()
 
@@ -3886,7 +4047,7 @@ class MainWindow(QMainWindow):
             model_name,
             "--seed",
             str(tab.assess_seed.value()),
-            "--temp",
+            "--temperature",
             str(tab.assess_temp.value()),
             "--save_model_to_cache",
             str(tab.assess_save_model_to_cache.isChecked()),
@@ -3971,6 +4132,7 @@ class MainWindow(QMainWindow):
             return
         if finished_run is not None and finished_run.stopping:
             self._append_app_log("\nSelf-assessment stopped by user.\n")
+            self._show_run_terminal_state("stopped", "Self-assessment stopped by user.")
             return
         normal_exit = exit_status == QProcess.NormalExit
         report = self._resolve_report_for_run(finished_run) if normal_exit else None
@@ -4044,9 +4206,12 @@ class MainWindow(QMainWindow):
             )
 
     def _on_self_assess_process_error(self, process_error):
-        self._drain_self_assess_process_buffers()
-        self._append_app_log(f"\nSelf-assessment process error: {process_error}\n")
-        self._finish_active_run("self_assess")
+        self._handle_worker_process_error(
+            "self_assess",
+            process_error,
+            self.self_assess_process,
+            self._drain_self_assess_process_buffers,
+        )
 
     def _resolve_report_for_run(self, run: ActiveRun | None) -> str | None:
         if run is not None and run.output_dir is not None:
@@ -4114,9 +4279,14 @@ class MainWindow(QMainWindow):
             )
             if parsed_error:
                 self._last_workflow_error = parsed_error
-        if text:
-            # The worker already tees stderr into run.log.
-            self._append_app_log(text, mirror_to_run_log=False)
+            progress = parse_progress_marker(framed, expected_token=expected_token)
+            if progress:
+                self._apply_run_progress(progress)
+        visible = visible_worker_stderr(framed)
+        if visible:
+            # The worker already tees stderr into run.log. Hide control frames
+            # in the visible log; the progress panel shows their content.
+            self._append_app_log(visible, mirror_to_run_log=False)
 
     def _mirror_app_log_to_file(self, text: str) -> None:
         if not text:
@@ -4220,6 +4390,51 @@ class MainWindow(QMainWindow):
         if has_more:
             self._ui_append_timer.start(10)
 
+    def _apply_run_progress(self, progress: dict) -> None:
+        phase = progress.get("phase") or "Analysis"
+        operation = progress.get("operation") or ""
+        status = progress.get("status") or ""
+        completed = progress.get("completed")
+        total = progress.get("total")
+        if status == "failed":
+            self._run_phase_label.setText(f"Failed: {phase}")
+        elif status == "completed":
+            elapsed = progress.get("elapsed_s")
+            suffix = f" ({float(elapsed):.1f}s)" if isinstance(elapsed, (int, float)) else ""
+            self._run_phase_label.setText(f"Completed: {phase}{suffix}")
+        else:
+            self._run_phase_label.setText(phase)
+        self._run_operation_label.setText(operation)
+        bar = self._run_progress
+        if (
+            isinstance(completed, int)
+            and not isinstance(completed, bool)
+            and isinstance(total, int)
+            and not isinstance(total, bool)
+            and total > 0
+        ):
+            maximum, value, label = progress_bar_counts(completed, total)
+            bar.setRange(0, maximum)
+            bar.setValue(value)
+            bar.setFormat(label)
+        elif status in {"start", "heartbeat", "progress"}:
+            bar.setRange(0, 0)
+            bar.setFormat(operation or phase)
+        self._dock_run_progress.show()
+
+    def _show_run_terminal_state(self, state: str, detail: str = "") -> None:
+        labels = {
+            "completed": "Completed",
+            "stopped": "Stopped",
+            "failed": "Failed",
+        }
+        self._run_phase_label.setText(labels.get(state, state))
+        self._run_operation_label.setText(detail)
+        bar = self._run_progress
+        bar.setRange(0, 100)
+        bar.setValue(100 if state == "completed" else 0)
+        bar.setFormat(labels.get(state, state))
+
     def _append_analysis_output(self, text: str):
         """LEA/LERA child: stdout only (model narrative); stderr goes to the backend log."""
         self._append_textedit_plain(self.analysis_output, text)
@@ -4283,6 +4498,9 @@ class MainWindow(QMainWindow):
         self.coreenrich_tab.run_btn.setEnabled(active is None or core_busy)
         self.annotate_tab.run_btn.setEnabled(active is None or ann_busy)
         self.results_tab.self_assess_btn.setEnabled(active is None or assess_busy)
+        self.coreenrich_tab.setEnabled(not core_busy)
+        self.annotate_tab.setEnabled(not ann_busy)
+        self.results_tab.set_run_configuration_enabled(not assess_busy)
 
     def _set_coreenrich_run_button(self, *, running: bool) -> None:
         self._refresh_run_controls()
@@ -4322,6 +4540,49 @@ class MainWindow(QMainWindow):
         if not self._stop_escalate_timer.isActive():
             self._stop_escalate_timer.start(STOP_TERMINATE_WAIT_MS)
 
+    def _handle_worker_process_error(
+        self, kind: str, process_error, proc: QProcess, drain, cleanup=None
+    ) -> None:
+        """Classify a QProcess error without stealing the finished() signal.
+
+        ``Crashed`` is emitted before ``finished()``. Finishing the run here
+        makes a user kill look like a failure. ``FailedToStart`` does not emit
+        ``finished()``, so that case still closes the run.
+        """
+        drain()
+        label = {
+            "coreenrich": "Analysis",
+            "annotate": "Annotate",
+        }.get(kind, "Self-assessment")
+        run = self._run_arbiter.active
+        user_stop = run is not None and run.kind == kind and run.stopping
+        if process_error == QProcess.ProcessError.Crashed:
+            if not user_stop:
+                self._append_app_log(f"\n{label} process error: {process_error}\n")
+            return
+        self._append_app_log(f"\n{label} process error: {process_error}\n")
+        if proc.state() != QProcess.NotRunning:
+            return
+        finished_run = self._finish_active_run(kind)
+        if cleanup is not None:
+            cleanup()
+        if self._close_coordinator.state in {"cancelling", "ready"}:
+            return
+        stopped = user_stop or (
+            finished_run is not None and finished_run.stopping
+        )
+        if stopped:
+            stopped_text = {
+                "coreenrich": "Analysis stopped by user.",
+                "annotate": "Annotate run stopped by user.",
+            }.get(kind, "Self-assessment stopped by user.")
+            self._append_app_log(f"\n{stopped_text}\n")
+            self._show_run_terminal_state("stopped", stopped_text)
+            return
+        self._show_run_terminal_state(
+            "failed", f"{label} process error: {process_error}"
+        )
+
     def _escalate_process_kill(self) -> None:
         for proc in (
             self.analysis_process,
@@ -4330,7 +4591,6 @@ class MainWindow(QMainWindow):
         ):
             if proc.state() != QProcess.NotRunning:
                 proc.kill()
-                proc.waitForFinished(STOP_KILL_WAIT_MS)
 
     def _request_stop_active_run(self) -> None:
         run = self._run_arbiter.active
@@ -4381,6 +4641,7 @@ class MainWindow(QMainWindow):
             return
         if finished_run is not None and finished_run.stopping:
             self._append_app_log("\nAnalysis stopped by user.\n")
+            self._show_run_terminal_state("stopped", "Analysis stopped by user.")
             return
         normal_exit = exit_status == QProcess.NormalExit
         report = self._resolve_report_for_run(finished_run) if normal_exit else None
@@ -4401,6 +4662,7 @@ class MainWindow(QMainWindow):
             self._append_app_log(
                 f"Loaded report into Results: {report}\n")
         if outcome == "success":
+            self._show_run_terminal_state("completed", "Analysis completed.")
             QMessageBox.information(
                 self,
                 "Success",
@@ -4409,6 +4671,7 @@ class MainWindow(QMainWindow):
             self._show_os_toast(
                 "CoreEnrich", "Analysis run completed successfully.")
         elif outcome == "partial":
+            self._show_run_terminal_state("completed", "Analysis completed with a partial report.")
             self._append_app_log(
                 "\nAnalysis completed with one or more empty or truncated model responses. "
                 "The report is marked partial and must be reviewed before use.\n"
@@ -4439,6 +4702,7 @@ class MainWindow(QMainWindow):
                 if self._last_workflow_error
                 else "See Live run output and Backend log for diagnostics."
             )
+            self._show_run_terminal_state("failed", detail)
             QMessageBox.critical(
                 self,
                 "Error",
@@ -4450,9 +4714,12 @@ class MainWindow(QMainWindow):
             )
 
     def _on_analysis_process_error(self, process_error):
-        self._drain_analysis_process_buffers()
-        self._append_app_log(f"\nAnalysis process error: {process_error}\n")
-        self._finish_active_run("coreenrich")
+        self._handle_worker_process_error(
+            "coreenrich",
+            process_error,
+            self.analysis_process,
+            self._drain_analysis_process_buffers,
+        )
 
     def _drain_analysis_process_buffers(self):
         out = bytes(self.analysis_process.readAllStandardOutput()).decode(
@@ -4502,6 +4769,15 @@ class MainWindow(QMainWindow):
         self._last_analysis_method = run.method
         self._reset_run_log_mirror()
         self.analysis_output.clear()
+        self._apply_run_progress(
+            {
+                "phase": "Starting",
+                "operation": "Preparing the analysis",
+                "status": "start",
+                "completed": None,
+                "total": None,
+            }
+        )
         self._append_app_log(
             "Starting analysis; model text → Live run output, diagnostics → this log…\n"
         )
@@ -4541,6 +4817,8 @@ class MainWindow(QMainWindow):
 
     def _create_temp_gmt_from_input(self):
         set_name = self.annotate_tab.annotate_set_name.text().strip() or "input_genes"
+        if any(char in set_name for char in "\t\r\n"):
+            raise ValueError("Gene set name cannot contain tabs or line breaks.")
         raw_genes = self.annotate_tab.annotate_genes.toPlainText().strip()
         if not raw_genes:
             raise ValueError("Please paste at least one gene symbol.")
@@ -4622,16 +4900,6 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self._sync_credentials_from("annotate")
-        self._reset_run_log_mirror()
-        self.analysis_output.clear()
-        self._append_app_log("Starting annotate run...\n")
-        self._append_app_log(
-            f"Input: {self.annotate_tab.input_description()}\n")
-
-        model_name = self.annotate_tab.selected_model()
-        self._append_app_log(f"\n=== Annotate: {model_name} ===\n")
-
         try:
             gmt_path = self._resolve_annotate_gmt_path()
         except ValueError as e:
@@ -4642,6 +4910,16 @@ class MainWindow(QMainWindow):
                 self, "Error", f"Failed to prepare gene set input: {e}"
             )
             return
+
+        self._sync_credentials_from("annotate")
+        self._reset_run_log_mirror()
+        self.analysis_output.clear()
+        self._append_app_log("Starting annotate run...\n")
+        self._append_app_log(
+            f"Input: {self.annotate_tab.input_description()}\n")
+
+        model_name = self.annotate_tab.selected_model()
+        self._append_app_log(f"\n=== Annotate: {model_name} ===\n")
 
         cli_args = self.annotate_tab.build_cli_args(gmt_path)
         if self.annotate_tab.annotate_remember_tokens.isChecked():
@@ -4731,6 +5009,7 @@ class MainWindow(QMainWindow):
             return
         if finished_run is not None and finished_run.stopping:
             self._append_app_log("\nAnnotate run stopped by user.\n")
+            self._show_run_terminal_state("stopped", "Annotate run stopped by user.")
             self._cleanup_annotate_temp_file()
             return
         status_label = "normal" if exit_status == QProcess.NormalExit else "crashed"
@@ -4803,10 +5082,13 @@ class MainWindow(QMainWindow):
         self._cleanup_annotate_temp_file()
 
     def on_annotate_process_error(self, process_error):
-        self._drain_annotate_process_buffers()
-        self._append_app_log(f"\nAnnotate process error: {process_error}\n")
-        self._finish_active_run("annotate")
-        self._cleanup_annotate_temp_file()
+        self._handle_worker_process_error(
+            "annotate",
+            process_error,
+            self.annotate_process,
+            self._drain_annotate_process_buffers,
+            cleanup=self._cleanup_annotate_temp_file,
+        )
 
     def _load_annotate_report_into_results_viewer(self, run: ActiveRun | None = None):
         report_paths = []

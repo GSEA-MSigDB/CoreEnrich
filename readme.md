@@ -17,10 +17,10 @@ See [INSTALL.md](INSTALL.md).
 ## Quick start
 
 1. Open the **CoreEnrich** tab.
-2. **Browse…** for your GSEA `.zip`or results folder.
+2. **Browse…** for your GSEA `.zip` or results folder.
 3. Check the filter preview line for the number of sets that pass thresholds for inclusion
   and tune the NES, p-value, or FDR parameters as needed.
-4. Pick a **Model** from the availble options that will be used to perform model inference.
+4. Pick a **Model** from the available options that will be used to perform model inference.
   Enter an **OpenAI API key** only if you chose a `gpt-…` model. CoreEnrich is designed
   primarily to function with local models and OpenAI api queries are not fully validated.
 5. Click **Run LEA**. The report opens in the **Results** viewer when the run finishes.
@@ -86,8 +86,8 @@ several gigabytes). The **Model Manager** can be used to download and save model
 | **Save model to cache** | on | Keep a model file after a run that had to download it. |
 | **Random seed** | 42 | Fixes clustering and sampling for repeatability. |
 | **Temperature** | 0.01 | Model randomness (0 = most deterministic). |
-| **Positive phenotype** | empty | Optional label for the postivie phenotype that will be used to provide additional context to the model during the summary construction (e.g. your treatment name). |
-| **Negative phenotype** | empty | Optional contrast label for the negtive phenotype, used the same as the positive phenotype label. |
+| **Positive phenotype** | empty | Optional label for the positive phenotype that will be used to provide additional context to the model during the summary construction (e.g. your treatment name). |
+| **Negative phenotype** | empty | Optional contrast label for the negative phenotype, used the same as the positive phenotype label. |
 
 ## Annotate tab
 
@@ -148,12 +148,24 @@ or the LERA residual cluster JSON files).
 
 **Model Manager → Manage Cached Models…** opens a dialog where you can:
 
-- **Download Model** — fetch the selected catalog model into
-  `~/.coreenrich/model_cache`
-- Remove a cached copy from disk
+- **Download Model**, **Resume Download**, or **Retry Download** — fetch the
+  selected catalog model into `~/.coreenrich/model_cache`. A model is **Ready**
+  only after the download finishes and its size and checksum checks pass.
+  Interrupted downloads stay in the cache and can be resumed.
+- **Cancel Download** — stop an active transfer and keep the partial file
+- **Remove Download** — delete an interrupted, failed, or invalid download
+- **Delete Cached Model** — remove a ready model that is not in use by a run
 - **Import Hugging Face Model…** — add a custom GGUF by repo id and filename
 - **Remove Custom** — delete an imported catalog entry
-- **Refresh** — reload the model list
+- **Refresh** — reload model status from the cache
+
+Catalog models are downloaded at a fixed Hugging Face commit. The run progress
+panel shows the current analysis phase without blocking the rest of the window.
+While a run is active, that run's settings cannot be edited and Stop stays available.
+
+From the CLI, `--nes-mode percentile` (the default) reproduces the publication
+setting, and `--temperature` sets the sampling temperature. `--temp` is a
+deprecated alias for `--temperature`.
 
 API fields in this dialog are the same ones on the analysis tabs.
 

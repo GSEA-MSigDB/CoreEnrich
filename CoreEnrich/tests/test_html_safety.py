@@ -2,7 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from coreenrich.html_safety import is_safe_external_url, sanitize_markdown_html
+from coreenrich.html_safety import (
+    is_safe_external_url,
+    neutralize_local_report_resources,
+    sanitize_markdown_html,
+)
 
 
 def test_external_url_policy_allows_only_explicit_http_s():
@@ -169,3 +173,35 @@ def test_result_viewer_shows_complete_html_not_json_reconstruction(tmp_path: Pat
     json_shown = json_browser.toHtml() + json_browser.toPlainText()
     assert "Results summary" in json_shown
     assert "Structured view of analysis JSON" not in json_shown
+
+
+def test_saved_report_html_drops_local_resource_urls():
+    document = """<!DOCTYPE html>
+<html><head><style>body{background:url("file:///tmp/secret.png")}</style></head>
+<body>
+<a href="https://example.org/report">source</a>
+<img src="file:///tmp/secret.png">
+<img src="https://example.org/plot.png">
+<img src="plot.png">
+<img src="C:/secret.png">
+</body></html>"""
+    cleaned = neutralize_local_report_resources(document)
+    assert "file:" not in cleaned
+    assert "C:/secret.png" not in cleaned
+    assert "https://example.org/report" in cleaned
+    assert "https://example.org/plot.png" in cleaned
+    assert "plot.png" in cleaned
+    assert "source" in cleaned
+    assert "<style>" in cleaned
+    assert "none" in cleaned
+
+
+def test_report_keeps_file_images_inside_its_directory(tmp_path: Path):
+    image = tmp_path / "network.png"
+    image.write_bytes(b"\x89PNG\r\n")
+    uri = image.as_uri()
+    outside = Path("C:/Windows/win.ini")
+    document = f'<img src="{uri}"><img src="{outside.as_uri()}">'
+    cleaned = neutralize_local_report_resources(document, report_dir=tmp_path)
+    assert "network.png" in cleaned
+    assert "win.ini" not in cleaned

@@ -195,3 +195,29 @@ def test_lera_theme_pipeline_sends_negative_clusters_and_neg_phen(
     assert "normal tissue" in prompt
     assert "Downregulated Cluster Summaries" in prompt
     assert result["themes"] == "themes"
+
+
+def test_residual_expression_matches_string_identifiers():
+    gct = pd.DataFrame(
+        {
+            "NAME": ["7157", "0001"],
+            "Description": ["na", "na"],
+            "S1": [1.0, 3.0],
+            "S2": [2.0, 4.0],
+        }
+    )
+    covered, missing = lera_lm.gct_identifier_coverage(["7157", "0001"], gct)
+    assert covered == 1.0
+    assert missing == []
+    joined = lera_lm.residual_expression_for_genes(["7157", "0001"], gct)
+    assert joined.loc["7157"].tolist() == [1.0, 2.0]
+    assert lera_lm.cluster_expression_average(joined) == 2.5
+
+
+def test_cluster_colors_accept_noncontiguous_labels():
+    palette = ["red", "blue"]
+    assert lera_lm.colors_for_cluster_labels([0, 2, 0], palette) == [
+        "red",
+        "blue",
+        "red",
+    ]

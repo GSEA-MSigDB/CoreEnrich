@@ -33,6 +33,7 @@ from coreenrich.lea_io import (
     str_to_bool,
     transcript,
 )
+from coreenrich.run_progress import open_phase, progress_tick
 
 from coreenrich.llama_policy import (
     get_bounded_temperature,
@@ -138,21 +139,20 @@ _LAST_RUN_DOWNLOADED_MODEL = False
 
 
 def close_llama_instance(llm) -> None:
-    """Best-effort close of a llama.cpp instance."""
+    """Best-effort close of a llama.cpp instance.
+
+    ``__del__`` is not called. A failed ``close()`` must not run the
+    destructor a second time.
+    """
     if llm is None:
         return
+    close = getattr(llm, "close", None)
+    if not callable(close):
+        return
     try:
-        close = getattr(llm, "close", None)
-        if callable(close):
-            close()
-            return
+        close()
     except Exception:
-        pass
-    try:
-        if hasattr(llm, "__del__"):
-            llm.__del__()
-    except Exception:
-        pass
+        return
 
 
 def construct_llama(model_path: str, plan: dict, llama_cls=None):
@@ -221,7 +221,8 @@ def swap_llama_transactional(
     rebuild ``restore_plan`` (the previous fit) so callers keep a usable client.
 
     Returns ``(new_llm, True)`` on success. On failure returns
-    ``(restored_or_old, False)``.
+    ``(restored, False)`` when the previous plan can be rebuilt, otherwise
+    ``(None, False)``. The closed instance is not handed back.
     """
     close_llama_instance(old_llm)
     _collect_gc()
@@ -241,7 +242,7 @@ def swap_llama_transactional(
                     "Failed to restore previous llama.cpp instance: "
                     f"{restore_exc}"
                 )
-        return old_llm, False
+        return None, False
 
 
 def current_nctx(client) -> int:
@@ -341,8 +342,7 @@ def initialize_client(
                 plan,
                 restore_plan=restore_plan or None,
             )
-            if new_llm is not None:
-                self._llm = new_llm
+            self._llm = new_llm
             if not ok:
                 return False
             self._current_fit = {
@@ -1758,9 +1758,8 @@ def prepare_lera_theme_request(analysis_dict, params) -> dict:
     }
 
 
-def main() -> int:
-    """Main function to parse arguments and perform the analysis."""
-    ensure_stdio_streams()
+def build_argument_parser() -> WorkflowArgumentParser:
+    """Return the analysis CLI parser."""
     parser = WorkflowArgumentParser(
         description="Gene Set Enrichment Analysis (GSEA) Argument Parser"
     )
@@ -1774,7 +1773,9 @@ def main() -> int:
     # parser.add_argument('--msigdb_json', type=float,
     #                     default=0.5, help='JSON file of MSigDB gene sets')
     parser.add_argument(
+        "--nes-mode",
         "--nes_mode",
+        dest="nes_mode",
         type=str,
         default=option_specs.NES_FILTER_MODE_SPEC.parser_default,
         choices=list(option_specs.NES_FILTER_MODE_SPEC.choices),
@@ -1824,7 +1825,9 @@ def main() -> int:
         help=option_specs.SEED_SPEC.help,
     )
     parser.add_argument(
+        "--temperature",
         "--temp",
+        dest="temp",
         type=float,
         default=option_specs.TEMP_SPEC.parser_default,
         help=option_specs.TEMP_SPEC.help,
@@ -1940,17 +1943,33 @@ def main() -> int:
         default="",
         help=option_specs.NEG_PHEN_HELP,
     )
+    return parser
+
+
+def main() -> int:
+    """Main function to parse arguments and perform the analysis."""
+    ensure_stdio_streams()
+    parser = build_argument_parser()
 
     # Parse arguments
     params = parser.parse_args()
     resolve_runtime_secrets(params)
-    validate_run_inputs(params)
-    preflight = preflight_method_inputs(params)
-    from coreenrich.option_specs import ensure_organism
+    validation_phase = open_phase("Input validation", "checking files and settings")
+    try:
+        validate_run_inputs(params)
+        preflight = preflight_method_inputs(params)
+        from coreenrich.option_specs import ensure_organism
 
-    ensure_organism(params, preflight.get("genes", []))
-    params.external_data_services = list(required_data_transmission_services(params))
-    params.cluster_max = clamp_cluster_max(params.cluster_max)
+        ensure_organism(params, preflight.get("genes", []))
+        params.external_data_services = list(
+            required_data_transmission_services(params)
+        )
+        params.cluster_max = clamp_cluster_max(params.cluster_max)
+    except Exception:
+        validation_phase.fail()
+        raise
+    else:
+        validation_phase.succeed()
     global _LAST_RUN_SAVE_MODEL_TO_CACHE, _LAST_RUN_MODEL, _LAST_RUN_DOWNLOADED_MODEL
     _LAST_RUN_SAVE_MODEL_TO_CACHE = bool(params.save_model_to_cache)
     _LAST_RUN_MODEL = str(params.model or "")
@@ -1958,14 +1977,22 @@ def main() -> int:
 
     run_partial = False
 
-    run_input_path = _resolve_run_input_path(params)
-    if run_input_path:
-        begin_run_workspace(params.method, run_input_path, params)
+    init_phase = open_phase("Initialization", "configuration loaded")
+    try:
+        run_input_path = _resolve_run_input_path(params)
+        if run_input_path:
+            begin_run_workspace(params.method, run_input_path, params)
+    except Exception:
+        init_phase.fail()
+        raise
+    else:
+        init_phase.succeed()
 
     # Simple runtime suggestion: detect system and provide a recommended model run config.
     hf_token_sanitized = get_hf_token(params.hf_token)
     model_path = None
     repo_id = None
+    model_phase = open_phase("Model availability", str(params.model or "model"))
     try:
         # Ensure GGUF/model file is cached first (required). We only need the
         # model file for initialization; do not probe system resources or
@@ -1984,8 +2011,22 @@ def main() -> int:
             else:
                 diag(f"Downloading required model files for: {filename!r} from: repo={repo_id!r}")
                 try:
+                    from coreenrich.model_download import format_transfer
+
+                    def _download_progress(done: int, total: int | None) -> None:
+                        progress_tick(
+                            format_transfer(done, total),
+                            completed=done if total else None,
+                            total=total,
+                        )
+
                     model_path = ensure_model_available(
-                        repo_id, filename, token=hf_token_sanitized, cache_dir=_model_cache_dir()
+                        repo_id,
+                        filename,
+                        token=hf_token_sanitized,
+                        cache_dir=_model_cache_dir(),
+                        on_event=lambda _event, line: diag(line),
+                        on_progress=_download_progress,
                     )
                     _LAST_RUN_DOWNLOADED_MODEL = True
                     diag(f"GGUF downloaded: {model_path}")
@@ -1995,16 +2036,22 @@ def main() -> int:
                         f"Failed to download required model {filename} from {repo_id}: {_e}"
                     ) from _e
     except WorkflowError:
+        model_phase.fail()
         raise
     except Exception as _e:
+        model_phase.fail()
         diag(f"Model download/prepare failed: {_e}")
+        diag(traceback.format_exc())
         raise ModelSetupError(f"Model download/prepare failed: {_e}") from _e
+    else:
+        model_phase.succeed()
 
     # Single early client initialization for the selected model/mode (fail-fast).
     is_llamacpp = False
     exact_model = params.model
     # Initialize the client; fit params are loaded from the unified cache
     # when present, otherwise they are computed once, persisted, and used.
+    init_model_phase = open_phase("Model initialization", str(params.model or ""))
     try:
         client, is_llamacpp, exact_model = initialize_client(
             params.model,
@@ -2015,11 +2062,16 @@ def main() -> int:
             model_compute=getattr(params, "model_compute", None),
         )
     except WorkflowError:
+        init_model_phase.fail()
         raise
     except Exception as exc:
+        init_model_phase.fail()
+        diag(traceback.format_exc())
         raise ModelSetupError(
             f"Could not initialize model {params.model!r}: {exc}"
         ) from exc
+    else:
+        init_model_phase.succeed()
     model_identity = _build_model_identity(
         params,
         is_llamacpp=is_llamacpp,
@@ -2103,226 +2155,246 @@ def main() -> int:
 
         # Process each gene set (row) and write a separate report.
         report_records: list[dict] = []
-        for current_cluster_id, current_cluster_data in lea_results.items():
-            cluster_key = str(current_cluster_id)
-            analysis_dict = {}
-
-            if current_cluster_data["gene_count"] == 0:
-                diag(f"Skipping analysis for {cluster_key} as it has no genes.")
-                analysis_dict[cluster_key] = handle_empty_cluster(
-                    cluster_key, is_annotation=True
+        annotate_items = list(lea_results.items())
+        annotation_phase = open_phase(
+            "Cluster annotation", f"{len(annotate_items)} gene sets"
+        )
+        try:
+            for annotate_index, (current_cluster_id, current_cluster_data) in enumerate(
+                annotate_items, start=1
+            ):
+                progress_tick(
+                    str(current_cluster_id),
+                    completed=annotate_index,
+                    total=len(annotate_items),
                 )
-            else:
-                # Step 1: Perform subclustering
-                diag(f"Performing subclustering for {cluster_key}...")
-                # Build a safe filename prefix that matches the annotation output naming
-                safe_set_name = _safe_filename(cluster_key)
-                subcluster_prefix = f"{safe_set_name}.annotate"
-                subclusters = subcluster_genes(
-                    cluster_id=cluster_key,
-                    core_genes=current_cluster_data["core_genes"],
-                    humannet_graph=humannet_graph,
-                    max_subclusters=getattr(params, "cluster_max", 3),
-                    allow_semantic_fallback=(params.geneinfo == "full"),
-                    seed=getattr(params, "seed", 42),
-                    subcluster_graph_dir=output_dir,
-                    subcluster_graph_prefix=subcluster_prefix,
-                )
+                cluster_key = str(current_cluster_id)
+                analysis_dict = {}
 
-                # Step 2: Process each subcluster
-                # Step 2: Precompute prompts for each subcluster so we can determine
-                # whether a temporary n_ctx adjustment is necessary to avoid OOMs.
-                subcluster_analyses = {}
-                prompts_map = {}
-                for subcluster_id, subcluster_data in subclusters.items():
-                    prompts_map[subcluster_id] = generate_cluster_annotation_prompt(
-                        gene_sets=current_cluster_data["gene_sets"],
-                        gene_count=subcluster_data["gene_count"],
-                        core_genes=subcluster_data["genes"],
-                        direction=0,
+                if current_cluster_data["gene_count"] == 0:
+                    diag(f"Skipping analysis for {cluster_key} as it has no genes.")
+                    analysis_dict[cluster_key] = handle_empty_cluster(
+                        cluster_key, is_annotation=True
                     )
-
-                # If using a local llama.cpp client, attempt a temporary recreation
-                # based on the precomputed subcluster prompts. Changes are not
-                # persisted to the fit cache; they are per-run safeguards only.
-                if is_llamacpp:
-                    _ensure_temporary_nctx_for_prompts(client, repo_id, prompts_map)
-
-                # Process each subcluster using the precomputed prompts
-                for subcluster_id, subcluster_data in subclusters.items():
-                    transcript(
-                        f"Analyzing subcluster {subcluster_id} ({subcluster_data['gene_count']} genes)..."
-                    )
-
-                    subcluster_prompt_obj = prompts_map.get(subcluster_id)
-                    subcluster_prompt_text, subcluster_prompt_meta = _prompt_to_text_and_meta(subcluster_prompt_obj)
-
-                    processed_content, _ = _query_and_process(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        annotation_subcluster_system_prompt,
-                        subcluster_prompt_text,
-                        params.seed,
-                        params.temp,
-                    )
-
-                    # Store subcluster analysis; preserve prompt string and include token metadata when available
-                    entry = {
-                        "prompt": subcluster_prompt_text,
-                        "reasoning": processed_content["reasoning"],
-                        "response": processed_content["response"],
-                        "gene_count": subcluster_data["gene_count"],
-                    }
-                    _copy_response_metadata(entry, processed_content)
-                    if subcluster_prompt_meta:
-                        try:
-                            entry["prompt_tokens"] = int(subcluster_prompt_meta.get("tokens") or 0)
-                            entry["system_prompt"] = subcluster_prompt_meta.get("system_prompt")
-                            entry["system_tokens"] = int(subcluster_prompt_meta.get("system_tokens") or 0)
-                            entry["total_tokens"] = int(subcluster_prompt_meta.get("total_tokens") or 0)
-                        except Exception:
-                            pass
-                    subcluster_analyses[subcluster_id] = entry
-
-                    transcript(f"Analysis for {subcluster_id}:")
-                    transcript(subcluster_analyses[subcluster_id]["response"])
-                    if subcluster_analyses[subcluster_id]["reasoning"]:
-                        transcript(
-                            f"Reasoning for {subcluster_id}:\n{subcluster_analyses[subcluster_id]['reasoning']}"
-                        )
-
-                # Step 3: Store cluster-level data with subcluster analyses
-                analysis_dict[cluster_key] = {
-                    "prompt": f"Cluster analyzed via {len(subclusters)} subclusters",
-                    "subcluster_analyses": subcluster_analyses,
-                    "reasoning": "",
-                    "response": "",
-                }
-
-                diag(f"Completed subcluster analysis for {cluster_key}")
-
-            # Generate individual cluster summary (integrating subcluster analyses)
-            for cluster_key_inner, data in analysis_dict.items():
-                if (
-                    data.get("response")
-                    == "Analysis skipped: This cluster contained no shared genes."
-                ):
-                    diag(
-                        f"Using predefined summary for empty cluster {cluster_key_inner}."
-                    )
-                    continue
-
-                if data.get("subcluster_analyses"):
-                    diag(
-                        f"Generating integrated summary for {cluster_key_inner} from {len(data['subcluster_analyses'])} subclusters..."
-                    )
-                    summary_prompt_obj = (
-                        generate_individual_cluster_summary_annotation_prompt(
-                            cluster_key_inner, data
-                        )
-                    )
-                    summary_prompt_text, summary_prompt_meta = _prompt_to_text_and_meta(summary_prompt_obj)
-                    processed_summary, _ = _query_and_process(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        annotation_integration_system_prompt,
-                        summary_prompt_text,
-                        params.seed,
-                        params.temp,
-                    )
-                    processed_summary_full_response = processed_summary["response"].strip()
-                    analysis_dict[cluster_key_inner]["summary_reasoning"] = (
-                        processed_summary["reasoning"]
-                    )
-
-                    # Store the full prompt and response for HTML generation (keep prompt string and token meta)
-                    analysis_dict[cluster_key_inner]["integration_prompt"] = summary_prompt_text
-                    analysis_dict[cluster_key_inner]["integration_response"] = processed_summary_full_response
-                    _copy_response_metadata(
-                        analysis_dict[cluster_key_inner],
-                        processed_summary,
-                        prefix="integration_",
-                    )
-                    if summary_prompt_meta:
-                        try:
-                            analysis_dict[cluster_key_inner]["integration_prompt_tokens"] = int(summary_prompt_meta.get("tokens") or 0)
-                            analysis_dict[cluster_key_inner]["integration_system_prompt"] = summary_prompt_meta.get("system_prompt")
-                            analysis_dict[cluster_key_inner]["integration_system_tokens"] = int(summary_prompt_meta.get("system_tokens") or 0)
-                            analysis_dict[cluster_key_inner]["integration_total_tokens"] = int(summary_prompt_meta.get("total_tokens") or 0)
-                        except Exception:
-                            pass
-
-                    # Parse summary and proposed name
-                    actual_summary_text, proposed_name_text = extract_proposed_name(
-                        processed_summary_full_response
-                    )
-                    actual_summary_text = extract_summary_from_response(
-                        actual_summary_text, cluster_key_inner
-                    )
-
-                    analysis_dict[cluster_key_inner]["summary"] = actual_summary_text
-                    if proposed_name_text:
-                        analysis_dict[cluster_key_inner][
-                            "proposed_name"
-                        ] = proposed_name_text
-
-                    transcript(
-                        f"Generated Summary for {cluster_key_inner}: {analysis_dict[cluster_key_inner]['summary']}"
-                    )
-                    if proposed_name_text:
-                        transcript(
-                            f"Proposed Name for {cluster_key_inner}: {proposed_name_text}"
-                        )
                 else:
-                    analysis_dict[cluster_key_inner][
-                        "summary"
-                    ] = "No subcluster analyses to summarize."
-                    analysis_dict[cluster_key_inner]["summary_reasoning"] = ""
+                    # Step 1: Perform subclustering
+                    diag(f"Performing subclustering for {cluster_key}...")
+                    # Build a safe filename prefix that matches the annotation output naming
+                    safe_set_name = _safe_filename(cluster_key)
+                    subcluster_prefix = f"{safe_set_name}.annotate"
+                    subclusters = subcluster_genes(
+                        cluster_id=cluster_key,
+                        core_genes=current_cluster_data["core_genes"],
+                        humannet_graph=humannet_graph,
+                        max_subclusters=getattr(params, "cluster_max", 3),
+                        allow_semantic_fallback=(params.geneinfo == "full"),
+                        seed=getattr(params, "seed", 42),
+                        subcluster_graph_dir=output_dir,
+                        subcluster_graph_prefix=subcluster_prefix,
+                    )
 
-            # Create a combined_results dictionary for this set only
-            single_summary = analysis_dict[cluster_key].get(
-                "summary", "Single gene set annotation."
-            )
-            combined_results = {
-                "themes_reasoning": "",
-                "themes": single_summary,
-                "analysis": analysis_dict,
-                "pos_phen": params.pos_phen,
-                "neg_phen": params.neg_phen,
-            }
-            safe_set_name = _safe_filename(cluster_key)
-            outfile = f"{safe_set_name}.annotate"
-            report_status = save_analysis_results(
-                output_dir, outfile, combined_results, params
-            )
-            if report_status == "partial":
-                run_partial = True
-            report_records.append(
-                {
-                    "set_name": cluster_key,
-                    "html": f"{outfile}.html",
-                    "json": f"{outfile}.json",
-                    "status": report_status,
+                    # Step 2: Process each subcluster
+                    # Step 2: Precompute prompts for each subcluster so we can determine
+                    # whether a temporary n_ctx adjustment is necessary to avoid OOMs.
+                    subcluster_analyses = {}
+                    prompts_map = {}
+                    for subcluster_id, subcluster_data in subclusters.items():
+                        prompts_map[subcluster_id] = generate_cluster_annotation_prompt(
+                            gene_sets=current_cluster_data["gene_sets"],
+                            gene_count=subcluster_data["gene_count"],
+                            core_genes=subcluster_data["genes"],
+                            direction=0,
+                        )
+
+                    # If using a local llama.cpp client, attempt a temporary recreation
+                    # based on the precomputed subcluster prompts. Changes are not
+                    # persisted to the fit cache; they are per-run safeguards only.
+                    if is_llamacpp:
+                        _ensure_temporary_nctx_for_prompts(client, repo_id, prompts_map)
+
+                    # Process each subcluster using the precomputed prompts
+                    for subcluster_id, subcluster_data in subclusters.items():
+                        transcript(
+                            f"Analyzing subcluster {subcluster_id} ({subcluster_data['gene_count']} genes)..."
+                        )
+
+                        subcluster_prompt_obj = prompts_map.get(subcluster_id)
+                        subcluster_prompt_text, subcluster_prompt_meta = _prompt_to_text_and_meta(subcluster_prompt_obj)
+
+                        processed_content, _ = _query_and_process(
+                            client,
+                            params.model,
+                            is_llamacpp,
+                            exact_model,
+                            annotation_subcluster_system_prompt,
+                            subcluster_prompt_text,
+                            params.seed,
+                            params.temp,
+                        )
+
+                        # Store subcluster analysis; preserve prompt string and include token metadata when available
+                        entry = {
+                            "prompt": subcluster_prompt_text,
+                            "reasoning": processed_content["reasoning"],
+                            "response": processed_content["response"],
+                            "gene_count": subcluster_data["gene_count"],
+                        }
+                        _copy_response_metadata(entry, processed_content)
+                        if subcluster_prompt_meta:
+                            try:
+                                entry["prompt_tokens"] = int(subcluster_prompt_meta.get("tokens") or 0)
+                                entry["system_prompt"] = subcluster_prompt_meta.get("system_prompt")
+                                entry["system_tokens"] = int(subcluster_prompt_meta.get("system_tokens") or 0)
+                                entry["total_tokens"] = int(subcluster_prompt_meta.get("total_tokens") or 0)
+                            except Exception:
+                                pass
+                        subcluster_analyses[subcluster_id] = entry
+
+                        transcript(f"Analysis for {subcluster_id}:")
+                        transcript(subcluster_analyses[subcluster_id]["response"])
+                        if subcluster_analyses[subcluster_id]["reasoning"]:
+                            transcript(
+                                f"Reasoning for {subcluster_id}:\n{subcluster_analyses[subcluster_id]['reasoning']}"
+                            )
+
+                    # Step 3: Store cluster-level data with subcluster analyses
+                    analysis_dict[cluster_key] = {
+                        "prompt": f"Cluster analyzed via {len(subclusters)} subclusters",
+                        "subcluster_analyses": subcluster_analyses,
+                        "reasoning": "",
+                        "response": "",
+                    }
+
+                    diag(f"Completed subcluster analysis for {cluster_key}")
+
+                # Generate individual cluster summary (integrating subcluster analyses)
+                for cluster_key_inner, data in analysis_dict.items():
+                    if (
+                        data.get("response")
+                        == "Analysis skipped: This cluster contained no shared genes."
+                    ):
+                        diag(
+                            f"Using predefined summary for empty cluster {cluster_key_inner}."
+                        )
+                        continue
+
+                    if data.get("summary"):
+                        continue
+
+                    if data.get("subcluster_analyses"):
+                        diag(
+                            f"Generating integrated summary for {cluster_key_inner} from {len(data['subcluster_analyses'])} subclusters..."
+                        )
+                        summary_prompt_obj = (
+                            generate_individual_cluster_summary_annotation_prompt(
+                                cluster_key_inner, data
+                            )
+                        )
+                        summary_prompt_text, summary_prompt_meta = _prompt_to_text_and_meta(summary_prompt_obj)
+                        processed_summary, _ = _query_and_process(
+                            client,
+                            params.model,
+                            is_llamacpp,
+                            exact_model,
+                            annotation_integration_system_prompt,
+                            summary_prompt_text,
+                            params.seed,
+                            params.temp,
+                        )
+                        processed_summary_full_response = processed_summary["response"].strip()
+                        analysis_dict[cluster_key_inner]["summary_reasoning"] = (
+                            processed_summary["reasoning"]
+                        )
+
+                        # Store the full prompt and response for HTML generation (keep prompt string and token meta)
+                        analysis_dict[cluster_key_inner]["integration_prompt"] = summary_prompt_text
+                        analysis_dict[cluster_key_inner]["integration_response"] = processed_summary_full_response
+                        _copy_response_metadata(
+                            analysis_dict[cluster_key_inner],
+                            processed_summary,
+                            prefix="integration_",
+                        )
+                        if summary_prompt_meta:
+                            try:
+                                analysis_dict[cluster_key_inner]["integration_prompt_tokens"] = int(summary_prompt_meta.get("tokens") or 0)
+                                analysis_dict[cluster_key_inner]["integration_system_prompt"] = summary_prompt_meta.get("system_prompt")
+                                analysis_dict[cluster_key_inner]["integration_system_tokens"] = int(summary_prompt_meta.get("system_tokens") or 0)
+                                analysis_dict[cluster_key_inner]["integration_total_tokens"] = int(summary_prompt_meta.get("total_tokens") or 0)
+                            except Exception:
+                                pass
+
+                        # Parse summary and proposed name
+                        actual_summary_text, proposed_name_text = extract_proposed_name(
+                            processed_summary_full_response
+                        )
+                        actual_summary_text = extract_summary_from_response(
+                            actual_summary_text, cluster_key_inner
+                        )
+
+                        analysis_dict[cluster_key_inner]["summary"] = actual_summary_text
+                        if proposed_name_text:
+                            analysis_dict[cluster_key_inner][
+                                "proposed_name"
+                            ] = proposed_name_text
+
+                        transcript(
+                            f"Generated Summary for {cluster_key_inner}: {analysis_dict[cluster_key_inner]['summary']}"
+                        )
+                        if proposed_name_text:
+                            transcript(
+                                f"Proposed Name for {cluster_key_inner}: {proposed_name_text}"
+                            )
+                    else:
+                        analysis_dict[cluster_key_inner][
+                            "summary"
+                        ] = "No subcluster analyses to summarize."
+                        analysis_dict[cluster_key_inner]["summary_reasoning"] = ""
+
+                # Create a combined_results dictionary for this set only
+                single_summary = analysis_dict[cluster_key].get(
+                    "summary", "Single gene set annotation."
+                )
+                combined_results = {
+                    "themes_reasoning": "",
+                    "themes": single_summary,
+                    "analysis": analysis_dict,
+                    "pos_phen": params.pos_phen,
+                    "neg_phen": params.neg_phen,
                 }
-            )
-            atomic_write_json(
-                Path(output_dir) / "annotate-reports.json",
-                {
-                    "schema_version": 1,
-                    "run_status": (
-                        "partial"
-                        if run_partial or len(report_records) < len(lea_results)
-                        else "complete"
-                    ),
-                    "expected_reports": len(lea_results),
-                    "reports": report_records,
-                },
-            )
-            diag(f"Saved annotation report for {cluster_key} -> {outfile}.json / .html")
+                safe_set_name = _safe_filename(cluster_key)
+                outfile = f"{safe_set_name}.annotate"
+                report_status = save_analysis_results(
+                    output_dir, outfile, combined_results, params
+                )
+                if report_status == "partial":
+                    run_partial = True
+                report_records.append(
+                    {
+                        "set_name": cluster_key,
+                        "html": f"{outfile}.html",
+                        "json": f"{outfile}.json",
+                        "status": report_status,
+                    }
+                )
+                atomic_write_json(
+                    Path(output_dir) / "annotate-reports.json",
+                    {
+                        "schema_version": 1,
+                        "run_status": (
+                            "partial"
+                            if run_partial or len(report_records) < len(lea_results)
+                            else "complete"
+                        ),
+                        "expected_reports": len(lea_results),
+                        "reports": report_records,
+                    },
+                )
+                diag(f"Saved annotation report for {cluster_key} -> {outfile}.json / .html")
+        except Exception:
+            annotation_phase.fail()
+            raise
+        else:
+            annotation_phase.succeed()
 
         end_time = time.time()
         duration_seconds = end_time - start_time
@@ -2362,82 +2434,115 @@ def main() -> int:
         start_time = time.time()
 
         # Process each cluster
-        for idx, (current_cluster_id, current_cluster_data) in enumerate(
-            lea_results.items()
-        ):
-            cluster_key = str(current_cluster_id)
-
-            if current_cluster_data["gene_count"] == 0:
-                diag(f"Skipping analysis for {cluster_key} as it has no genes.")
-                analysis_dict[cluster_key] = handle_empty_cluster(cluster_key)
-                continue
-
-            # Generate analysis response
-            analysis_dict[cluster_key] = generate_cluster_analysis(
-                client,
-                params.model,
-                is_llamacpp,
-                exact_model,
-                current_cluster_data,
-                prompts[idx],
-                params,
-            )
-
-            transcript(f"Analysis for {cluster_key}")
-            transcript(analysis_dict[cluster_key]["response"])
-            if analysis_dict[cluster_key]["reasoning"]:
-                transcript(
-                    f"Reasoning for {cluster_key}:\n{analysis_dict[cluster_key]['reasoning']}"
+        lea_items = list(lea_results.items())
+        annotation_phase = open_phase(
+            "Cluster annotation", f"{len(lea_items)} clusters"
+        )
+        try:
+            for idx, (current_cluster_id, current_cluster_data) in enumerate(lea_items):
+                cluster_key = str(current_cluster_id)
+                progress_tick(
+                    cluster_key,
+                    completed=idx + 1,
+                    total=len(lea_items),
                 )
 
-            # Perform self-assessment if enabled
-            if params.self_assess and current_cluster_data["gene_count"] > 0:
-                analysis_dict[cluster_key]["self_assessment"] = (
-                    generate_self_assessment(
+                if current_cluster_data["gene_count"] == 0:
+                    diag(f"Skipping analysis for {cluster_key} as it has no genes.")
+                    analysis_dict[cluster_key] = handle_empty_cluster(cluster_key)
+                    continue
+
+                # Generate analysis response
+                analysis_dict[cluster_key] = generate_cluster_analysis(
+                    client,
+                    params.model,
+                    is_llamacpp,
+                    exact_model,
+                    current_cluster_data,
+                    prompts[idx],
+                    params,
+                )
+
+                transcript(f"Analysis for {cluster_key}")
+                transcript(analysis_dict[cluster_key]["response"])
+                if analysis_dict[cluster_key]["reasoning"]:
+                    transcript(
+                        f"Reasoning for {cluster_key}:\n{analysis_dict[cluster_key]['reasoning']}"
+                    )
+
+                # Perform self-assessment if enabled
+                if params.self_assess and current_cluster_data["gene_count"] > 0:
+                    progress_tick(
+                        f"self-assessment {cluster_key}",
+                        completed=idx + 1,
+                        total=len(lea_items),
+                    )
+                    analysis_dict[cluster_key]["self_assessment"] = (
+                        generate_self_assessment(
+                            client,
+                            params.model,
+                            is_llamacpp,
+                            exact_model,
+                            cluster_key,
+                            current_cluster_data,
+                            analysis_dict[cluster_key]["response"],
+                            params,
+                        )
+                    )
+                    transcript(f"Self Assessment for {cluster_key}")
+                    transcript(analysis_dict[cluster_key]["self_assessment"]["response"])
+        except Exception:
+            annotation_phase.fail()
+            raise
+        else:
+            annotation_phase.succeed()
+
+        # Generate individual cluster summaries
+        summary_items = list(analysis_dict.items())
+        summary_phase = open_phase(
+            "LLM summarization", f"{len(summary_items)} clusters"
+        )
+        try:
+            for summary_index, (cluster_key, data) in enumerate(summary_items, start=1):
+                progress_tick(
+                    str(cluster_key),
+                    completed=summary_index,
+                    total=len(summary_items),
+                )
+                if (
+                    data.get("response")
+                    == "Analysis skipped: This cluster contained no shared genes."
+                ):
+                    diag(f"Using predefined summary for empty cluster {cluster_key}.")
+                    continue
+
+                if data.get("summary"):
+                    continue
+                if data.get("response"):
+                    summary_text, summary_reasoning = generate_cluster_summary(
                         client,
                         params.model,
                         is_llamacpp,
                         exact_model,
                         cluster_key,
-                        current_cluster_data,
-                        analysis_dict[cluster_key]["response"],
+                        data,
                         params,
                     )
-                )
-                transcript(f"Self Assessment for {cluster_key}")
-                transcript(analysis_dict[cluster_key]["self_assessment"]["response"])
-
-        # Generate individual cluster summaries
-        for cluster_key, data in analysis_dict.items():
-            if (
-                data.get("response")
-                == "Analysis skipped: This cluster contained no shared genes."
-            ):
-                diag(f"Using predefined summary for empty cluster {cluster_key}.")
-                continue
-
-            if data.get("summary"):
-                continue
-            if data.get("response"):
-                summary_text, summary_reasoning = generate_cluster_summary(
-                    client,
-                    params.model,
-                    is_llamacpp,
-                    exact_model,
-                    cluster_key,
-                    data,
-                    params,
-                )
-                analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
-                analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
-                    summary_text, cluster_key
-                )
-                transcript(
-                    f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
-                )
-            else:
-                analysis_dict[cluster_key]["summary"] = "No response to summarize."
-                analysis_dict[cluster_key]["summary_reasoning"] = ""
+                    analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
+                    analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
+                        summary_text, cluster_key
+                    )
+                    transcript(
+                        f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
+                    )
+                else:
+                    analysis_dict[cluster_key]["summary"] = "No response to summarize."
+                    analysis_dict[cluster_key]["summary_reasoning"] = ""
+        except Exception:
+            summary_phase.fail()
+            raise
+        else:
+            summary_phase.succeed()
 
         # Collate individual summaries into an overall themes prompt
         downregulated_summaries = {}
@@ -2451,17 +2556,24 @@ def main() -> int:
             else:
                 summaries[cluster_key] = data.get("summary", "No summary available.")
 
-        themes_result = generate_overall_themes(
-            client,
-            params.model,
-            is_llamacpp,
-            exact_model,
-            summaries,
-            downregulated_summaries,
-            params.pos_phen,
-            params.neg_phen,
-            params,
-        )
+        themes_phase = open_phase("High-level summary", "overall themes")
+        try:
+            themes_result = generate_overall_themes(
+                client,
+                params.model,
+                is_llamacpp,
+                exact_model,
+                summaries,
+                downregulated_summaries,
+                params.pos_phen,
+                params.neg_phen,
+                params,
+            )
+        except Exception:
+            themes_phase.fail()
+            raise
+        else:
+            themes_phase.succeed()
 
         # Create a combined_results dictionary
         combined_results = {
@@ -2478,9 +2590,16 @@ def main() -> int:
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lea' method took {duration_minutes:.2f} minutes.")
 
-        report_status = save_analysis_results(
-            output_dir, outfile, combined_results, params
-        )
+        output_phase = open_phase("Output generation", outfile)
+        try:
+            report_status = save_analysis_results(
+                output_dir, outfile, combined_results, params
+            )
+        except Exception:
+            output_phase.fail()
+            raise
+        else:
+            output_phase.succeed()
         if report_status == "partial":
             run_partial = True
 
@@ -2541,8 +2660,11 @@ def main() -> int:
 
         # Process upregulated clusters
         log_timestamp("Starting analysis for upregulated clusters.")
-        for cluster_id, prompt in prompts_upregulated:
+        lera_total = len(prompts_upregulated) + len(prompts_downregulated)
+        lera_phase = open_phase("Cluster annotation", f"{lera_total} clusters")
+        for lera_index, (cluster_id, prompt) in enumerate(prompts_upregulated, start=1):
             analysis_key = f"Upregulated_Cluster_{cluster_id}"
+            progress_tick(analysis_key, completed=lera_index, total=lera_total)
             current_lera_cluster_data = lera_pos_results.get(cluster_id)
 
             if not current_lera_cluster_data or not current_lera_cluster_data.get(
@@ -2570,6 +2692,11 @@ def main() -> int:
                     f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
                 )
             if params.self_assess and current_lera_cluster_data.get("core_genes"):
+                progress_tick(
+                    f"self-assessment {analysis_key}",
+                    completed=lera_index,
+                    total=lera_total,
+                )
                 analysis_dict[analysis_key]["self_assessment"] = (
                     generate_self_assessment(
                         client,
@@ -2587,8 +2714,11 @@ def main() -> int:
 
         # Process downregulated clusters
         log_timestamp("Starting analysis for downregulated clusters.")
-        for cluster_id, prompt in prompts_downregulated:
+        for lera_index, (cluster_id, prompt) in enumerate(
+            prompts_downregulated, start=len(prompts_upregulated) + 1
+        ):
             analysis_key = f"Downregulated_Cluster_{cluster_id}"
+            progress_tick(analysis_key, completed=lera_index, total=lera_total)
             current_lera_cluster_data = lera_neg_results.get(cluster_id)
 
             if not current_lera_cluster_data or not current_lera_cluster_data.get(
@@ -2616,6 +2746,11 @@ def main() -> int:
                     f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
                 )
             if params.self_assess and current_lera_cluster_data.get("core_genes"):
+                progress_tick(
+                    f"self-assessment {analysis_key}",
+                    completed=lera_index,
+                    total=lera_total,
+                )
                 analysis_dict[analysis_key]["self_assessment"] = (
                     generate_self_assessment(
                         client,
@@ -2631,53 +2766,79 @@ def main() -> int:
                 transcript(f"Self Assessment for {analysis_key}")
                 transcript(analysis_dict[analysis_key]["self_assessment"]["response"])
 
-        # Generate individual summaries for LERA clusters
-        for cluster_key, data in analysis_dict.items():
-            if (
-                data.get("response")
-                == "Analysis skipped: This cluster contained no shared genes."
-            ):
-                diag(f"Using predefined summary for empty LERA cluster {cluster_key}.")
-                continue
+        lera_phase.succeed()
 
-            if data.get("summary"):
-                continue
-            if data.get("response"):
-                summary_text, summary_reasoning = generate_cluster_summary(
-                    client,
-                    params.model,
-                    is_llamacpp,
-                    exact_model,
-                    cluster_key,
-                    data,
-                    params,
+        # Generate individual summaries for LERA clusters
+        summary_items = list(analysis_dict.items())
+        summary_phase = open_phase(
+            "LLM summarization", f"{len(summary_items)} clusters"
+        )
+        try:
+            for summary_index, (cluster_key, data) in enumerate(summary_items, start=1):
+                progress_tick(
+                    str(cluster_key),
+                    completed=summary_index,
+                    total=len(summary_items),
                 )
-                analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
-                analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
-                    summary_text, cluster_key
-                )
-                transcript(
-                    f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
-                )
-            else:
-                analysis_dict[cluster_key]["summary"] = "No response to summarize."
-                analysis_dict[cluster_key]["summary_reasoning"] = ""
+                if (
+                    data.get("response")
+                    == "Analysis skipped: This cluster contained no shared genes."
+                ):
+                    diag(
+                        f"Using predefined summary for empty LERA cluster {cluster_key}."
+                    )
+                    continue
+
+                if data.get("summary"):
+                    continue
+                if data.get("response"):
+                    summary_text, summary_reasoning = generate_cluster_summary(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        cluster_key,
+                        data,
+                        params,
+                    )
+                    analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
+                    analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
+                        summary_text, cluster_key
+                    )
+                    transcript(
+                        f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
+                    )
+                else:
+                    analysis_dict[cluster_key]["summary"] = "No response to summarize."
+                    analysis_dict[cluster_key]["summary_reasoning"] = ""
+        except Exception:
+            summary_phase.fail()
+            raise
+        else:
+            summary_phase.succeed()
 
         # Generate overall themes, preserving residual direction
         theme_request = prepare_lera_theme_request(analysis_dict, params)
         upregulated_summaries = theme_request["upregulated"]
         downregulated_summaries = theme_request["downregulated"]
-        themes_result = generate_overall_themes(
-            client,
-            params.model,
-            is_llamacpp,
-            exact_model,
-            upregulated_summaries,
-            downregulated_summaries,
-            theme_request["pos_phen"],
-            theme_request["neg_phen"],
-            params,
-        )
+        lera_themes = open_phase("High-level summary", "overall themes")
+        try:
+            themes_result = generate_overall_themes(
+                client,
+                params.model,
+                is_llamacpp,
+                exact_model,
+                upregulated_summaries,
+                downregulated_summaries,
+                theme_request["pos_phen"],
+                theme_request["neg_phen"],
+                params,
+            )
+        except Exception:
+            lera_themes.fail()
+            raise
+        else:
+            lera_themes.succeed()
 
         # Structure for LERA JSON output
         lera_combined_results = {
@@ -2694,9 +2855,16 @@ def main() -> int:
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lera' method took {duration_minutes:.2f} minutes.")
 
-        report_status = save_analysis_results(
-            output_dir, outfile, lera_combined_results, params
-        )
+        lera_output = open_phase("Output generation", outfile)
+        try:
+            report_status = save_analysis_results(
+                output_dir, outfile, lera_combined_results, params
+            )
+        except Exception:
+            lera_output.fail()
+            raise
+        else:
+            lera_output.succeed()
         if report_status == "partial":
             run_partial = True
 
@@ -2739,15 +2907,24 @@ def run_with_cleanup() -> None:
         wrapped = ResourceWorkflowError(str(exc))
         diag(traceback.format_exc())
         diag(workflow_error_marker(wrapped))
+        from coreenrich.run_progress import fail_open_phases
+
+        fail_open_phases()
         raise SystemExit(wrapped.exit_code) from exc
     except WorkflowError as exc:
         diag(traceback.format_exc())
         diag(workflow_error_marker(exc))
+        from coreenrich.run_progress import fail_open_phases
+
+        fail_open_phases()
         raise SystemExit(exc.exit_code) from exc
     except Exception as exc:
         wrapped = WorkflowError(f"Unexpected worker failure: {exc}")
         diag(workflow_error_marker(wrapped))
         diag(traceback.format_exc())
+        from coreenrich.run_progress import fail_open_phases
+
+        fail_open_phases()
         raise SystemExit(wrapped.exit_code) from exc
     finally:
         clear_run_budget()

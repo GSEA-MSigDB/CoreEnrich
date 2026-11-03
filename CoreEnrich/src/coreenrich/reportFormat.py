@@ -14,7 +14,6 @@ from markupsafe import Markup
 from coreenrich.html_safety import sanitize_markdown_html
 
 # Pre-compiled regex patterns for performance
-_BOXED_PATTERN = re.compile(r"\\boxed{(.*?)}", flags=re.DOTALL)
 _LIST_PATTERN = re.compile(r"(\d+\.\s+[^\n]+)\n\n(?=\d+\.\s+)")
 
 # HTML template for report generation
@@ -206,6 +205,15 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
                 {% endif %}
             </p>
             {% endif %}
+            {% if data.provenance.network %}
+            <h4>Gene network</h4>
+            <p>
+                {{ data.provenance.network.service }}: {{ data.provenance.network.status }}
+                {% if data.provenance.network.reason %}
+                — {{ data.provenance.network.reason }}
+                {% endif %}
+            </p>
+            {% endif %}
             {% if data.provenance.finish_reasons %}
             <h4>Model completion reasons</h4>
             <p>{{ data.provenance.finish_reasons | join(", ") }}</p>
@@ -285,19 +293,51 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 _JINJA_ENV = None
 
 
+def _balanced_boxed_spans(text: str) -> list[tuple[int, int, str]]:
+    """Return ``\\boxed{...}`` spans, including braces nested inside the box."""
+    needle = r"\boxed{"
+    spans: list[tuple[int, int, str]] = []
+    start = 0
+    while True:
+        idx = text.find(needle, start)
+        if idx < 0:
+            break
+        brace = idx + len(needle) - 1
+        depth = 0
+        end = None
+        for pos in range(brace, len(text)):
+            char = text[pos]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        if end is None:
+            break
+        spans.append((idx, end + 1, text[brace + 1 : end]))
+        start = end + 1
+    return spans
+
+
 def format_text(text):
     """Formats Markdown and handles the special \\boxed{} case."""
     if not text:
         return ""
 
+    text = str(text)
     boxed_parts: list[str] = []
-
-    def _stash_boxed(match: re.Match) -> str:
-        boxed_parts.append(html_lib.escape(match.group(1)))
-        return f"@@COREBOXED{len(boxed_parts) - 1}@@"
-
-    text = _BOXED_PATTERN.sub(_stash_boxed, str(text))
-    text = _LIST_PATTERN.sub(r"\1<br>\n", text)
+    pieces: list[str] = []
+    cursor = 0
+    for start, end, inner in _balanced_boxed_spans(text):
+        pieces.append(text[cursor:start])
+        boxed_parts.append(html_lib.escape(inner))
+        pieces.append(f"@@COREBOXED{len(boxed_parts) - 1}@@")
+        cursor = end
+    pieces.append(text[cursor:])
+    text = "".join(pieces)
+    text = _LIST_PATTERN.sub(r"\1\n", text)
 
     html_output = markdown2.markdown(
         text,

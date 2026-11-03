@@ -45,11 +45,22 @@ def _contains_unsafe_control(value: str) -> bool:
 
 
 def find_results_edb_in_dir(directory: str) -> str | None:
-    """Return the absolute path to ``results.edb`` under ``directory``, if any."""
-    for root, _, files in os.walk(directory):
-        if "results.edb" in files:
-            return os.path.join(root, "results.edb")
-    return None
+    """Return the absolute path to the only ``results.edb`` under ``directory``."""
+    edb_paths = sorted(
+        {
+            os.path.abspath(os.path.join(root, "results.edb"))
+            for root, _, files in os.walk(directory)
+            if "results.edb" in files
+        }
+    )
+    if not edb_paths:
+        return None
+    if len(edb_paths) > 1:
+        raise GseaPairingError(
+            "Multiple results.edb files found; refusing to choose one:\n"
+            + "\n".join(edb_paths)
+        )
+    return edb_paths[0]
 
 
 def find_edb_and_rnk(directory: str) -> tuple[str | None, str | None]:
@@ -157,6 +168,7 @@ def parse_gmt_file(path: str) -> list[tuple[str, str, list[str]]]:
             members: list[str] = []
             seen_members: set[str] = set()
             for gene in parts[2:]:
+                gene = gene.strip()
                 if _contains_unsafe_control(gene):
                     raise GmtParseError(
                         f"GMT line {lineno} contains an unsafe control character "
@@ -199,8 +211,22 @@ def find_results_edb_zip_member(zip_path: str) -> str | None:
         ]
     if not candidates:
         return None
-    candidates.sort(key=lambda n: (n.count("/"), len(n), n))
+    if len(candidates) > 1:
+        raise GseaPairingError(
+            "Multiple results.edb files found in the ZIP; refusing to choose one:\n"
+            + "\n".join(sorted(candidates))
+        )
     return candidates[0]
+
+
+def _geneset_label(value: object) -> str:
+    """Return the gene-set name after the last ``#`` collection prefix."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if "#" in text:
+        text = text.rsplit("#", 1)[1].strip()
+    return text
 
 
 def _dataframe_from_edb_root(root: ET.Element) -> pd.DataFrame:
@@ -233,7 +259,17 @@ def _dataframe_from_edb_root(root: ET.Element) -> pd.DataFrame:
         }
     )
 
-    gsea_results["GENESET"] = gsea_results["GENESET"].str.split("#").str[1]
+    labels = gsea_results["GENESET"].map(_geneset_label)
+    if labels.eq("").any():
+        raise GseaPairingError(
+            "results.edb contains a gene set with an empty name."
+        )
+    if labels.duplicated().any():
+        duplicate = labels[labels.duplicated()].iloc[0]
+        raise GseaPairingError(
+            f"results.edb contains duplicate gene-set identifier {duplicate!r}."
+        )
+    gsea_results["GENESET"] = labels
     gsea_results.set_index("GENESET", inplace=True)
     for field in ("NES", "NP", "FDR", "RANK_SCORE_AT_ES"):
         gsea_results[field] = pd.to_numeric(gsea_results[field], errors="coerce")
@@ -265,7 +301,13 @@ def parse_edb_stream(stream: BinaryIO) -> pd.DataFrame:
 def _parse_rnk_stream(stream: BinaryIO, *, source: str) -> pd.DataFrame:
     """Parse and validate a two-column ranked list without retaining extra data."""
     try:
-        ranked = pd.read_csv(stream, sep="\t", header=None)
+        ranked = pd.read_csv(
+            stream,
+            sep="\t",
+            header=None,
+            dtype=str,
+            keep_default_na=False,
+        )
     except pd.errors.EmptyDataError as exc:
         raise GseaPairingError(f"Ranked list is empty: {source}") from exc
     if ranked.empty:
@@ -294,6 +336,12 @@ def _parse_rnk_stream(stream: BinaryIO, *, source: str) -> pd.DataFrame:
         raise GseaPairingError(f"Ranked list contains a non-finite rank: {source}")
     ranked["Rank"] = numeric
     return ranked
+
+
+def read_ranked_list_file(path: str) -> pd.DataFrame:
+    """Read a two-column ranked list with gene identifiers kept as text."""
+    with open(path, "rb") as handle:
+        return _parse_rnk_stream(handle, source=path)
 
 
 def _validate_results_against_ranks(results: pd.DataFrame, rank_length: int) -> None:
@@ -520,13 +568,15 @@ def _top_percent_nes_mask(df: pd.DataFrame, top_pct: float) -> pd.Series:
 
     if len(pos_idx):
         k = max(1, int(math.ceil(len(pos_idx) * float(top_pct) / 100.0)))
-        keep = df.loc[pos_idx, "NES"].nlargest(k).index
-        mask.loc[keep] = True
+        scores = df.loc[pos_idx, "NES"]
+        cutoff = scores.nlargest(k).min()
+        mask.loc[scores.index[scores >= cutoff]] = True
 
     if len(neg_idx):
         k = max(1, int(math.ceil(len(neg_idx) * float(top_pct) / 100.0)))
-        keep = df.loc[neg_idx, "NES"].nsmallest(k).index
-        mask.loc[keep] = True
+        scores = df.loc[neg_idx, "NES"]
+        cutoff = scores.nsmallest(k).max()
+        mask.loc[scores.index[scores <= cutoff]] = True
 
     return mask
 

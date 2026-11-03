@@ -266,6 +266,12 @@ def _locked_runtime_packages(requirements_path: Path) -> dict[str, str]:
 
 
 def _coreenrich_version_for_requirements(requirements_path: Path) -> str:
+    """Return the CoreEnrich version bound into a runtime SBOM.
+
+    The project file next to the lock wins, so a source checkout and an
+    installed copy cannot disagree. Otherwise use the discovered
+    ``coreenrich`` distribution, which is the same inventory the SBOM writes.
+    """
     candidates = [
         Path(requirements_path).resolve().parent.parent / "pyproject.toml",
         Path(requirements_path).resolve().parent / "pyproject.toml",
@@ -274,7 +280,15 @@ def _coreenrich_version_for_requirements(requirements_path: Path) -> str:
         if candidate.is_file():
             with candidate.open("rb") as handle:
                 return str(tomllib.load(handle)["project"]["version"])
-    return importlib.metadata.version("coreenrich")
+    for dist in importlib.metadata.distributions():
+        name = _normalise_package_name(dist.metadata.get("Name") or "")
+        version = str(getattr(dist, "version", "") or "").strip()
+        if name == "coreenrich" and version:
+            return version
+    raise ValueError(
+        "Cannot determine the CoreEnrich version. Place pyproject.toml beside "
+        "the runtime lock, or install the coreenrich package."
+    )
 
 
 def _expected_runtime_versions(requirements_path: Path) -> dict[str, str]:

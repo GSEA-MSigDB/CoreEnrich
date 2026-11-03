@@ -1,4 +1,9 @@
-"""Central model catalog used by CLI/runtime, GUI, and packaging metadata."""
+"""Central model catalog used by CLI/runtime, GUI, and packaging metadata.
+
+Each local model ``revision`` is an immutable Hugging Face commit SHA. To
+update a model, replace that SHA after confirming ``filename`` still exists
+at the new commit. Do not pin branch names such as ``main``.
+"""
 
 from __future__ import annotations
 
@@ -6,47 +11,98 @@ import ast
 import json
 import re
 from typing import Any, Dict
+from urllib.parse import unquote, urlparse
+
 from coreenrich import lea_paths
+
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def parse_huggingface_model_reference(
+    text: str,
+) -> tuple[str, str | None, str | None]:
+    """Return ``(repo_id, filename, revision)`` from a repo id or Hub URL.
+
+    File URLs look like ``/owner/repo/resolve/<revision>/<file>``. The
+    revision segment is not part of the filename. Only a 40-character commit
+    SHA is returned; branch names such as ``main`` are dropped.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", None, None
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        host = parsed.netloc.lower()
+        if host.endswith("huggingface.co") or host.endswith("hf.co"):
+            parts = [part for part in parsed.path.split("/") if part]
+            if len(parts) >= 2:
+                repo_id = f"{parts[0]}/{parts[1]}"
+                marker = next(
+                    (name for name in ("resolve", "blob") if name in parts),
+                    None,
+                )
+                if marker is not None:
+                    tail = parts[parts.index(marker) + 1 :]
+                    if len(tail) >= 2:
+                        revision = unquote(tail[0]).strip().lower()
+                        filename = unquote("/".join(tail[1:]))
+                        stored = revision if _COMMIT_RE.fullmatch(revision) else None
+                        return repo_id, filename, stored
+                    return repo_id, None, None
+                if len(parts) > 2:
+                    return repo_id, unquote("/".join(parts[2:])), None
+                return repo_id, None, None
+    if "/" in raw and " " not in raw:
+        return raw, None, None
+    return raw, None, None
 
 DEFAULT_LLAMACPP_MODELS = {
     "gemma4-e2b": {
         "repo_id": "google/gemma-4-E2B-it-qat-q4_0-gguf",
         "filename": "gemma-4-E2B_q4_0-it.gguf",
+        "revision": "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
         "default_temperature": 0.01,
     },
     "gemma4-e4b": {
         "repo_id": "google/gemma-4-E4B-it-qat-q4_0-gguf",
         "filename": "gemma-4-E4B_q4_0-it.gguf",
+        "revision": "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
         "default_temperature": 0.01,
     },
     "gemma4-12b": {
         "repo_id": "google/gemma-4-12B-it-qat-q4_0-gguf",
         "filename": "gemma-4-12b-it-qat-q4_0.gguf",
+        "revision": "29d097773436b69ff9feafd636ab4cf873786537",
         "default_temperature": 0.01,
     },
     "gemma4-26b-a4b": {
         "repo_id": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
         "filename": "gemma-4-26B_q4_0-it.gguf",
+        "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
         "default_temperature": 0.01,
     },
     "gemma4-31b": {
         "repo_id": "google/gemma-4-31B-it-qat-q4_0-gguf",
         "filename": "gemma-4-31B_q4_0-it.gguf",
+        "revision": "59dde24573e7e61570dba08b18a2e1fe246955ed",
         "default_temperature": 0.01,
     },
     "phi4": {
         "repo_id": "lmstudio-community/Phi-4-mini-reasoning-GGUF",
         "filename": "Phi-4-mini-reasoning-Q8_0.gguf",
+        "revision": "70c2a48a2018ea49c7c4f8de77b2b073babf794d",
         "default_temperature": 0.01,
     },
     "glm-4.7-flash": {
         "repo_id": "unsloth/GLM-4.7-Flash-GGUF",
         "filename": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+        "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
         "default_temperature": 0.01,
     },
     "qwen3.6-27b": {
         "repo_id": "unsloth/Qwen3.6-27B-GGUF",
         "filename": "Qwen3.6-27B-UD-Q4_K_XL.gguf",
+        "revision": "82d411acf4a06cfb8d9b073a5211bf410bfc29bf",
         "default_temperature": 0.01,
         "chat_template_kwargs": {"preserve_thinking": True, "enable_thinking": True},
     },
@@ -117,6 +173,14 @@ def _normalize_model_entry(raw: dict) -> dict:
         "filename": filename,
         "default_temperature": default_temperature,
     }
+    revision = str(raw.get("revision") or "").strip().lower()
+    if revision:
+        if not _COMMIT_RE.fullmatch(revision):
+            raise ValueError(
+                "revision must be an immutable Hugging Face commit SHA, "
+                "not a branch name."
+            )
+        out["revision"] = revision
     m = str(raw.get("min_llama_cpp_python", "")).strip()
     if m:
         out["min_llama_cpp_python"] = m
@@ -136,15 +200,32 @@ def _normalize_model_entry(raw: dict) -> dict:
     return out
 
 
-def _load_model_path_map() -> Dict[str, dict[str, Any]]:
-    path = _model_path_map_path()
+def _read_json_object(path, *, strict: bool) -> dict:
+    """Load a JSON object. A strict read raises instead of looking empty."""
     if not path.exists():
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError):
+        if strict:
+            raise
         return {}
     if not isinstance(payload, dict):
+        if strict:
+            raise ValueError(f"{path.name} is not a JSON object.")
+        return {}
+    return payload
+
+
+def _load_model_path_map(*, strict: bool = False) -> Dict[str, dict[str, Any]]:
+    path = _model_path_map_path()
+    try:
+        payload = _read_json_object(path, strict=strict)
+    except (OSError, json.JSONDecodeError, ValueError):
+        if strict:
+            raise
+        return {}
+    if not payload:
         return {}
     out: Dict[str, dict[str, Any]] = {}
     for key, val in payload.items():
@@ -189,7 +270,7 @@ def save_downloaded_model_path(
     try:
         if not repo_id or not path:
             return False
-        mp = _load_model_path_map()
+        mp = _load_model_path_map(strict=True)
         record: dict[str, Any] = {"path": str(path)}
         for key, value in (
             ("filename", filename),
@@ -231,7 +312,7 @@ def remove_downloaded_model_path(repo_id: str) -> None:
     try:
         if not repo_id:
             return
-        mp = _load_model_path_map()
+        mp = _load_model_path_map(strict=True)
         if str(repo_id) not in mp:
             return
         del mp[str(repo_id)]
@@ -240,15 +321,13 @@ def remove_downloaded_model_path(repo_id: str) -> None:
         return
 
 
-def load_custom_llamacpp_models() -> Dict[str, dict]:
+def load_custom_llamacpp_models(*, strict: bool = False) -> Dict[str, dict]:
     path = _custom_models_path()
-    if not path.exists():
-        return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(payload, dict):
+        payload = _read_json_object(path, strict=strict)
+    except (OSError, json.JSONDecodeError, ValueError):
+        if strict:
+            raise
         return {}
     out: Dict[str, dict] = {}
     for key, cfg in payload.items():
@@ -263,9 +342,7 @@ def load_custom_llamacpp_models() -> Dict[str, dict]:
 
 def _save_custom_llamacpp_models(models: Dict[str, dict]) -> None:
     path = _custom_models_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(models, indent=2), encoding="utf-8")
+    lea_paths.atomic_write_json(path, models)
 
 
 def _build_catalogs() -> tuple[Dict[str, dict], Dict[str, str], list[str]]:
@@ -306,20 +383,21 @@ def register_custom_llamacpp_model(
     repo_id: str,
     filename: str,
     default_temperature: float = 0.01,
-    hf_token: str = "",
+    revision: str | None = None,
 ) -> str:
     # Register metadata for the Model Manager UI.
     # The runtime loader determines the actual effective context when the model is loaded
     # based on available memory and the model's GGUF metadata.
     canonical = _safe_model_key(canonical_name)
-    entry = _normalize_model_entry(
-        {
-            "repo_id": repo_id,
-            "filename": filename,
-            "default_temperature": default_temperature,
-        }
-    )
-    custom = load_custom_llamacpp_models()
+    raw_entry = {
+        "repo_id": repo_id,
+        "filename": filename,
+        "default_temperature": default_temperature,
+    }
+    if revision:
+        raw_entry["revision"] = revision
+    entry = _normalize_model_entry(raw_entry)
+    custom = load_custom_llamacpp_models(strict=True)
     custom[canonical] = entry
     _save_custom_llamacpp_models(custom)
     reload_model_catalog()
@@ -327,11 +405,42 @@ def register_custom_llamacpp_model(
 
 
 def unregister_custom_llamacpp_model(canonical_name: str) -> None:
-    custom = load_custom_llamacpp_models()
-    if canonical_name in custom:
-        del custom[canonical_name]
+    try:
+        key = _safe_model_key(canonical_name)
+    except ValueError:
+        return
+    custom = load_custom_llamacpp_models(strict=True)
+    if key in custom:
+        del custom[key]
         _save_custom_llamacpp_models(custom)
         reload_model_catalog()
+
+
+def pinned_revision_for_repo(
+    repo_id: str, filename: str | None = None
+) -> str | None:
+    """Return the catalog commit SHA for one repository file.
+
+    When ``filename`` is omitted, a pin is returned only when every matching
+    catalog row agrees. Two files in one repository do not share a pin.
+    """
+    if not repo_id:
+        return None
+    wanted = str(filename or "").strip().lower()
+    revisions: list[str] = []
+    for cfg in LLAMACPP_MODELS.values():
+        if str(cfg.get("repo_id") or "") != repo_id:
+            continue
+        cfg_filename = str(cfg.get("filename") or "").strip().lower()
+        if wanted and cfg_filename != wanted:
+            continue
+        revision = str(cfg.get("revision") or "").strip().lower()
+        if _COMMIT_RE.fullmatch(revision):
+            revisions.append(revision)
+    unique = list(dict.fromkeys(revisions))
+    if len(unique) == 1:
+        return unique[0]
+    return None
 
 
 def resolve_model_name(model: str) -> str:

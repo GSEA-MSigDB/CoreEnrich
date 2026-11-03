@@ -156,6 +156,9 @@ def transcript(
 
 
 def log_timestamp(step_description: str) -> None:
-    """Log a timestamped step description to the active run log and emit via `diag`."""
-    current_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    diag(f"{current_time} - {step_description}")
+    """Log a UTC timestamped step to the active run log and stderr.
+
+    Timestamps use ``YYYY-MM-DDTHH:MM:SSZ``.
+    """
+    current_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    diag(f"{current_time} {step_description}")

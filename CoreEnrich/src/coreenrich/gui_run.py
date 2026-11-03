@@ -24,7 +24,6 @@ RunOutcome = Literal["success", "partial", "failed", "missing_report"]
 
 OUTPUT_DIR_MARKER = " output directory: "
 STOP_TERMINATE_WAIT_MS = 8000
-STOP_KILL_WAIT_MS = 2000
 ANNOTATE_REPORT_MANIFEST = "annotate-reports.json"
 SELF_ASSESS_REPORT_BASENAME = "Self_Assessment"
 
@@ -49,7 +48,12 @@ class ActiveRun:
     control_token: str = field(default_factory=lambda: secrets.token_hex(32))
 
     def bind_output_dir(self, output_dir: str | Path) -> bool:
-        path = Path(output_dir).resolve()
+        from coreenrich.lea_paths import get_output_dir
+
+        path = Path(output_dir).expanduser().resolve()
+        root = get_output_dir(self.method).resolve()
+        if not _path_inside_folder(path, root):
+            return False
         if self.output_dir is not None and self.output_dir.resolve() != path:
             return False
         self.output_dir = path
@@ -143,6 +147,48 @@ def parse_output_directory_marker(
     return None
 
 
+# Qt progress bars store the range in a signed 32-bit int. Byte totals for
+# multi-gigabyte models do not fit. Counts below this stay exact.
+_QT_PROGRESS_LIMIT = 1_000_000_000
+
+
+def progress_bar_counts(completed: int, total: int) -> tuple[int, int, str]:
+    """Return ``(maximum, value, format)`` that fit in a Qt progress bar.
+
+    Small counts stay exact. Larger totals, such as a multi-gigabyte
+    download, are scaled to a percentage computed from those counts.
+    """
+    if total <= 0:
+        return 0, 0, ""
+    done = min(int(total), max(0, int(completed)))
+    whole = int(total)
+    if whole <= _QT_PROGRESS_LIMIT and done <= _QT_PROGRESS_LIMIT:
+        return whole, done, f"{done}/{whole}"
+    percent = min(100, max(0, int(100 * done / whole)))
+    return 100, percent, f"{percent}%"
+
+
+def parse_progress_marker(
+    text: str, *, expected_token: str | None = None
+) -> dict | None:
+    """Return the last structured progress event in a stderr chunk."""
+    result = None
+    for payload in _control_messages(text, expected_token):
+        if payload.get("type") != "progress":
+            continue
+        completed = payload.get("completed")
+        total = payload.get("total")
+        result = {
+            "phase": str(payload.get("phase") or "").strip(),
+            "operation": str(payload.get("operation") or "").strip(),
+            "status": str(payload.get("status") or "").strip(),
+            "completed": completed if isinstance(completed, int) else None,
+            "total": total if isinstance(total, int) and not isinstance(total, bool) else None,
+            "elapsed_s": payload.get("elapsed_s"),
+        }
+    return result
+
+
 def parse_workflow_error_marker(
     text: str, *, expected_token: str | None = None
 ) -> dict | None:
@@ -166,6 +212,19 @@ def parse_workflow_error_marker(
             "message": str(payload.get("message") or "").strip(),
         }
     return result
+
+
+def visible_worker_stderr(framed: str) -> str:
+    """Return complete stderr lines that are not control frames.
+
+    Callers keep a trailing partial line out of ``framed``. Filtering only
+    complete lines keeps a control token split across reads out of the log.
+    """
+    return "".join(
+        line
+        for line in str(framed or "").splitlines(keepends=True)
+        if "COREENRICH_CONTROL|" not in line
+    )
 
 
 def _path_inside_folder(path: Path, folder: Path) -> bool:
@@ -231,7 +290,11 @@ def find_reports_in_output_dir(method: str, output_dir: str | Path) -> list[Path
     patterns = METHOD_REPORT_PATTERNS.get((method or "").lower().strip(), [])
     candidates: set[Path] = set()
     for pattern in patterns:
-        candidates.update(path for path in folder.glob(pattern) if path.is_file())
+        candidates.update(
+            path
+            for path in folder.glob(pattern)
+            if path.is_file() and _path_inside_folder(path, folder)
+        )
 
     by_stem: dict[str, Path] = {}
     for candidate in sorted(candidates, key=lambda path: path.name.lower()):

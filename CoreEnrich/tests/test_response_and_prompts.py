@@ -197,3 +197,20 @@ def test_lera_themes_prompt_keeps_negative_in_downregulated_section():
     assert "neg biology" not in upregulated_section
     assert "pos biology" in upregulated_section
     assert "tumor" in upregulated_section
+
+
+def test_unclosed_think_tag_does_not_delete_the_answer():
+    parsed = process_model_response(
+        "TP53 regulates apoptosis.\n<think>TP53"
+    )
+    assert "TP53 regulates apoptosis." in parsed["response"]
+    assert parsed["reasoning"] == "TP53"
+
+
+def test_numbered_report_text_becomes_a_list():
+    html = str(format_text("1. alpha\n\n2. beta\n\n3. gamma"))
+    assert "<ol>" in html
+    assert "<li>alpha</li>" in html
+    assert "&lt;br&gt;" not in html
+    boxed = str(format_text(r"See \boxed{a {b} c}."))
+    assert "a {b} c" in boxed

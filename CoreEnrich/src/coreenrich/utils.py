@@ -284,68 +284,89 @@ def jaccard_clustering(
         return np.array([1, 1], dtype=int), 1
 
     # Step 3: Compute Jaccard distance matrix
+    from coreenrich.run_progress import open_phase, progress_tick
+
+    similarity_phase = open_phase("Similarity calculations", "pairwise Jaccard distances")
     try:
         jaccard_distances = pairwise_distances(
             leading_edge_array.astype(bool), metric="jaccard"
         )
     except Exception as e:
-        raise ValueError(f"Error computing Jaccard distances: {e}")
+        similarity_phase.fail()
+        raise ValueError(f"Error computing Jaccard distances: {e}") from e
+    else:
+        similarity_phase.succeed()
 
     # Step 4: Calculate silhouette scores for different cluster counts
     silhouette_scores = []
-    range_n_clusters = range(2, max_clusters + 1)
+    range_n_clusters = list(range(2, max_clusters + 1))
+    clustering_phase = open_phase(
+        "Clustering", f"agglomerative clustering, up to {max_clusters}"
+    )
 
-    for n_clusters in range_n_clusters:
-        clustering = AgglomerativeClustering(
-            metric="precomputed", linkage="average", n_clusters=n_clusters
+    try:
+        for cluster_index, n_clusters in enumerate(range_n_clusters, start=1):
+            progress_tick(
+                f"silhouette k={n_clusters}",
+                completed=cluster_index,
+                total=len(range_n_clusters),
+            )
+            clustering = AgglomerativeClustering(
+                metric="precomputed", linkage="average", n_clusters=n_clusters
+            )
+            labels = clustering.fit_predict(jaccard_distances)
+
+            # Silhouette score requires at least 2 clusters
+            if len(set(labels)) > 1:
+                score = silhouette_score(jaccard_distances, labels, metric="precomputed")
+                silhouette_scores.append(score)
+            else:
+                silhouette_scores.append(-1)
+
+        if not silhouette_scores or max(silhouette_scores) == -1:
+            clustering_phase.succeed()
+            return [0] * n_samples, 1
+
+        # Step 5: Refine optimal cluster selection
+        optimal_clusters = find_optimal_jaccard_clusters(
+            silhouette_scores, list(range_n_clusters)
         )
-        labels = clustering.fit_predict(jaccard_distances)
 
-        # Silhouette score requires at least 2 clusters
-        if len(set(labels)) > 1:
-            score = silhouette_score(jaccard_distances, labels, metric="precomputed")
-            silhouette_scores.append(score)
-        else:
-            silhouette_scores.append(-1)
+        # Step 6: Perform clustering with optimal clusters
+        clustering = AgglomerativeClustering(
+            metric="precomputed", linkage="average", n_clusters=optimal_clusters
+        )
+        cluster_labels = clustering.fit_predict(jaccard_distances)
 
-    if not silhouette_scores or max(silhouette_scores) == -1:
-        return [0] * n_samples, 1
+        # Adjust cluster labels to start at 1
+        cluster_labels = cluster_labels + 1
 
-    # Step 5: Refine optimal cluster selection
-    optimal_clusters = find_optimal_jaccard_clusters(
-        silhouette_scores, list(range_n_clusters)
-    )
+        # Step 7: Save the silhouette plot with updated filename including group_tag
+        plt.figure(figsize=(8, 6))
+        plt.plot(range_n_clusters, silhouette_scores, marker="o", linestyle="-")
+        plt.axvline(
+            x=optimal_clusters,
+            color="r",
+            linestyle="--",
+            label=f"Optimal Clusters: {optimal_clusters}",
+        )
+        plt.title("Silhouette Scores vs Number of Clusters")
+        plt.xlabel("Number of Clusters")
+        plt.ylabel("Silhouette Score")
+        plt.xticks(range_n_clusters)
+        plt.legend()
+        plt.grid(True)
 
-    # Step 6: Perform clustering with optimal clusters
-    clustering = AgglomerativeClustering(
-        metric="precomputed", linkage="average", n_clusters=optimal_clusters
-    )
-    cluster_labels = clustering.fit_predict(jaccard_distances)
-
-    # Adjust cluster labels to start at 1
-    cluster_labels = cluster_labels + 1
-
-    # Step 7: Save the silhouette plot with updated filename including group_tag
-    plt.figure(figsize=(8, 6))
-    plt.plot(range_n_clusters, silhouette_scores, marker="o", linestyle="-")
-    plt.axvline(
-        x=optimal_clusters,
-        color="r",
-        linestyle="--",
-        label=f"Optimal Clusters: {optimal_clusters}",
-    )
-    plt.title("Silhouette Scores vs Number of Clusters")
-    plt.xlabel("Number of Clusters")
-    plt.ylabel("Silhouette Score")
-    plt.xticks(range_n_clusters)
-    plt.legend()
-    plt.grid(True)
-
-    plot_dir = output_dir or _default_plot_dir()
-    os.makedirs(plot_dir, exist_ok=True)
-    plot_filename = f"{plot_dir}/silhouette_scores_{group_tag}_{n_samples}_sets.png"
-    plt.savefig(plot_filename)
-    plt.close()
+        plot_dir = output_dir or _default_plot_dir()
+        os.makedirs(plot_dir, exist_ok=True)
+        plot_filename = f"{plot_dir}/silhouette_scores_{group_tag}_{n_samples}_sets.png"
+        plt.savefig(plot_filename)
+        plt.close()
+    except Exception:
+        clustering_phase.fail()
+        raise
+    else:
+        clustering_phase.succeed()
 
     return cluster_labels, optimal_clusters
 
@@ -1070,37 +1091,52 @@ def kmeans_clustering_with_elbow(data, cluster_max=10, seed=42):
     max_k = max(1, min(int(cluster_max), n_samples, CLUSTER_MAX_HARD))
     X = data.to_numpy() if hasattr(data, "to_numpy") else np.asarray(data)
 
+    from coreenrich.run_progress import open_phase, progress_tick
+
     wcss = np.array([])
-    for n_clusters in range(1, max_k + 1):
-        check_run_budget()
-        kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=10)
-        kmeans.fit(X)
-        wcss = np.append(wcss, kmeans.inertia_)
+    clustering_phase = open_phase("Clustering", f"k-means elbow, up to {max_k}")
+    try:
+        for cluster_index, n_clusters in enumerate(range(1, max_k + 1), start=1):
+            progress_tick(
+                f"k-means k={n_clusters}",
+                completed=cluster_index,
+                total=max_k,
+            )
+            check_run_budget()
+            kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=10)
+            kmeans.fit(X)
+            wcss = np.append(wcss, kmeans.inertia_)
 
-    if max_k == 1:
-        elbow_point = 1
+        if max_k == 1:
+            elbow_point = 1
+        else:
+            best_k = 1
+            best_score = -1.0
+            for k in range(2, max_k + 1):
+                kmeans = KMeans(n_clusters=k, random_state=seed, n_init=10)
+                labels = kmeans.fit_predict(X)
+                if len(set(labels)) < 2:
+                    continue
+                try:
+                    score = silhouette_score(X, labels)
+                except ValueError:
+                    continue
+                if score > best_score:
+                    best_score = score
+                    best_k = k
+            elbow_point = best_k
+
+        elbow_point = max(1, min(elbow_point, max_k))
+
+        kmeans_clusters = KMeans(n_clusters=elbow_point, random_state=seed, n_init=10)
+        kmeans_clusters.fit(X)
+        cluster_labels = kmeans_clusters.labels_
+
+    except Exception:
+        clustering_phase.fail()
+        raise
     else:
-        best_k = 1
-        best_score = -1.0
-        for k in range(2, max_k + 1):
-            kmeans = KMeans(n_clusters=k, random_state=seed, n_init=10)
-            labels = kmeans.fit_predict(X)
-            if len(set(labels)) < 2:
-                continue
-            try:
-                score = silhouette_score(X, labels)
-            except ValueError:
-                continue
-            if score > best_score:
-                best_score = score
-                best_k = k
-        elbow_point = best_k
-
-    elbow_point = max(1, min(elbow_point, max_k))
-
-    kmeans_clusters = KMeans(n_clusters=elbow_point, random_state=seed, n_init=10)
-    kmeans_clusters.fit(X)
-    cluster_labels = kmeans_clusters.labels_
+        clustering_phase.succeed()
 
     return wcss, elbow_point, kmeans_clusters, cluster_labels
 
@@ -1150,7 +1186,11 @@ def clean_gene_summaries(summaries, threshold=0.8):
         for phrase in phrases_to_remove:
             summary = re.sub(phrase, "", summary)
 
-        sentences = [s.strip() for s in summary.split(".") if s.strip()]
+        sentences = [
+            part.strip()
+            for part in re.split(r"(?<=[.!?])\s+(?=[A-Z])", summary)
+            if part.strip()
+        ]
         gene_to_sentences[gene] = sentences
         all_sentences.extend(sentences)
 
@@ -1176,12 +1216,12 @@ def clean_gene_summaries(summaries, threshold=0.8):
         )
 
     for gene, sentences in gene_to_sentences.items():
-        first_sentence = sentences[0] if sentences else ""
-        remaining_sentences = [s for s in sentences[1:] if s not in redundant_sentences]
-        cleaned_summary = f"{first_sentence}. {' '.join(remaining_sentences)}."
-        filtered_sentence_count += len(remaining_sentences) + (
-            1 if first_sentence else 0
+        kept = [sentences[0]] if sentences else []
+        kept.extend(
+            sentence for sentence in sentences[1:] if sentence not in redundant_sentences
         )
+        cleaned_summary = " ".join(kept).strip()
+        filtered_sentence_count += len(kept)
 
         filtered_char_count += len(cleaned_summary)
         cleaned_summaries[gene] = cleaned_summary
@@ -1393,13 +1433,15 @@ def get_gene_summaries(
     for i in range(0, len(gene_list), batch_size):
         check_run_budget()
         gene_batch = gene_list[i : i + batch_size]
+        gene_batch_set = {gene.strip() for gene in gene_batch if gene.strip()}
         query = ",".join(gene_batch)
+        accepted: set[str] = set()
 
         params = {
             "q": query,
-            "scopes": "symbol",
+            "scopes": "symbol,alias,entrezgene,ensembl.gene",
             "fields": fields,
-            "size": 1,
+            "size": 5,
         }
         if taxid is not None:
             params["species"] = str(taxid)
@@ -1422,14 +1464,17 @@ def get_gene_summaries(
                     raise ValueError("MyGene.info returned a non-list JSON payload.")
 
                 for result in results:
-                    if not isinstance(result, dict):
+                    if not isinstance(result, dict) or result.get("notfound"):
+                        continue
+                    gene = str(result.get("query") or "").strip()
+                    if not gene or gene not in gene_batch_set or gene in accepted:
                         continue
                     if taxid is not None:
                         result_taxid = result.get("taxid")
                         if result_taxid not in (taxid, str(taxid)):
                             continue
-                    gene = result.get("query", "Unknown")
                     summaries[gene] = gene_annotation_from_hit(result, mode)
+                    accepted.add(gene)
                 for gene in gene_batch:
                     summaries.setdefault(gene, ANNOTATION_UNAVAILABLE)
             else:

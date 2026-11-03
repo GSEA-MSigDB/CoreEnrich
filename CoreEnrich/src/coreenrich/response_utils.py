@@ -134,9 +134,18 @@ def process_model_response(raw_text: str) -> dict:
     if unclosed:
         start, trail = max(unclosed, key=lambda p: p[0])
         parts_with_pos.append((start, trail))
-        idx = response_body.find(trail)
-        if idx != -1:
-            response_body = response_body[:idx]
+        # Cut at the unclosed tag itself. Searching for the inner text can
+        # match an earlier copy of the same words and delete the answer.
+        cut_at = None
+        for o_re, c_re in ((red_open, red_close), (t_open, t_close)):
+            last = None
+            for match in o_re.finditer(response_body):
+                last = match
+            if last is not None and not c_re.search(response_body, last.end()):
+                if cut_at is None or last.start() < cut_at:
+                    cut_at = last.start()
+        if cut_at is not None:
+            response_body = response_body[:cut_at]
 
     parts_with_pos.sort(key=lambda p: p[0])
     reasoning = (

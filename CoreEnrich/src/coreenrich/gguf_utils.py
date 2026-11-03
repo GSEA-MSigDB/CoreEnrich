@@ -270,7 +270,8 @@ def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> No
     )
 
     metadata = _artifact_metadata(path, repo_cache)
-    if not metadata.get("revision"):
+    revision = str(metadata.get("revision") or "")
+    if not revision or revision.lower() in {"main", "master", "head"}:
         raise ModelCacheIntegrityError(
             f"Cached model is not under an immutable snapshot revision: {path}"
         )
@@ -296,10 +297,47 @@ def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> No
         )
 
 
+def _blob_has_incomplete_sibling(path: Path) -> bool:
+    """Return True when the resolved blob still has a Hub ``.incomplete`` file."""
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    sibling = Path(str(resolved) + ".incomplete")
+    return sibling.is_file()
+
+
+def _catalog_pinned_revision(
+    repo_id: str, filename: str | None = None
+) -> str | None:
+    try:
+        from coreenrich.model_catalog import pinned_revision_for_repo
+    except Exception:
+        return None
+    try:
+        return pinned_revision_for_repo(repo_id, filename)
+    except Exception:
+        return None
+
+
+def _unverified_download_blocks_use(
+    cache_root: Path, repo_id: str, filename: str
+) -> bool:
+    try:
+        from coreenrich.model_download import download_status_blocks_use
+    except Exception:
+        return False
+    try:
+        return download_status_blocks_use(cache_root, repo_id, filename)
+    except Exception:
+        return False
+
+
 def find_cached_gguf_for_repo(
     repo_id: str,
     filename: str,
     cache_dir: str | None = None,
+    revision: str | None = None,
 ) -> str | None:
     """Return a GGUF path that belongs to ``repo_id`` only.
 
@@ -311,26 +349,59 @@ def find_cached_gguf_for_repo(
     cache_root = Path(cache_dir or _model_cache_dir())
     repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
     target = str(filename).lower()
+    if _unverified_download_blocks_use(cache_root, repo_id, filename):
+        return None
 
-    current_revision = _read_hf_ref_revision(repo_cache)
+    pinned = str(
+        revision or _catalog_pinned_revision(repo_id, filename) or ""
+    ).strip()
     try:
         from coreenrich.model_catalog import get_downloaded_model_record
 
         mapped_record = get_downloaded_model_record(repo_id)
     except Exception:
         mapped_record = None
-    mapped = mapped_record.get("path") if mapped_record else None
+    recorded_revision = ""
+    if isinstance(mapped_record, dict):
+        recorded_revision = str(mapped_record.get("revision") or "").strip()
+    ref_revision = "" if pinned else (_read_hf_ref_revision(repo_cache) or "")
+
+    def _snapshot_file(rev: str) -> Path | None:
+        if not rev:
+            return None
+        candidate = repo_cache / "snapshots" / rev / filename
+        if (
+            _is_usable_gguf_artifact(candidate)
+            and _path_is_inside(candidate, repo_cache)
+            and candidate.name.lower() == target
+            and not _blob_has_incomplete_sibling(candidate)
+        ):
+            return candidate
+        return None
+
+    # A catalog pin always wins. refs/main wins only when that snapshot is
+    # present; a moved ref with no file must not hide a verified record.
+    if pinned:
+        current_revision = pinned
+    elif _snapshot_file(ref_revision) is not None:
+        current_revision = ref_revision
+    elif recorded_revision:
+        current_revision = recorded_revision
+    else:
+        current_revision = ref_revision
+    mapped = mapped_record.get("path") if isinstance(mapped_record, dict) else None
     if mapped and _is_usable_gguf_artifact(Path(str(mapped))):
         mapped_path = Path(str(mapped))
         if (
             _path_is_inside(mapped_path, repo_cache)
             and mapped_path.name.lower() == target
+            and not _blob_has_incomplete_sibling(mapped_path)
             and _record_matches_artifact(
                 mapped_record,
                 mapped_path,
                 repo_cache,
                 filename,
-                current_revision,
+                current_revision or None,
             )
         ):
             return _normalize_gguf_path(str(mapped_path))
@@ -343,6 +414,7 @@ def find_cached_gguf_for_repo(
             _is_usable_gguf_artifact(current)
             and _path_is_inside(current, repo_cache)
             and current.name.lower() == target
+            and not _blob_has_incomplete_sibling(current)
         ):
             _persist_artifact_identity(repo_id, current, repo_cache)
             return _normalize_gguf_path(str(current))
@@ -358,6 +430,7 @@ def find_cached_gguf_for_repo(
                 _is_usable_gguf_artifact(path)
                 and path.name.lower() == target
                 and _path_is_inside(path, repo_cache)
+                and not _blob_has_incomplete_sibling(path)
             ):
                 matches.append(path)
         except OSError:
@@ -524,11 +597,14 @@ def model_has_cache_artifacts(model: str) -> bool:
     filename = cfg.get("filename")
     if not repo_id or not filename:
         return False
-    return bool(
-        find_cached_gguf_for_repo(
-            repo_id, str(filename), cache_dir=str(Path(_model_cache_dir()))
+    try:
+        return bool(
+            find_cached_gguf_for_repo(
+                repo_id, str(filename), cache_dir=str(Path(_model_cache_dir()))
+            )
         )
-    )
+    except ModelCacheIntegrityError:
+        return False
 
 
 def ensure_model_available(
@@ -537,56 +613,26 @@ def ensure_model_available(
     token: str | None = None,
     cache_dir: str | None = None,
     tqdm_class=None,
+    on_event=None,
+    on_progress=None,
+    cancel_event=None,
+    revision: str | None = None,
 ) -> str:
+    """Download or reuse a verified GGUF snapshot for ``repo_id``.
+
+    Partial files are kept when a transfer is interrupted. A model is returned
+    only after revision, size, and available checksum checks pass.
     """
-    Ensure a GGUF file is available locally. If the file exists in `cache_dir`
-    return its normalized path; otherwise download it from the Hugging Face Hub
-    using `hf_hub_download` and return the downloaded path.
+    from coreenrich.model_download import download_model
 
-    Parameters:
-      - repo_id, filename: HF repo and filename (required)
-      - token: optional HF token (cleaned by callers)
-      - cache_dir: optional cache directory (defaults to internal model_cache)
-      - tqdm_class: optional progress class forwarded to `hf_hub_download`
-
-    Raises: any exception from `hf_hub_download` on failure.
-    """
-    if not repo_id or not filename:
-        raise ValueError(
-            "repo_id and filename are required to ensure model availability")
-    cd = cache_dir or _model_cache_dir()
-    cached = find_cached_gguf_for_repo(repo_id, filename, cache_dir=cd)
-    if cached:
-        return cached
-    discard_incomplete_model_cache(repo_id, filename, cache_dir=cd)
-
-    # Download via huggingface_hub in a single location to centralize behavior.
-    configure_huggingface_hub_env()
-    try:
-        from huggingface_hub import hf_hub_download
-
-        try:
-            from huggingface_hub.utils import disable_progress_bars
-
-            disable_progress_bars()
-        except Exception:
-            pass
-
-        local = hf_hub_download(
-            repo_id=repo_id,
-            filename=filename,
-            cache_dir=cd,
-            token=token,
-            tqdm_class=tqdm_class,
-        )
-        local_path = Path(local)
-        if not _is_usable_gguf_artifact(local_path):
-            raise ModelCacheIntegrityError(
-                f"Download finished without a usable GGUF at {local_path}."
-            )
-        repo_cache = _hf_hub_repo_cache_dir(Path(cd), repo_id)
-        _persist_artifact_identity(repo_id, local_path, repo_cache)
-        return _normalize_gguf_path(str(local_path))
-    except Exception:
-        discard_incomplete_model_cache(repo_id, filename, cache_dir=cd)
-        raise
+    return download_model(
+        repo_id,
+        filename,
+        token=token,
+        cache_dir=cache_dir,
+        tqdm_class=tqdm_class,
+        on_event=on_event,
+        on_progress=on_progress,
+        cancel_event=cancel_event,
+        revision=revision,
+    )

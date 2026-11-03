@@ -12,7 +12,11 @@ from coreenrich.llama_fit import (
     get_cached_fit_for_model,
     set_cached_fit_for_model,
 )
-from coreenrich.option_specs import infer_organism_details, infer_organism_from_symbols
+from coreenrich.option_specs import (
+    classify_gene_identifier,
+    infer_organism_details,
+    infer_organism_from_symbols,
+)
 from coreenrich.response_utils import process_model_response
 from coreenrich.utils import (
     ANNOTATION_UNAVAILABLE,
@@ -197,6 +201,9 @@ def test_infer_organism_namespaces_and_ambiguity():
     assert mixed.ambiguous is True
     assert infer_organism_from_symbols(["TP53", "TNF"]) == "human"
     assert infer_organism_from_symbols(["Tp53", "Stat3"]) == "mouse"
+    assert infer_organism_from_symbols(["C9orf72", "C19orf12", "MALAT1"]) == "human"
+    assert classify_gene_identifier("ENSG00000000001") == "human"
+    assert classify_gene_identifier("ENSGALG00000000001") is None
 
 
 def test_process_model_response_keeps_all_think_blocks():
@@ -240,6 +247,53 @@ def test_clean_gene_summaries_preserves_unavailable_sentinel():
     assert cleaned["TP53"] == ANNOTATION_UNAVAILABLE
     assert "apoptosis" in cleaned["BAX"]
     assert not cleaned["TP53"].endswith(". .")
+    sentences, *_ = clean_gene_summaries(
+        {
+            "TP53": (
+                "This gene encodes a protein. It binds DNA. "
+                "Mutations cause disease."
+            )
+        },
+        threshold=0.99,
+    )
+    assert sentences["TP53"] == (
+        "This gene encodes a protein. It binds DNA. Mutations cause disease."
+    )
+
+
+def test_mygene_accepts_echoed_entrez_and_ensembl_queries(monkeypatch):
+    captured: dict = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return [
+                {"query": "7157", "notfound": True},
+                {
+                    "query": "7157",
+                    "taxid": 9606,
+                    "symbol": "TP53",
+                    "summary": "tumor protein",
+                },
+                {
+                    "query": "ENSG00000141510",
+                    "taxid": 9606,
+                    "summary": "ensembl hit",
+                },
+            ]
+
+    def _post(url, data=None, headers=None, timeout=None):
+        captured["data"] = data
+        return _Resp()
+
+    monkeypatch.setattr("coreenrich.utils.requests.post", _post)
+    summaries = get_gene_summaries(["7157", "ENSG00000141510"], taxid=9606)
+    assert "entrezgene" in captured["data"]["scopes"]
+    assert "ensembl.gene" in captured["data"]["scopes"]
+    assert summaries["7157"] == "tumor protein"
+    assert summaries["ENSG00000141510"] == "ensembl hit"
+    assert "Unknown" not in summaries
 
 
 def test_mygene_rejects_hits_missing_requested_taxid(monkeypatch):

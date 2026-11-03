@@ -19,6 +19,7 @@ from coreenrich.gsea_parse import (
     load_gsea_results_table,
     parse_edb_file,
     parse_gmt_file,
+    read_ranked_list_file,
     validate_hit_indices,
 )
 
@@ -288,3 +289,60 @@ def test_parse_edb_file_direct(edb_tree: Path):
     df = parse_edb_file(str(edb))
     assert isinstance(df, pd.DataFrame)
     assert "NES" in df.columns
+
+
+def test_geneset_without_hash_keeps_its_name(tmp_path: Path):
+    edb = tmp_path / "results.edb"
+    edb.write_text(
+        '<EDB><DTG GENESET="HALLMARK_APOPTOSIS" NES="1.5" NP="0.01" FDR="0.1" '
+        'HIT_INDICES="0" RANK_AT_ES="0" RANK_SCORE_AT_ES="0.5"/>'
+        '<DTG GENESET="c2#c5#APOPTOSIS" NES="1.2" NP="0.01" FDR="0.1" '
+        'HIT_INDICES="0" RANK_AT_ES="0" RANK_SCORE_AT_ES="0.4"/></EDB>',
+        encoding="utf-8",
+    )
+    df = parse_edb_file(str(edb))
+    assert list(df.index) == ["HALLMARK_APOPTOSIS", "APOPTOSIS"]
+
+
+def test_percentile_filter_keeps_ties_at_the_cutoff():
+    rows = []
+    for index, nes in enumerate((5.0, 5.0, 5.0, 5.0, 1.0)):
+        rows.append(
+            {
+                "GENESET": f"SET_{index}",
+                "NES": nes,
+                "NP": 0.01,
+                "FDR": 0.01,
+                "HIT_INDICES": "0",
+                "RANK_AT_ES": 0,
+                "RANK_SCORE_AT_ES": 1.0,
+            }
+        )
+    df = pd.DataFrame(rows).set_index("GENESET")
+    filtered = filter_gsea_results(
+        df, pval=1.0, fdr=1.0, nes_mode="percentile", nes_percentile=20
+    )
+    assert set(filtered.index) == {"SET_0", "SET_1", "SET_2", "SET_3"}
+
+
+def test_ranked_list_keeps_identifier_text(tmp_path: Path):
+    path = tmp_path / "ranks.rnk"
+    path.write_text("NA\t1\n7157\t2\n0001\t3\n", encoding="utf-8")
+    ranked = read_ranked_list_file(str(path))
+    assert ranked["Gene"].tolist() == ["NA", "7157", "0001"]
+
+
+def test_gmt_strips_surrounding_space_from_gene_ids(tmp_path: Path):
+    path = tmp_path / "sets.gmt"
+    path.write_text("SET\tdesc\t TP53 \tBAX\n", encoding="utf-8")
+    _name, _description, members = parse_gmt_file(str(path))[0]
+    assert members == ["TP53", "BAX"]
+
+
+def test_multiple_results_edb_files_are_rejected(tmp_path: Path):
+    for folder in ("a", "b"):
+        edb_dir = tmp_path / folder
+        edb_dir.mkdir()
+        (edb_dir / "results.edb").write_text("<EDB></EDB>", encoding="utf-8")
+    with pytest.raises(GseaPairingError, match="Multiple results.edb"):
+        load_gsea_results_table(str(tmp_path))

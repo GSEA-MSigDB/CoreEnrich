@@ -78,6 +78,26 @@ def test_kmeans_cluster_schema_maps_genes_not_sets():
     assert flat["Cluster_0"]["gene_count"] == 2
 
 
+def test_cluster_direction_uses_majority_sign_not_mean():
+    df = pd.DataFrame({"SET": [1.0, 1.0, 1.0]}, index=["A", "B", "C"])
+    rnk = pd.DataFrame(
+        {"Gene": ["A", "B", "C"], "Rank": [10.0, -1.0, -1.0]}
+    )
+    clusters = build_kmeans_lea_cluster_data(
+        df, np.array([0, 0, 0]), rnk, geneinfo="none", n_clusters=1
+    )
+    assert clusters[0]["direction"] == -1
+
+    tied = build_kmeans_lea_cluster_data(
+        pd.DataFrame({"SET": [1.0, 1.0]}, index=["A", "B"]),
+        np.array([0, 0]),
+        pd.DataFrame({"Gene": ["A", "B"], "Rank": [5.0, -1.0]}),
+        geneinfo="none",
+        n_clusters=1,
+    )
+    assert tied[0]["direction"] == 0
+
+
 def test_jaccard_intersection_vs_union():
     df = pd.DataFrame(
         {"SET_A": [1, 1, 0], "SET_B": [1, 0, 1]},

@@ -252,3 +252,18 @@ def test_form_groups_scroll_instead_of_clipping_when_short():
     assert core.action_bar.isVisible()
     assert core.run_btn.isVisible()
     assert core.run_btn.height() >= 20
+
+
+def test_clear_saved_keys_button_does_not_pass_the_click_flag():
+    _qt_app()
+    controller = MagicMock()
+    core = CoreEnrichTab(controller)
+    annotate = AnnotateTab(controller)
+    results = ResultsTab(controller)
+    core.clear_saved_tokens_btn.click()
+    annotate.annotate_clear_saved_tokens_btn.click()
+    results.assess_clear_saved_tokens_btn.click()
+    assert controller.clear_saved_tokens.call_count == 3
+    for call in controller.clear_saved_tokens.call_args_list:
+        assert call.args == ()
+        assert call.kwargs == {}

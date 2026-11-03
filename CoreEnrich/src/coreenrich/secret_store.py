@@ -332,46 +332,146 @@ def _write_private_payload(path: Path, payload: dict) -> None:
     harden_windows_acl(path)
 
 
-def _security_command(args: list[str], *, allow_missing: bool = False) -> str:
-    result = subprocess.run(
-        ["security", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
+_ERR_SEC_DUPLICATE_ITEM = -25299
+_ERR_SEC_ITEM_NOT_FOUND = -25300
+
+
+def _load_security_framework():
+    """Load the macOS Security framework. The secret never enters argv."""
+    if sys.platform != "darwin":
+        raise SecretStoreError("macOS Keychain is only available on macOS.")
+    library = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    core = ctypes.CDLL(
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
     )
-    if result.returncode != 0 and not allow_missing:
-        detail = (result.stderr or result.stdout or "").strip()
-        raise SecretStoreError(f"macOS Keychain operation failed: {detail}")
-    return result.stdout.strip() if result.returncode == 0 else ""
+    library.SecKeychainAddGenericPassword.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainFindGenericPassword.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    library.SecKeychainItemDelete.argtypes = [ctypes.c_void_p]
+    library.SecKeychainItemDelete.restype = ctypes.c_int32
+    library.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    library.SecKeychainItemFreeContent.restype = ctypes.c_int32
+    core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease.restype = None
+    library.CFRelease = core.CFRelease
+    return library
+
+
+def _release_keychain_item(library, item: ctypes.c_void_p) -> None:
+    if item and item.value:
+        library.CFRelease(item)
+
+
+def _keychain_add(account: str, value: str) -> int:
+    library = _load_security_framework()
+    service = _SERVICE.encode("utf-8")
+    account_bytes = account.encode("utf-8")
+    secret = ctypes.create_string_buffer(value.encode("utf-8"))
+    item = ctypes.c_void_p()
+    status = library.SecKeychainAddGenericPassword(
+        None,
+        len(service),
+        service,
+        len(account_bytes),
+        account_bytes,
+        len(secret) - 1,
+        ctypes.cast(secret, ctypes.c_void_p),
+        ctypes.byref(item),
+    )
+    _release_keychain_item(library, item)
+    return int(status)
+
+
+def _keychain_find(account: str) -> str:
+    library = _load_security_framework()
+    service = _SERVICE.encode("utf-8")
+    account_bytes = account.encode("utf-8")
+    length = ctypes.c_uint32()
+    data = ctypes.c_void_p()
+    item = ctypes.c_void_p()
+    status = library.SecKeychainFindGenericPassword(
+        None,
+        len(service),
+        service,
+        len(account_bytes),
+        account_bytes,
+        ctypes.byref(length),
+        ctypes.byref(data),
+        ctypes.byref(item),
+    )
+    try:
+        if int(status) == _ERR_SEC_ITEM_NOT_FOUND:
+            return ""
+        if int(status) != 0 or not data.value:
+            raise SecretStoreError(f"macOS Keychain read failed ({int(status)}).")
+        raw = ctypes.string_at(data.value, int(length.value))
+        return raw.decode("utf-8")
+    finally:
+        if data.value:
+            library.SecKeychainItemFreeContent(None, data)
+        _release_keychain_item(library, item)
+
+
+def _keychain_delete(account: str) -> int:
+    library = _load_security_framework()
+    service = _SERVICE.encode("utf-8")
+    account_bytes = account.encode("utf-8")
+    item = ctypes.c_void_p()
+    status = library.SecKeychainFindGenericPassword(
+        None,
+        len(service),
+        service,
+        len(account_bytes),
+        account_bytes,
+        None,
+        None,
+        ctypes.byref(item),
+    )
+    if int(status) == _ERR_SEC_ITEM_NOT_FOUND:
+        return 0
+    if int(status) != 0:
+        return int(status)
+    try:
+        return int(library.SecKeychainItemDelete(item))
+    finally:
+        _release_keychain_item(library, item)
 
 
 def _macos_set(account: str, value: str) -> None:
-    if value:
-        _security_command(
-            [
-                "add-generic-password",
-                "-U",
-                "-s",
-                _SERVICE,
-                "-a",
-                account,
-                "-w",
-                value,
-            ]
-        )
+    if not value:
+        status = _keychain_delete(account)
     else:
-        _security_command(
-            ["delete-generic-password", "-s", _SERVICE, "-a", account],
-            allow_missing=True,
-        )
+        status = _keychain_add(account, value)
+        if status == _ERR_SEC_DUPLICATE_ITEM:
+            removed = _keychain_delete(account)
+            if removed not in (0, _ERR_SEC_ITEM_NOT_FOUND):
+                raise SecretStoreError(f"macOS Keychain update failed ({removed}).")
+            status = _keychain_add(account, value)
+    if status not in (0, _ERR_SEC_ITEM_NOT_FOUND):
+        raise SecretStoreError(f"macOS Keychain operation failed ({int(status)}).")
 
 
 def _macos_get(account: str) -> str:
-    return _security_command(
-        ["find-generic-password", "-s", _SERVICE, "-a", account, "-w"],
-        allow_missing=True,
-    )
+    return _keychain_find(account)
 
 
 def _save_secret_values(openai_key: str, hf_token: str) -> None:
@@ -488,10 +588,26 @@ def _read_preferences() -> dict:
     return payload
 
 
+def _discard_legacy_plaintext(legacy: Path) -> None:
+    try:
+        legacy.unlink(missing_ok=True)
+    except OSError as exc:
+        raise SecretStoreError(
+            "The old plaintext credential file could not be removed. "
+            f"Delete {legacy.name} and enter the keys again."
+        ) from exc
+
+
 def _migrate_legacy_plaintext() -> dict | None:
     legacy = lea_paths.get_token_cache_path()
-    if not legacy.is_file() or not secure_storage_available():
+    if not legacy.is_file():
         return None
+    if not secure_storage_available():
+        _discard_legacy_plaintext(legacy)
+        raise SecretStoreError(
+            "Secure credential storage is unavailable, so the old plaintext "
+            "credential file was removed. Enter the keys again for this session."
+        )
     try:
         payload = json.loads(legacy.read_text(encoding="utf-8"))
     except OSError as exc:

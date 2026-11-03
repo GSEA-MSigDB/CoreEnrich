@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -25,8 +26,9 @@ def test_remove_cached_model_clears_gguf_hf_dir_and_metadata(
     repo_id = "google/gemma-4-E2B-it-qat-q4_0-gguf"
     filename = "gemma-4-E2B_q4_0-it.gguf"
     cache_root = lea_paths.get_model_cache_dir()
+    pin = model_catalog.LLAMACPP_MODELS["gemma4-e2b"]["revision"]
     repo_cache = cache_root / "models--google--gemma-4-E2B-it-qat-q4_0-gguf"
-    snapshot = repo_cache / "snapshots" / "abc123" / filename
+    snapshot = repo_cache / "snapshots" / pin / filename
     blob = repo_cache / "blobs" / "deadbeef"
     snapshot.parent.mkdir(parents=True)
     snapshot.write_bytes(b"gguf")
@@ -181,22 +183,38 @@ def test_new_download_clears_leftover_hub_dir_before_retry(
     leftover.write_bytes(b"stale")
     seen: list[bool] = []
 
+    pin = model_catalog.LLAMACPP_MODELS["gemma4-e4b"]["revision"]
+    payload = b"complete-gguf"
+
     def fake_download(**kwargs):
         seen.append(repo_cache.exists())
-        snapshot = repo_cache / "snapshots" / "abc123" / filename
+        assert kwargs["revision"] == pin
+        snapshot = repo_cache / "snapshots" / pin / filename
         snapshot.parent.mkdir(parents=True)
-        snapshot.write_bytes(b"complete-gguf")
+        snapshot.write_bytes(payload)
         (repo_cache / "refs").mkdir(parents=True)
-        (repo_cache / "refs" / "main").write_text("abc123", encoding="utf-8")
+        (repo_cache / "refs" / "main").write_text(pin, encoding="utf-8")
         return str(snapshot)
 
+    def fake_metadata(*_args, **_kwargs):
+        return type(
+            "Meta",
+            (),
+            {
+                "size": len(payload),
+                "etag": hashlib.sha256(payload).hexdigest(),
+                "commit_hash": pin,
+            },
+        )()
+
     monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    monkeypatch.setattr("huggingface_hub.get_hf_file_metadata", fake_metadata)
     monkeypatch.setattr(
         "huggingface_hub.utils.disable_progress_bars", lambda: None
     )
 
     found = ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
-    assert seen == [False]
+    assert seen == [True]
     assert Path(found).name == filename
     assert model_has_cache_artifacts("gemma4-e4b")
 
@@ -211,24 +229,37 @@ def test_failed_download_discards_incomplete_hub_cache(
     cache_root = lea_paths.get_model_cache_dir()
     repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
 
+    pin = model_catalog.LLAMACPP_MODELS["gemma4-e4b"]["revision"]
+    partial = repo_cache / "blobs" / "abc.incomplete"
+
     def fake_download(**kwargs):
-        blob = repo_cache / "blobs" / "partial"
-        blob.parent.mkdir(parents=True)
-        blob.write_bytes(b"interrupted-xet-chunk")
-        (repo_cache / "refs").mkdir(parents=True)
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"interrupted-xet-chunk")
+        (repo_cache / "refs").mkdir(parents=True, exist_ok=True)
         raise RuntimeError(
             "File reconstruction error: CAS Client Error: connection interrupted"
         )
 
+    def fake_metadata(*_args, **_kwargs):
+        return type(
+            "Meta",
+            (),
+            {"size": 100, "etag": "abc", "commit_hash": pin},
+        )()
+
     monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+    monkeypatch.setattr("huggingface_hub.get_hf_file_metadata", fake_metadata)
     monkeypatch.setattr(
         "huggingface_hub.utils.disable_progress_bars", lambda: None
     )
 
-    with pytest.raises(RuntimeError, match="reconstruction"):
+    from coreenrich.model_download import DownloadFailed
+
+    with pytest.raises(DownloadFailed, match="reconstruction"):
         ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
 
-    assert not repo_cache.exists()
+    assert partial.is_file()
+    assert partial.read_bytes() == b"interrupted-xet-chunk"
     assert not model_has_cache_artifacts("gemma4-e4b")
     assert model_catalog.get_downloaded_model_path(repo_id) is None
 
@@ -241,8 +272,9 @@ def test_failed_download_keeps_a_complete_cached_gguf(
     repo_id = "google/gemma-4-E4B-it-qat-q4_0-gguf"
     filename = "gemma-4-E4B_q4_0-it.gguf"
     cache_root = lea_paths.get_model_cache_dir()
+    pin = model_catalog.LLAMACPP_MODELS["gemma4-e4b"]["revision"]
     repo_cache = cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
-    snapshot = repo_cache / "snapshots" / "abc123" / filename
+    snapshot = repo_cache / "snapshots" / pin / filename
     snapshot.parent.mkdir(parents=True)
     snapshot.write_bytes(b"complete-gguf")
     (repo_cache / "refs").mkdir(parents=True)

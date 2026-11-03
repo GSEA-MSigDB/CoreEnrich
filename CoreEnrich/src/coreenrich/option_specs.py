@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
@@ -118,14 +119,9 @@ class OrganismInference:
     ambiguous: bool = False
 
 
-_NAMESPACE_PREFIXES = (
-    ("ENSMUSG", "mouse"),
-    ("ENSRNOG", "rat"),
-    ("ENSG", "human"),
-    ("HGNC:", "human"),
-    ("MGI:", "mouse"),
-    ("RGD:", "rat"),
-)
+# HGNC human open-reading-frame symbols look title-case (C9orf72) and would
+# otherwise be counted as rodent by the symbol-case heuristic.
+_ORF_SYMBOL = re.compile(r"^C(?:\d+|X|Y)ORF\d+$", re.IGNORECASE)
 
 
 def classify_gene_identifier(symbol: str) -> str | None:
@@ -134,9 +130,19 @@ def classify_gene_identifier(symbol: str) -> str | None:
     if not text:
         return None
     upper = text.upper()
-    for prefix, organism in _NAMESPACE_PREFIXES:
-        if upper.startswith(prefix):
-            return organism
+    if upper.startswith("ENSMUSG"):
+        return "mouse"
+    if upper.startswith("ENSRNOG"):
+        return "rat"
+    # Require a digit so chicken ENSGALG… is not treated as human ENSG….
+    if re.match(r"^ENSG\d", upper):
+        return "human"
+    if upper.startswith("HGNC:"):
+        return "human"
+    if upper.startswith("MGI:"):
+        return "mouse"
+    if upper.startswith("RGD:"):
+        return "rat"
     return None
 
 
@@ -150,6 +156,9 @@ def infer_organism_details(genes) -> OrganismInference:
         namespaced = classify_gene_identifier(symbol)
         if namespaced:
             namespace_votes[namespaced] = namespace_votes.get(namespaced, 0) + 1
+            continue
+        if _ORF_SYMBOL.fullmatch(symbol):
+            human_case += 1
             continue
         letters = [ch for ch in symbol if ch.isalpha()]
         if not letters:
@@ -275,7 +284,8 @@ NES_FILTER_MODE_SPEC = ChoiceOptionSpec(
         'How to filter by NES: "percentile" keeps the top percent of sets by '
         "NES within each sign independently (default), or \"value\" keeps sets "
         "with absolute NES at or above a fixed threshold. Only one mode is "
-        "active at a time. P-value and FDR thresholds always apply on top."
+        "active at a time. P-value and FDR thresholds always apply on top. "
+        "CLI: --nes-mode. --nes_mode is an accepted alias."
     ),
 )
 
@@ -290,8 +300,8 @@ NES_PERCENTILE_SPEC = NumericOptionSpec(
     help=(
         "Keep the top percent of gene sets by NES within each enrichment sign "
         "independently (positive and negative). For example, 15 keeps the "
-        "strongest 15% of positive-NES sets and the strongest 15% of "
-        "negative-NES sets. Used only when NES filter mode is percentile."
+        "strongest 15 percent of positive-NES sets and the strongest 15 "
+        "percent of negative-NES sets. Used only when NES filter mode is percentile."
     ),
 )
 
@@ -368,7 +378,10 @@ TEMP_SPEC = NumericOptionSpec(
     maximum=1.0,
     step=0.01,
     decimals=2,
-    help="Temperature for model prompting (0.0–1.0).",
+    help=(
+        "Sampling temperature for model prompting (0.0–1.0). "
+        "The CLI option is --temperature. --temp is a deprecated alias."
+    ),
 )
 
 SELF_ASSESS_SPEC = ToggleOptionSpec(

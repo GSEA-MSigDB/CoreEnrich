@@ -16,6 +16,7 @@ from coreenrich.gsea_parse import (
     find_edb_and_rnk,
     leading_edge_hit_indices,
     parse_edb_file,
+    read_ranked_list_file,
     validate_hit_indices,
 )
 from coreenrich.resource_limits import (
@@ -27,6 +28,7 @@ from coreenrich.resource_limits import (
     enforce_file_size,
 )
 from coreenrich.lea_io import diag
+from coreenrich.run_progress import open_phase, progress_tick
 from coreenrich.lea_paths import get_output_dir
 from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
 from coreenrich.workflow import InputValidationError, WorkflowError
@@ -89,7 +91,9 @@ def parse_gct(file_path):
             "GCT 1.3 files with extra row/column identifiers are not supported."
         )
 
-    df = pd.read_csv(file_path, sep="\t", skiprows=2)
+    df = pd.read_csv(
+        file_path, sep="\t", skiprows=2, dtype=str, keep_default_na=False
+    )
     header = lines[2].rstrip("\n\r").split("\t")
     if len(header) == len(df.columns):
         df.columns = header
@@ -145,8 +149,8 @@ def gct_identifier_coverage(genes, gct_data: pd.DataFrame) -> tuple[float, list[
     """Return RNK/residual coverage against GCT NAME identifiers."""
     if "NAME" not in gct_data.columns:
         raise KeyError("GCT data is missing a NAME identifier column.")
-    names = {str(value) for value in gct_data["NAME"].tolist()}
-    gene_list = [str(gene) for gene in genes]
+    names = {str(value).strip() for value in gct_data["NAME"].tolist()}
+    gene_list = [str(gene).strip() for gene in genes]
     missing = [gene for gene in gene_list if gene not in names]
     if not gene_list:
         return 1.0, []
@@ -157,18 +161,35 @@ def residual_expression_for_genes(genes, gct_data: pd.DataFrame) -> pd.DataFrame
     """Return GCT sample columns indexed by residual gene identifiers."""
     if "NAME" not in gct_data.columns:
         raise KeyError("GCT data is missing a NAME identifier column.")
-    gene_list = list(genes)
+    gene_list = [str(gene).strip() for gene in genes]
     sample_cols = list(gct_data.columns[2:])
     out = pd.DataFrame(index=gene_list, columns=sample_cols, dtype=float)
     if not gene_list or not sample_cols:
         return out
-    if gct_data["NAME"].duplicated().any():
+    names = gct_data["NAME"].map(lambda value: str(value).strip())
+    if names.duplicated().any():
         raise ValueError("GCT data contains duplicate NAME identifiers.")
-    indexed = gct_data.set_index("NAME")
+    indexed = gct_data.copy()
+    indexed.index = names
     present = [gene for gene in gene_list if gene in indexed.index]
     if present:
         out.loc[present, sample_cols] = indexed.loc[present, sample_cols].to_numpy()
     return out
+
+
+def cluster_expression_average(frame: pd.DataFrame) -> float:
+    """Mean of every expression value in a cluster, ignoring missing cells."""
+    values = frame.to_numpy(dtype=float)
+    if values.size == 0 or np.isnan(values).all():
+        return 0.0
+    return float(np.nanmean(values))
+
+
+def colors_for_cluster_labels(labels, palette):
+    """Map cluster ids onto a palette even when the ids are not contiguous."""
+    ordered = sorted({int(label) for label in labels})
+    index_of = {label: position for position, label in enumerate(ordered)}
+    return [palette[index_of[int(label)]] for label in labels]
 
 
 def main(params):
@@ -208,15 +229,22 @@ def main(params):
     out_dir = getattr(params, "output_dir", None) or str(get_output_dir("lera"))
     os.makedirs(out_dir, exist_ok=True)
 
-    gsea_results = parse_edb_file(edb_file)
-    gsea_results_filtered = filter_gsea_results(
-        gsea_results,
-        params.pval,
-        params.fdr,
-        nes_mode=getattr(params, "nes_mode", "percentile"),
-        nes=params.nes,
-        nes_percentile=getattr(params, "nes_percentile", 15),
-    )
+    gsea_phase = open_phase("GSEA processing", "parsing and filtering gene sets")
+    try:
+        gsea_results = parse_edb_file(edb_file)
+        gsea_results_filtered = filter_gsea_results(
+            gsea_results,
+            params.pval,
+            params.fdr,
+            nes_mode=getattr(params, "nes_mode", "percentile"),
+            nes=params.nes,
+            nes_percentile=getattr(params, "nes_percentile", 15),
+        )
+    except Exception:
+        gsea_phase.fail()
+        raise
+    else:
+        gsea_phase.succeed()
 
     passing_sets = gsea_results_filtered.index.tolist()
     pos_n, neg_n = count_by_nes_sign(gsea_results_filtered)
@@ -225,25 +253,39 @@ def main(params):
         f"(+NES {pos_n}, -NES {neg_n})"
     )
 
-    data_rnk = pd.read_csv(rnk_file, sep="\t", header=None, names=["Gene", "Rank"])
+    data_rnk = read_ranked_list_file(rnk_file)
     ensure_organism(params, data_rnk["Gene"].tolist())
     rnk_length = len(data_rnk)
 
     hit_indices_dict = {}
-    for geneset in passing_sets:
-        raw_hits = str(gsea_results_filtered.loc[geneset, "HIT_INDICES"]).split()
-        hit_indices_dict[geneset] = validate_hit_indices(
-            [int(i) for i in raw_hits if i], rnk_length, str(geneset)
-        )
+    leading_phase = open_phase(
+        "Leading-edge extraction", f"{len(passing_sets)} gene sets"
+    )
+    try:
+        for geneset_index, geneset in enumerate(passing_sets, start=1):
+            progress_tick(
+                str(geneset),
+                completed=geneset_index,
+                total=len(passing_sets),
+            )
+            raw_hits = str(gsea_results_filtered.loc[geneset, "HIT_INDICES"]).split()
+            hit_indices_dict[geneset] = validate_hit_indices(
+                [int(i) for i in raw_hits if i], rnk_length, str(geneset)
+            )
 
-    relevant_indices_set = set()
+        relevant_indices_set = set()
 
-    for geneset, indices in hit_indices_dict.items():
-        rank_at_es = gsea_results_filtered.loc[geneset, "RANK_AT_ES"]
-        nes = gsea_results_filtered.loc[geneset, "NES"]
-        relevant_indices_set.update(
-            leading_edge_hit_indices(indices, rank_at_es, nes)
-        )
+        for geneset, indices in hit_indices_dict.items():
+            rank_at_es = gsea_results_filtered.loc[geneset, "RANK_AT_ES"]
+            nes = gsea_results_filtered.loc[geneset, "NES"]
+            relevant_indices_set.update(
+                leading_edge_hit_indices(indices, rank_at_es, nes)
+            )
+    except Exception:
+        leading_phase.fail()
+        raise
+    else:
+        leading_phase.succeed()
 
     # Expand to include non-leading-edge genes that still rank above the upper quartile
     positive_values = data_rnk.iloc[list(relevant_indices_set)].loc[
@@ -329,8 +371,10 @@ def main(params):
         heatmap_positive_data = clustered_positive_data.drop(columns=["Cluster"])
         cluster_labels_sorted = clustered_positive_data["Cluster"].values
         num_clusters = len(set(cluster_labels_pos))
-        cluster_palette = plt.cm.tab20(np.linspace(0, 1, num_clusters))
-        cluster_colors = [cluster_palette[label] for label in cluster_labels_sorted]
+        cluster_palette = plt.cm.tab20(np.linspace(0, 1, max(num_clusters, 1)))
+        cluster_colors = colors_for_cluster_labels(
+            cluster_labels_sorted, cluster_palette
+        )
         _, ax = plt.subplots(figsize=(12, 10))
         heatmap = ax.imshow(
             heatmap_positive_data,
@@ -390,10 +434,10 @@ def main(params):
         heatmap_negative_data = clustered_negative_data.drop(columns=["Cluster"])
         cluster_labels_sorted_neg = clustered_negative_data["Cluster"].values
         num_clusters_neg = len(set(cluster_labels_neg))
-        cluster_palette_neg = plt.cm.tab20(np.linspace(0, 1, num_clusters_neg))
-        cluster_colors_neg = [
-            cluster_palette_neg[label] for label in cluster_labels_sorted_neg
-        ]
+        cluster_palette_neg = plt.cm.tab20(np.linspace(0, 1, max(num_clusters_neg, 1)))
+        cluster_colors_neg = colors_for_cluster_labels(
+            cluster_labels_sorted_neg, cluster_palette_neg
+        )
         _, ax = plt.subplots(figsize=(12, 10))
         heatmap = ax.imshow(
             heatmap_negative_data,
@@ -503,11 +547,10 @@ def main(params):
         cluster_indices_pos = np.where(cluster_labels_pos == cluster_id)[0]
         cluster_pos = lera_genes_positive_filled.iloc[cluster_indices_pos]
         cluster_gene_sets_pos = cluster_pos.index.values
-        cluster_genes_sum_pos = cluster_pos.sum()
         cluster_genes_pos = cluster_pos.index.values
 
         cluster_data_pos[cluster_id] = {
-            "cluster_average": sum(cluster_genes_sum_pos) / len(cluster_genes_sum_pos),
+            "cluster_average": cluster_expression_average(cluster_pos),
             "core_genes": {},
         }
 
@@ -526,11 +569,10 @@ def main(params):
         cluster_indices_neg = np.where(cluster_labels_neg == cluster_id)[0]
         cluster_neg = lera_genes_negative_filled.iloc[cluster_indices_neg]
         cluster_gene_sets_neg = cluster_neg.index.values
-        cluster_genes_sum_neg = cluster_neg.sum()
         cluster_genes_neg = cluster_neg.index.values
 
         cluster_data_neg[cluster_id] = {
-            "cluster_average": sum(cluster_genes_sum_neg) / len(cluster_genes_sum_neg),
+            "cluster_average": cluster_expression_average(cluster_neg),
             "core_genes": {},
         }
 

@@ -162,6 +162,69 @@ def test_malformed_preferences_fail_closed(
         secret_store.load_token_state()
 
 
+def test_legacy_plaintext_is_removed_when_secure_storage_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    paths["legacy"].write_text(
+        json.dumps(
+            {
+                "openai_key": "sk-plaintext",
+                "hf_token": "hf-plaintext",
+                "remember_tokens": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(secret_store, "secure_storage_available", lambda: False)
+    with pytest.raises(secret_store.SecretStoreError, match="removed"):
+        secret_store.load_token_state()
+    assert not paths["legacy"].exists()
+    assert not paths["credentials"].exists()
+    assert not paths["preferences"].exists()
+
+
+def test_macos_keychain_keeps_secrets_out_of_process_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    paths = _redirect_paths(monkeypatch, tmp_path)
+    stored: dict[str, str] = {}
+
+    def add(account: str, value: str) -> int:
+        stored[account] = value
+        return 0
+
+    def find(account: str) -> str:
+        return stored.get(account, "")
+
+    def delete(account: str) -> int:
+        stored.pop(account, None)
+        return 0
+
+    def forbid_subprocess(*args, **kwargs):
+        raise AssertionError(args)
+
+    monkeypatch.setattr(secret_store.sys, "platform", "darwin")
+    monkeypatch.setattr(secret_store, "_keychain_add", add)
+    monkeypatch.setattr(secret_store, "_keychain_find", find)
+    monkeypatch.setattr(secret_store, "_keychain_delete", delete)
+    monkeypatch.setattr(secret_store.subprocess, "run", forbid_subprocess)
+
+    secret_store.save_token_state(
+        openai_key="sk-live-secret",
+        hf_token="hf-live-secret",
+        remember_tokens=True,
+    )
+    restored = secret_store.load_token_state()
+    assert restored["openai_key"] == "sk-live-secret"
+    assert restored["hf_token"] == "hf-live-secret"
+    preferences = paths["preferences"].read_text(encoding="utf-8")
+    assert "sk-live-secret" not in preferences
+    assert "hf-live-secret" not in preferences
+    secret_store.clear_token_state()
+    assert stored == {}
+
+
 def test_invalid_legacy_plaintext_is_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

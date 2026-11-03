@@ -40,8 +40,8 @@ def test_hardware_fingerprint_uses_total_memory_not_available(monkeypatch):
 
 def test_alignment_policy_rejects_old_fit_cache():
     current = hardware_fit_fingerprint()
-    old = f"1:{current.split(':', 1)[1]}"
-    assert not _fit_fingerprint_matches({"hardware_fingerprint": old})
+    stale = f"{FIT_POLICY_VERSION - 1}:{current.split(':', 1)[1]}"
+    assert not _fit_fingerprint_matches({"hardware_fingerprint": stale})
 
 
 def test_gpu_budget_reserves_generation_memory():

@@ -7,7 +7,7 @@ import math
 import re
 import sys
 import subprocess
-from functools import lru_cache
+_DEVICE_HEAP_CACHE: dict[str, list[dict]] = {}
 from pathlib import Path
 from typing import Any, Optional
 
@@ -211,9 +211,27 @@ def _get_system_vram_bytes() -> Optional[int]:
     return max((d["size"] for d in heaps), default=None) if heaps else None
 
 
+def _close_gguf_reader(reader) -> None:
+    closer = getattr(reader, "close", None)
+    if not callable(closer):
+        data = getattr(reader, "data", None)
+        closer = getattr(data, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            return
+
+
 def _parse_model_metadata(model_path: str) -> tuple[dict, list[dict]]:
     reader = GGUFReader(model_path)
+    try:
+        return _gguf_metadata(reader)
+    finally:
+        _close_gguf_reader(reader)
 
+
+def _gguf_metadata(reader) -> tuple[dict, list[dict]]:
     def _get_val(key: str, default: int = 0) -> int:
         if key in reader.fields:
             val = reader.fields[key].parts[-1]
@@ -271,8 +289,10 @@ def _parse_model_metadata(model_path: str) -> tuple[dict, list[dict]]:
     return meta, tensors
 
 
-@lru_cache(maxsize=1)
 def _get_vulkan_device_heaps() -> list[dict]:
+    cached = _DEVICE_HEAP_CACHE.get("vulkan")
+    if cached is not None:
+        return cached
     try:
         from vulkan import (
             vkCreateInstance, vkDestroyInstance, vkEnumeratePhysicalDevices,
@@ -305,26 +325,31 @@ def _get_vulkan_device_heaps() -> list[dict]:
             })
 
         vkDestroyInstance(instance, None)
+        _DEVICE_HEAP_CACHE["vulkan"] = devices
         return devices
     except Exception:
         return []
 
 
-@lru_cache(maxsize=1)
 def _get_metal_device_heaps() -> list[dict]:
+    cached = _DEVICE_HEAP_CACHE.get("metal")
+    if cached is not None:
+        return cached
     try:
         import Metal
         devs = getattr(Metal, "MTLCopyAllDevices", lambda: [
                        Metal.MTLCreateSystemDefaultDevice()])()
         if not devs or not devs[0]:
-            return []
-
-        return [{
-            "index": idx,
-            "size": int(d.recommendedMaxWorkingSetSize()),
-            "name": getattr(d, "name", getattr(d, "localizedName", "Metal Device")),
-            "unified": bool(getattr(d, "hasUnifiedMemory", lambda: False)())
-        } for idx, d in enumerate(devs) if hasattr(d, "recommendedMaxWorkingSetSize")]
+            devices = []
+        else:
+            devices = [{
+                "index": idx,
+                "size": int(d.recommendedMaxWorkingSetSize()),
+                "name": getattr(d, "name", getattr(d, "localizedName", "Metal Device")),
+                "unified": bool(getattr(d, "hasUnifiedMemory", lambda: False)())
+            } for idx, d in enumerate(devs) if hasattr(d, "recommendedMaxWorkingSetSize")]
+        _DEVICE_HEAP_CACHE["metal"] = devices
+        return devices
     except Exception:
         return []
 

@@ -14,9 +14,11 @@ from coreenrich.self_assess import (
     detect_source_method,
     has_usable_self_assessment,
     load_gene_context,
+    rebuild_annotate_cluster_data_from_gmt,
     resolve_report_json,
     select_clusters_for_assessment,
 )
+from coreenrich.utils import ANNOTATION_UNAVAILABLE
 from coreenrich.workflow import InputValidationError
 
 
@@ -93,6 +95,9 @@ def test_has_usable_self_assessment():
         {"self_assessment": {"status": "not_applicable"}}
     )
     assert not has_usable_self_assessment({"self_assessment": {"response": "  "}})
+    assert not has_usable_self_assessment(
+        {"self_assessment": {"response": "cut off", "incomplete": True}}
+    )
 
 
 def test_load_gene_context_lea_lera_annotate(tmp_path: Path):
@@ -158,3 +163,15 @@ def test_apply_self_assessments_does_not_mutate_source(tmp_path: Path):
 def test_load_gene_context_missing_raises(tmp_path: Path):
     with pytest.raises(InputValidationError):
         load_gene_context("lea", tmp_path)
+
+
+def test_rebuilt_gmt_context_marks_missing_descriptions(tmp_path: Path):
+    gmt = tmp_path / "sets.gmt"
+    gmt.write_text("SET\tna\tTP53\tBAX\n", encoding="utf-8")
+    source = tmp_path / "run"
+    source.mkdir()
+    (source / "params.json").write_text(
+        json.dumps({"zip": str(gmt)}), encoding="utf-8"
+    )
+    rebuilt = rebuild_annotate_cluster_data_from_gmt(source)
+    assert rebuilt["SET"]["core_genes"]["TP53"] == ANNOTATION_UNAVAILABLE

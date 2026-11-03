@@ -215,6 +215,9 @@ def build_run_provenance(
     annotation = getattr(params, "annotation_provenance", None)
     if not isinstance(annotation, (dict, list)):
         annotation = None
+    network = getattr(params, "network_provenance", None)
+    if not isinstance(network, dict):
+        network = None
     return {
         "coreenrich_version": COREENRICH_VERSION,
         "python": sys.version.split()[0],
@@ -245,4 +248,5 @@ def build_run_provenance(
             getattr(params, "external_data_services", []) or []
         ),
         "annotation": annotation,
+        "network": network,
     }

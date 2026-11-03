@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from coreenrich.gui_run import (
     ActiveRun,
     CloseCoordinator,
@@ -12,7 +14,9 @@ from coreenrich.gui_run import (
     find_report_in_output_dir,
     find_reports_in_output_dir,
     parse_output_directory_marker,
+    visible_worker_stderr,
     parse_workflow_error_marker,
+    progress_bar_counts,
     run_completed_successfully,
 )
 
@@ -207,11 +211,45 @@ def test_control_markers_reject_spoofed_and_malformed_payloads():
     assert parse_workflow_error_marker(text, expected_token=token) is None
 
 
-def test_active_run_binds_output_dir_and_log(tmp_path):
+def test_active_run_binds_only_inside_the_method_output_root(tmp_path, monkeypatch):
+    root = tmp_path / "lera_results"
+    root.mkdir()
+    monkeypatch.setattr("coreenrich.lea_paths.get_output_dir", lambda method: root)
+    run_dir = root / "run1"
+    run_dir.mkdir()
     run = ActiveRun(kind="coreenrich", method="lera")
-    run.bind_output_dir(tmp_path)
-    assert run.output_dir == Path(tmp_path)
-    assert run.log_path == Path(tmp_path) / "run.log"
+    assert run.bind_output_dir(run_dir) is True
+    assert run.output_dir == run_dir
+    assert run.log_path == run_dir / "run.log"
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    other = ActiveRun(kind="coreenrich", method="lera")
+    assert other.bind_output_dir(outside) is False
+    assert other.output_dir is None
+
+
+def test_report_discovery_ignores_links_outside_the_run_folder(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "LEA_Cluster_Analysis.html"
+    secret.write_text("<html>outside</html>", encoding="utf-8")
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "LEA_Cluster_Analysis.json").write_text("{}", encoding="utf-8")
+    link = run / "LEA_Cluster_Analysis.html"
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    reports = find_reports_in_output_dir("lea", run)
+    assert secret.resolve() not in {path.resolve() for path in reports}
+    assert any(path.name.endswith(".json") for path in reports)
+
+
+def test_visible_worker_stderr_hides_a_completed_control_line():
+    framed = "hello\nCOREENRICH_CONTROL|abcdef|payload\nworld\n"
+    assert visible_worker_stderr(framed) == "hello\nworld\n"
+    assert visible_worker_stderr("COREENRICH_CONTROL|partial") == ""
 
 
 def test_close_coordinator_defers_until_idle():
@@ -257,6 +295,20 @@ def test_json_partial_status_blocks_legacy_zero_exit_success(tmp_path):
         classify_run_outcome(exit_code=0, crashed=False, report_path=report)
         == "partial"
     )
+
+
+def test_progress_bar_counts_stay_exact_for_small_totals():
+    assert progress_bar_counts(3, 12) == (12, 3, "3/12")
+
+
+def test_progress_bar_counts_scale_byte_totals_that_overflow_qt():
+    done = 1_200_000_000
+    total = 6_000_000_000
+    maximum, value, label = progress_bar_counts(done, total)
+    assert maximum == 100
+    assert value == 20
+    assert label == "20%"
+    assert maximum <= 2_147_483_647
 
 
 def test_complete_report_with_zero_exit_succeeds(tmp_path):
