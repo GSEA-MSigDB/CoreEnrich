@@ -1134,13 +1134,11 @@ class CoreEnrichTab(QWidget):
         runtime_group, self._core_runtime_form = MainWindow._make_group_form(
             "Model and runtime"
         )
-        self.model, self.get_models_btn, model_row = MainWindow._make_model_picker(
-            self, controller
-        )
+        self.model = MainWindow._make_model_combo(self)
         MainWindow._add_labeled_row(
             self._core_runtime_form,
             option_specs.MODEL_LABEL,
-            model_row,
+            self.model,
             option_specs.MODEL_GUI_HELP,
         )
 
@@ -1149,7 +1147,12 @@ class CoreEnrichTab(QWidget):
             self.hf_token,
             self.remember_tokens,
             self.clear_saved_tokens_btn,
-        ) = MainWindow._add_credential_block(self._core_runtime_form, self)
+            self.get_models_btn,
+        ) = MainWindow._add_credential_block(
+            self._core_runtime_form,
+            self,
+            on_get_models=controller.fetch_openai_models,
+        )
         self.remember_tokens.toggled.connect(
             lambda checked: controller.on_shared_remember_toggled(checked, "core")
         )
@@ -1458,15 +1461,11 @@ class ResultsTab(QWidget):
             "Self-assessment"
         )
         self._assess_section = assess_section
-        (
-            self.assess_model,
-            self.get_models_btn,
-            assess_model_row,
-        ) = MainWindow._make_model_picker(self, controller)
+        self.assess_model = MainWindow._make_model_combo(self)
         MainWindow._add_labeled_row(
             assess_form,
             option_specs.MODEL_LABEL,
-            assess_model_row,
+            self.assess_model,
             option_specs.SELF_ASSESS_MODEL_HELP,
         )
 
@@ -1475,7 +1474,12 @@ class ResultsTab(QWidget):
             self.assess_hf_token,
             self.assess_remember_tokens,
             self.assess_clear_saved_tokens_btn,
-        ) = MainWindow._add_credential_block(assess_form, self)
+            self.get_models_btn,
+        ) = MainWindow._add_credential_block(
+            assess_form,
+            self,
+            on_get_models=controller.fetch_openai_models,
+        )
         self.assess_remember_tokens.toggled.connect(
             lambda checked: controller.on_shared_remember_toggled(checked, "assess")
         )
@@ -1608,15 +1612,11 @@ class AnnotateTab(QWidget):
         annotate_runtime_group, annotate_runtime_form = MainWindow._make_group_form(
             "Model and runtime"
         )
-        (
-            self.annotate_model,
-            self.get_models_btn,
-            annotate_model_row,
-        ) = MainWindow._make_model_picker(self, controller)
+        self.annotate_model = MainWindow._make_model_combo(self)
         MainWindow._add_labeled_row(
             annotate_runtime_form,
             option_specs.MODEL_LABEL,
-            annotate_model_row,
+            self.annotate_model,
             option_specs.MODEL_GUI_HELP,
         )
 
@@ -1625,7 +1625,12 @@ class AnnotateTab(QWidget):
             self.annotate_hf_token,
             self.annotate_remember_tokens,
             self.annotate_clear_saved_tokens_btn,
-        ) = MainWindow._add_credential_block(annotate_runtime_form, self)
+            self.get_models_btn,
+        ) = MainWindow._add_credential_block(
+            annotate_runtime_form,
+            self,
+            on_get_models=controller.fetch_openai_models,
+        )
         self.annotate_remember_tokens.toggled.connect(
             lambda checked: controller.on_shared_remember_toggled(
                 checked, "annotate"
@@ -2204,21 +2209,34 @@ class MainWindow(ModelManagerMixin, QMainWindow):
     def _add_credential_block(
         form: QFormLayout,
         parent: QWidget,
-    ) -> tuple[QLineEdit, QLineEdit, QCheckBox, QPushButton]:
-        """API key, Hugging Face token, remember checkbox, and clear button."""
-        key = MainWindow._make_secret_field(parent)
-        MainWindow._add_labeled_row(
-            form,
-            option_specs.OPENAI_KEY_LABEL,
-            key,
-            option_specs.OPENAI_KEY_HELP,
-        )
+        on_get_models=None,
+    ) -> tuple[QLineEdit, QLineEdit, QCheckBox, QPushButton, QPushButton | None]:
+        """Hugging Face token, OpenAI key, remember checkbox, and clear button.
+
+        ``on_get_models`` places Get Models beside the OpenAI key. The Model
+        Manager omits it.
+        """
         token = MainWindow._make_secret_field(parent)
         MainWindow._add_labeled_row(
             form,
             option_specs.HF_TOKEN_LABEL,
             token,
             option_specs.HF_TOKEN_HELP,
+        )
+        key = MainWindow._make_secret_field(parent)
+        MainWindow._configure_form_field(key)
+        get_models_btn = None
+        key_field: QWidget = key
+        if on_get_models is not None:
+            get_models_btn = QPushButton(_GET_MODELS_LABEL, parent)
+            get_models_btn.setToolTip(_GET_MODELS_TOOLTIP)
+            get_models_btn.clicked.connect(on_get_models)
+            key_field = MainWindow._make_field_button_row(key, get_models_btn)
+        MainWindow._add_labeled_row(
+            form,
+            option_specs.OPENAI_KEY_LABEL,
+            key_field,
+            option_specs.OPENAI_KEY_HELP,
         )
         remember = QCheckBox("Remember API keys/tokens", parent)
         remember.setChecked(False)
@@ -2234,7 +2252,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             "Delete API credentials from secure OS-backed storage.",
             accessible_name="Clear saved keys/tokens",
         )
-        return key, token, remember, clear_button
+        return key, token, remember, clear_button, get_models_btn
 
     @staticmethod
     def _ask_clear_saved_keys(parent: QWidget) -> bool:
@@ -2263,17 +2281,10 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         return row
 
     @staticmethod
-    def _make_model_picker(
-        parent: QWidget, controller
-    ) -> tuple[QComboBox, QPushButton, QWidget]:
-        """Model combo, Get Models button, and the row that owns both."""
+    def _make_model_combo(parent: QWidget) -> QComboBox:
         combo = QComboBox(parent)
         MainWindow._configure_form_field(combo)
-        button = QPushButton(_GET_MODELS_LABEL, parent)
-        button.setToolTip(_GET_MODELS_TOOLTIP)
-        button.clicked.connect(controller.fetch_openai_models)
-        row = MainWindow._make_field_button_row(combo, button)
-        return combo, button, row
+        return combo
 
     @staticmethod
     def _make_inline_row(*widgets: QWidget) -> QWidget:

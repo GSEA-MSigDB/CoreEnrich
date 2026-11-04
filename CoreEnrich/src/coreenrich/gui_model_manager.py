@@ -57,6 +57,7 @@ class ModelManagerMixin:
             model_manager_hf_token,
             model_manager_remember_tokens,
             model_manager_clear_saved_tokens_btn,
+            _model_manager_get_models,
         ) = self._add_credential_block(credentials_form, dlg)
         model_manager_key.setText(self.coreenrich_tab.key.text())
         model_manager_hf_token.setText(self.coreenrich_tab.hf_token.text())

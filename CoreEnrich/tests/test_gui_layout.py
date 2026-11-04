@@ -87,8 +87,8 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
 
     host.resize(1100, 900)
     app.processEvents()
-    wide_model = core.model.parentWidget().width()
-    wide_key = core.key.width()
+    wide_model = core.model.width()
+    wide_key = core.key.parentWidget().width()
     wide_zip = core.zip_path.width()
     wide_method = core.method.width()
 
@@ -100,8 +100,8 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
 
     host.resize(520, 720)
     app.processEvents()
-    narrow_model = core.model.parentWidget().width()
-    narrow_key = core.key.width()
+    narrow_model = core.model.width()
+    narrow_key = core.key.parentWidget().width()
     narrow_zip = core.zip_path.width()
 
     assert narrow_model < wide_model
@@ -116,8 +116,8 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     assert annotate.annotate_model.width() >= 80
     assert annotate.annotate_key.width() >= 80
     assert abs(
-        annotate.annotate_model.parentWidget().width()
-        - annotate.annotate_key.width()
+        annotate.annotate_model.width()
+        - annotate.annotate_key.parentWidget().width()
     ) <= 36
 
     tabs.setCurrentIndex(2)
@@ -126,13 +126,13 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     app.processEvents()
     wide_viewer = results.results_viewer.width()
     wide_picker = results._results_picker_row.width()
-    wide_assess_model = results.assess_model.parentWidget().width()
+    wide_assess_model = results.assess_model.width()
     assert wide_viewer > 900
     assert wide_picker > 400
     assert wide_assess_model > 400
     assert abs(
-        results.assess_model.parentWidget().width()
-        - results.assess_key.width()
+        results.assess_model.width()
+        - results.assess_key.parentWidget().width()
     ) <= 36
 
     host.resize(520, 720)
@@ -140,7 +140,7 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     assert results.results_viewer.width() < wide_viewer
     assert results._results_picker_row.width() < wide_picker
     assert results.results_file.width() >= 80
-    assert results.assess_model.parentWidget().width() < wide_assess_model
+    assert results.assess_model.width() < wide_assess_model
     assert results.assess_model.width() >= 80
     assert results.assess_model.currentText() == "phi4"
 
@@ -151,6 +151,33 @@ def test_get_models_buttons_call_the_shared_fetch():
     core = CoreEnrichTab(controller)
     annotate = AnnotateTab(controller)
     results = ResultsTab(controller)
+    assert core.get_models_btn.parentWidget() is core.key.parentWidget()
+    assert annotate.get_models_btn.parentWidget() is annotate.annotate_key.parentWidget()
+    assert results.get_models_btn.parentWidget() is results.assess_key.parentWidget()
+    assert core.model.parentWidget() is not core.get_models_btn.parentWidget()
+
+    def _form_row(widget: QWidget) -> int:
+        host = widget.parentWidget()
+        while host is not None and not isinstance(host.layout(), QFormLayout):
+            host = host.parentWidget()
+        assert isinstance(host, QWidget)
+        form = host.layout()
+        assert isinstance(form, QFormLayout)
+        for row in range(form.rowCount()):
+            item = form.itemAt(row, QFormLayout.ItemRole.FieldRole)
+            field = item.widget() if item is not None else None
+            if field is widget or (
+                field is not None and field.isAncestorOf(widget)
+            ):
+                return row
+        raise AssertionError("field is not in its form")
+
+    for token, key in (
+        (core.hf_token, core.key),
+        (annotate.annotate_hf_token, annotate.annotate_key),
+        (results.assess_hf_token, results.assess_key),
+    ):
+        assert _form_row(token) < _form_row(key)
     core.get_models_btn.click()
     annotate.get_models_btn.click()
     results.get_models_btn.click()

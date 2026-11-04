@@ -70,8 +70,8 @@ Hover any control for the same text in a tooltip.
 | Option | What it does |
 |---|---|
 | **Model** | Default: `gemma4-12b`. Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI chat models need an API key: enter it and click **Get Models** to add that account's current chat models. Prompts for those models are sent to OpenAI. |
-| **OpenAI API key** | Required for hosted models. Optional otherwise. |
 | **Hugging Face token** | Optional; helps with gated or rate-limited model downloads. |
+| **OpenAI API key** | Required for hosted models. Optional otherwise. |
 | **Remember API keys/tokens** | Off by default. When on, Windows stores credentials with DPAPI; macOS uses Keychain. |
 | **Clear saved keys/tokens** | Asks first, then removes stored credentials and the “remember” preference. |
 
