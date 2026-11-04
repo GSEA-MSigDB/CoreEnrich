@@ -42,6 +42,11 @@ def test_app_stylesheet_uses_palette_roles_instead_of_fixed_colors():
     assert "palette(window)" in qss
     assert "palette(highlight)" in qss
     assert "palette(window-text)" in qss
+    assert "QWidget#runProgressFooter" in qss
+    assert "QProgressBar#runProgressBar" in qss
+    assert "QToolButton#backendLogToggle" in qss
+    assert "QToolButton#secretReveal" in qss
+    assert "QLabel#formNote" in qss
     assert "#eef1f4" not in qss
     assert "#555" not in qss
 

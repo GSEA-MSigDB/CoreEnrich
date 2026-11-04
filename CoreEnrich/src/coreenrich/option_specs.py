@@ -407,8 +407,13 @@ SAVE_MODEL_TO_CACHE_SPEC = ToggleOptionSpec(
 MODEL_HELP = (
     "Model to use for analysis: gemma4-12b (Gemma 4 12B via llama.cpp; "
     "default), glm47flash (GLM-4.7-Flash via llama.cpp), qwen36 "
-    "(Qwen3.6-27B via llama.cpp), or OpenAI models per API doc "
-    "(gpt-5.5, gpt-5.4, gpt-5.4-mini; requires API key)."
+    "(Qwen3.6-27B via llama.cpp), or an OpenAI chat model id "
+    "(requires an API key)."
+)
+MODEL_GUI_HELP = (
+    MODEL_HELP
+    + " Enter an API key and click Get Models to add that account's "
+    "current chat models."
 )
 
 ZIP_INPUT_LABEL = "GSEA results"
@@ -492,7 +497,9 @@ SELF_ASSESS_RESULTS_BUTTON_HELP = (
 )
 SELF_ASSESS_MODEL_HELP = (
     "Model used only for post-run self-assessment of the selected report. "
-    "Independent of the CoreEnrich and Annotate analysis model settings."
+    "Independent of the CoreEnrich and Annotate analysis model settings. "
+    "Enter an API key and click Get Models to add that account's current "
+    "chat models."
 )
 
 ANNOTATE_GMT_PLACEHOLDER = "Optional: choose a .gmt file instead of pasting genes."

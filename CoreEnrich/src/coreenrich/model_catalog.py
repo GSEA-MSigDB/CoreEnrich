@@ -10,6 +10,9 @@ from __future__ import annotations
 import ast
 import json
 import re
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Dict
 from urllib.parse import unquote, urlparse
 
@@ -130,7 +133,25 @@ MODEL_ALIASES = {
     "qwen3.6-27b": "qwen3.6-27b",
 }
 
-OPENAI_OFFERED_MODELS = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"]
+_OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
+_OPENAI_LIST_TIMEOUT_SECONDS = 8
+# GET /v1/models lists every model on the account. Chat ids are gpt-*,
+# chatgpt-*, and numbered o-series releases (o1, o3, o4, ...).
+_OPENAI_CHAT_ID = re.compile(r"^(?:gpt-|chatgpt-|o\d)")
+_OPENAI_EXCLUDED_ID_PARTS = (
+    "embed",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "realtime",
+    "transcrib",
+    "audio",
+    "image",
+    "davinci",
+    "babbage",
+    "instruct",
+)
 
 _DEFAULT_OFFERED_LOCAL = ["gemma4-e2b", "gemma4-e4b", "gemma4-12b",
                           "gemma4-26b-a4b", "gemma4-31b", "phi4-mini", "glm-4.7-flash", "qwen3.6-27b"]
@@ -363,10 +384,6 @@ def _build_catalogs() -> tuple[Dict[str, dict], Dict[str, str], list[str]]:
         offered.append(key)
         seen_local_canonical.add(canonical)
 
-    # Keep OpenAI offerings unique in case of accidental duplicates.
-    for key in OPENAI_OFFERED_MODELS:
-        if key not in offered:
-            offered.append(key)
     return llm, aliases, offered
 
 
@@ -458,9 +475,82 @@ def is_local_catalog_model(model: str) -> bool:
 
 
 def is_openai_model_name(model: str) -> bool:
-    """Return True for known or gpt-* OpenAI model identifiers."""
-    if not model:
+    """Return True for a chat-style OpenAI model id.
+
+    The model menu and ``--model`` both use this check. Embeddings, speech,
+    and image ids are excluded. A model list does not have to be fetched
+    first, so the CLI can name a chat model directly.
+    """
+    name = str(model or "").strip().lower()
+    if _OPENAI_CHAT_ID.match(name) is None:
         return False
-    name = str(model).strip()
-    return name in OPENAI_OFFERED_MODELS or name.lower().startswith("gpt-")
+    return not any(part in name for part in _OPENAI_EXCLUDED_ID_PARTS)
+
+
+def offered_model_names(openai_model_ids: list[str] | None = None) -> list[str]:
+    """Local catalog names, then chat ids from an OpenAI model list."""
+    offered = list(OFFERED_MODELS)
+    for model_id in openai_model_ids or []:
+        name = str(model_id or "").strip()
+        if name and name not in offered and is_openai_model_name(name):
+            offered.append(name)
+    return offered
+
+
+def openai_chat_model_ids(payload: dict, *, today: str | None = None) -> list[str]:
+    """Return chat model ids from a ``GET /v1/models`` payload, newest first.
+
+    Models whose ``shutdown_date`` is before ``today`` (UTC ``YYYY-MM-DD``)
+    are omitted. The endpoint itself does not separate chat models from
+    embeddings, speech, or image models.
+    """
+    if today is None:
+        today = datetime.now(timezone.utc).date().isoformat()
+    ranked: list[tuple[int, str]] = []
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not is_openai_model_name(model_id):
+            continue
+        shutdown = item.get("shutdown_date")
+        if isinstance(shutdown, str) and shutdown[:10] < today:
+            continue
+        try:
+            created = int(item.get("created") or 0)
+        except (TypeError, ValueError):
+            created = 0
+        ranked.append((created, model_id))
+    ranked.sort(key=lambda pair: (-pair[0], pair[1]))
+    return list(dict.fromkeys(model_id for _, model_id in ranked))
+
+
+def fetch_openai_model_ids(
+    api_key: str, timeout: float = _OPENAI_LIST_TIMEOUT_SECONDS
+) -> list[str]:
+    """List the account's current chat models. Raises if the key or call fails."""
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("An OpenAI API key is required to list models.")
+    request = urllib.request.Request(
+        _OPENAI_MODELS_URL,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(
+            f"OpenAI model list failed ({exc.code}): {detail}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"OpenAI model list failed: {exc.reason}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("OpenAI model list returned an unexpected payload.")
+    return openai_chat_model_ids(payload)
 

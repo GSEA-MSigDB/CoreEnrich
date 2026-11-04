@@ -31,11 +31,11 @@ See [INSTALL.md](INSTALL.md).
 | Item | What it does |
 |---|---|
 | **Live run output** | Show or hide the panel where model text streams during a run |
-| **Backend log** | Show or hide diagnostics, downloads, and errors |
+| **Backend log** | Show or hide diagnostics, downloads, and errors. The footer **Log** button does the same thing |
 | **Model Manager** | Download, remove, or import local GGUF models |
 | **Help** | CoreEnrich Version and contact link |
 | **Live run output** | The model’s analysis narrative as it is generated. |
-| **Backend log** | Additional diagnostic messages and runtime details primarily used for application debugging |
+| **Backend log** | Diagnostic messages for debugging. It stays collapsed until opened from the footer or the View menu |
 
 Only one analysis can be run at a time.
 
@@ -69,11 +69,11 @@ Hover any control for the same text in a tooltip.
 
 | Option | What it does |
 |---|---|
-| **Model** | Default: `gemma4-12b`. Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI models (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`) need an API key and send prompts to OpenAI. |
+| **Model** | Default: `gemma4-12b`. Local GGUF models (`gemma4-e2b`, `gemma4-e4b`, `gemma4-12b`, `gemma4-26b-a4b`, `gemma4-31b`, `phi4-mini`, `glm-4.7-flash`, `qwen3.6-27b`, plus any you import) run on this computer. OpenAI chat models need an API key: enter it and click **Get Models** to add that account's current chat models. Prompts for those models are sent to OpenAI. |
 | **OpenAI API key** | Required for hosted models. Optional otherwise. |
 | **Hugging Face token** | Optional; helps with gated or rate-limited model downloads. |
 | **Remember API keys/tokens** | Off by default. When on, Windows stores credentials with DPAPI; macOS uses Keychain. |
-| **Clear saved keys/tokens** | Removes stored credentials and the “remember” preference. |
+| **Clear saved keys/tokens** | Asks first, then removes stored credentials and the “remember” preference. |
 
 The first use of a local model downloads its GGUF from Hugging Face (often
 several gigabytes). The **Model Manager** can be used to download and save models prior to analysis runtime.
@@ -159,8 +159,8 @@ or the LERA residual cluster JSON files).
 - **Remove Custom** — delete an imported catalog entry
 - **Refresh** — reload model status from the cache
 
-Catalog models are downloaded at a fixed Hugging Face commit. The run progress
-panel shows the current analysis phase without blocking the rest of the window.
+Catalog models are downloaded at a fixed Hugging Face commit. A slim footer
+shows the current analysis phase without blocking the rest of the window.
 While a run is active, that run's settings cannot be edited and Stop stays available.
 
 From the CLI, `--nes-mode percentile` (the default) reproduces the publication

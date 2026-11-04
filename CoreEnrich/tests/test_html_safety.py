@@ -48,7 +48,7 @@ def test_markdown_html_sanitizer_keeps_safe_link_and_formatting():
 
 
 def test_gui_markdown_path_escapes_raw_html_and_blocks_javascript_links():
-    from coreenrich.lea_gui import _md_to_html
+    from coreenrich.gui_report import _md_to_html
 
     rendered = _md_to_html(
         '<img src="https://attacker.invalid/pixel" onerror="alert(1)">\n\n'
@@ -76,7 +76,7 @@ def test_saved_report_markdown_blocks_active_resources_and_unsafe_links():
 
 
 def test_gui_report_image_cannot_read_outside_report_directory(tmp_path: Path):
-    from coreenrich.lea_gui import _network_image_html
+    from coreenrich.gui_report import _network_image_html
 
     report_root = tmp_path / "report"
     report_root.mkdir()

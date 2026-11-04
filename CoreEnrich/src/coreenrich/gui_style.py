@@ -76,12 +76,68 @@ QWidget#actionBar {
     background: palette(window);
     border-top: 1px solid palette(mid);
 }
+QStatusBar {
+    background: palette(window);
+    border-top: 1px solid palette(mid);
+}
+QStatusBar::item {
+    border: none;
+}
+QWidget#runProgressFooter {
+    background: transparent;
+}
+QLabel#runProgressPhase {
+    font-weight: 600;
+    padding: 0;
+    margin: 0;
+}
+QToolButton#backendLogToggle {
+    border: none;
+    font-weight: 600;
+    padding: 0 4px;
+    color: palette(window-text);
+    background: transparent;
+}
+QToolButton#backendLogToggle:hover,
+QToolButton#backendLogToggle:checked {
+    background: palette(alternate-base);
+    border-radius: 3px;
+}
+QToolButton#secretReveal {
+    border: none;
+    padding: 0 6px;
+    color: palette(window-text);
+    background: transparent;
+}
+QToolButton#secretReveal:hover,
+QToolButton#secretReveal:checked {
+    background: palette(alternate-base);
+    border-radius: 3px;
+}
+QProgressBar#runProgressBar {
+    min-height: 14px;
+    max-height: 14px;
+    border: 1px solid palette(mid);
+    border-radius: 2px;
+    background: palette(base);
+    text-align: center;
+}
+QProgressBar#runProgressBar::chunk {
+    background: palette(highlight);
+    border-radius: 1px;
+}
 QLabel#statusHint {
     color: palette(window-text);
     background: palette(alternate-base);
     border: 1px solid palette(mid);
     border-radius: 6px;
     padding: 8px 10px;
+}
+QLabel#formNote {
+    color: palette(window-text);
+    background: transparent;
+    border: none;
+    padding: 0;
 }
 QToolButton#sectionToggle {
     border: none;

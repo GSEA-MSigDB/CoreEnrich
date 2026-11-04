@@ -5,14 +5,19 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import coreenrich.option_specs as option_specs
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QDockWidget,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
+    QLineEdit,
+    QMessageBox,
     QScrollArea,
     QSizePolicy,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -81,19 +86,20 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
 
     host.resize(1100, 900)
     app.processEvents()
-    wide_model = core.model.width()
+    wide_model = core.model.parentWidget().width()
     wide_key = core.key.width()
     wide_zip = core.zip_path.width()
     wide_method = core.method.width()
 
     assert wide_model > 400
+    assert core.model.width() > 200
     assert wide_zip > 200
     assert _same_column_width(wide_model, wide_key)
     assert _same_column_width(wide_method, wide_key)
 
     host.resize(520, 720)
     app.processEvents()
-    narrow_model = core.model.width()
+    narrow_model = core.model.parentWidget().width()
     narrow_key = core.key.width()
     narrow_zip = core.zip_path.width()
 
@@ -101,13 +107,17 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     assert narrow_key < wide_key
     assert narrow_zip < wide_zip
     assert narrow_zip >= 80
+    assert core.model.width() >= 80
     assert _same_column_width(narrow_model, narrow_key, slack=36)
 
     tabs.setCurrentIndex(1)
     app.processEvents()
     assert annotate.annotate_model.width() >= 80
     assert annotate.annotate_key.width() >= 80
-    assert abs(annotate.annotate_model.width() - annotate.annotate_key.width()) <= 36
+    assert abs(
+        annotate.annotate_model.parentWidget().width()
+        - annotate.annotate_key.width()
+    ) <= 36
 
     tabs.setCurrentIndex(2)
     results._assess_section_toggle.setChecked(True)
@@ -115,20 +125,41 @@ def test_form_fields_stretch_and_shrink_when_window_resizes():
     app.processEvents()
     wide_viewer = results.results_viewer.width()
     wide_picker = results._results_picker_row.width()
-    wide_assess_model = results.assess_model.width()
+    wide_assess_model = results.assess_model.parentWidget().width()
     assert wide_viewer > 900
     assert wide_picker > 400
     assert wide_assess_model > 400
-    assert abs(results.assess_model.width() - results.assess_key.width()) <= 36
+    assert abs(
+        results.assess_model.parentWidget().width()
+        - results.assess_key.width()
+    ) <= 36
 
     host.resize(520, 720)
     app.processEvents()
     assert results.results_viewer.width() < wide_viewer
     assert results._results_picker_row.width() < wide_picker
     assert results.results_file.width() >= 80
-    assert results.assess_model.width() < wide_assess_model
+    assert results.assess_model.parentWidget().width() < wide_assess_model
     assert results.assess_model.width() >= 80
     assert results.assess_model.currentText() == "phi4"
+
+
+def test_get_models_buttons_call_the_shared_fetch():
+    _qt_app()
+    controller = MagicMock()
+    core = CoreEnrichTab(controller)
+    annotate = AnnotateTab(controller)
+    results = ResultsTab(controller)
+    core.get_models_btn.click()
+    annotate.get_models_btn.click()
+    results.get_models_btn.click()
+    assert controller.fetch_openai_models.call_count == 3
+    assert core.get_models_btn.text() == "Get Models"
+    results.set_run_configuration_enabled(False)
+    assert results.get_models_btn.isEnabled() is False
+    assert results.assess_model.isEnabled() is False
+    results.set_run_configuration_enabled(True)
+    assert results.get_models_btn.isEnabled() is True
 
 
 def test_run_action_stays_outside_the_scroll_area():
@@ -162,7 +193,7 @@ def test_advanced_options_start_collapsed():
         results.assess_save_model_to_cache.isChecked()
         is option_specs.SAVE_MODEL_TO_CACHE_SPEC.gui_default
     )
-    assert core.filter_preview.objectName() == "statusHint"
+    assert core.filter_preview.objectName() == "formNote"
 
 
 def test_lera_controls_hidden_until_experimental_enabled():
@@ -222,6 +253,42 @@ def test_preferred_window_size_fits_1080p_screens():
     assert live + backend <= 160
 
 
+def test_run_progress_footer_is_a_single_row():
+    app = _qt_app()
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    footer, phase, operation, bar, log_button = MainWindow._make_run_progress_footer()
+    layout.addWidget(footer)
+    host.resize(640, 200)
+    host.show()
+    app.processEvents()
+
+    assert footer.objectName() == "runProgressFooter"
+    assert isinstance(footer, QWidget)
+    assert not isinstance(footer, QDockWidget)
+    assert isinstance(footer.layout(), QHBoxLayout)
+    assert phase.wordWrap() is False
+    assert operation.wordWrap() is False
+    assert phase.text() == "Idle"
+    assert bar.objectName() == "runProgressBar"
+    assert bar.maximumHeight() <= 16
+    assert bar.width() <= 200
+    assert isinstance(log_button, QToolButton)
+    assert log_button.text() == "Log"
+    assert log_button.isCheckable() is True
+    assert log_button.isChecked() is False
+    assert log_button.arrowType() == Qt.ArrowType.RightArrow
+    assert footer.layout().itemAt(0).widget() is log_button
+
+    phase.setText("Completed: Clustering genes (120.4s)")
+    operation.setText("Comparing gene sets\n" + ("against the collection " * 20))
+    app.processEvents()
+    assert footer.height() <= 36
+    assert bar.height() <= 16
+    assert phase.height() <= 36
+    assert operation.height() <= 36
+
+
 def test_form_groups_scroll_instead_of_clipping_when_short():
     app = _qt_app()
     host, tabs, core, _annotate, _results = _build_tabs()
@@ -252,6 +319,58 @@ def test_form_groups_scroll_instead_of_clipping_when_short():
     assert core.action_bar.isVisible()
     assert core.run_btn.isVisible()
     assert core.run_btn.height() >= 20
+
+
+def test_secret_field_starts_masked_and_can_be_revealed():
+    app = _qt_app()
+    host = QWidget()
+    field = MainWindow._make_secret_field(host)
+    layout = QVBoxLayout(host)
+    layout.addWidget(field)
+    host.resize(420, 80)
+    host.show()
+    app.processEvents()
+
+    field.setText("sk-test")
+    reveal = field.findChild(QToolButton, "secretReveal")
+    assert reveal is not None
+    assert reveal.parent() is field
+    assert field.minimumWidth() > reveal.width()
+    assert field.textMargins().right() >= reveal.width()
+    assert field.textMargins().right() < field.minimumWidth()
+    assert field.echoMode() == QLineEdit.EchoMode.Password
+    assert reveal.text() == "Show"
+    assert reveal.isChecked() is False
+    reveal.click()
+    app.processEvents()
+    assert field.echoMode() == QLineEdit.EchoMode.Normal
+    assert field.text() == "sk-test"
+    assert reveal.text() == "Hide"
+    reveal.click()
+    app.processEvents()
+    assert field.echoMode() == QLineEdit.EchoMode.Password
+    assert reveal.text() == "Show"
+
+
+def test_clear_saved_keys_confirmation_defaults_to_keeping_them(monkeypatch):
+    captured: dict = {}
+
+    def fake_question(parent, title, text, buttons, default):
+        captured["parent"] = parent
+        captured["title"] = title
+        captured["text"] = text
+        captured["buttons"] = buttons
+        captured["default"] = default
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
+    parent = QWidget()
+    assert MainWindow._ask_clear_saved_keys(parent) is False
+    assert captured["title"] == "Clear saved keys"
+    assert "secure storage" in captured["text"]
+    assert captured["default"] == QMessageBox.StandardButton.No
+    assert QMessageBox.StandardButton.Yes in captured["buttons"]
+    assert QMessageBox.StandardButton.No in captured["buttons"]
 
 
 def test_clear_saved_keys_button_does_not_pass_the_click_flag():
