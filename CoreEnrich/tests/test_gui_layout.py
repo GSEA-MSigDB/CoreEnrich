@@ -5,7 +5,8 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import coreenrich.option_specs as option_specs
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
+from PySide6.QtGui import QAction, QHelpEvent
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -278,7 +279,23 @@ def test_run_progress_footer_is_a_single_row():
     assert log_button.isCheckable() is True
     assert log_button.isChecked() is False
     assert log_button.arrowType() == Qt.ArrowType.RightArrow
+    assert log_button.toolTip() == ""
+    assert log_button.statusTip() == ""
+    assert log_button.accessibleDescription() == "Show the backend log."
     assert footer.layout().itemAt(0).widget() is log_button
+
+    action = QAction("Backend &log")
+    action.setCheckable(True)
+    action.setIconText("Log")
+    log_button.setDefaultAction(action)
+    action.setChecked(True)
+    app.processEvents()
+    tip = QHelpEvent(
+        QEvent.Type.ToolTip,
+        QPoint(2, 2),
+        log_button.mapToGlobal(QPoint(2, 2)),
+    )
+    assert app.sendEvent(log_button, tip) is True
 
     phase.setText("Completed: Clustering genes (120.4s)")
     operation.setText("Comparing gene sets\n" + ("against the collection " * 20))

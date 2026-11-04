@@ -62,6 +62,8 @@ from coreenrich.workflow import CONTROL_TOKEN_ENV
 from coreenrich.resource_limits import CANCEL_REQUEST_FILENAME
 from PySide6.QtCore import (
     QByteArray,
+    QEvent,
+    QObject,
     QProcess,
     QProcessEnvironment,
     QSettings,
@@ -1785,6 +1787,15 @@ class _ElidingLabel(QLabel):
             painter.end()
 
 
+class _FooterButtonTipFilter(QObject):
+    """The footer is at the screen edge, where a tooltip popup covers the click."""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            return True
+        return super().eventFilter(watched, event)
+
+
 class _SecretLineEdit(QLineEdit):
     """Masked text field with a show/hide control inside the edit itself."""
 
@@ -2472,9 +2483,15 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         button.setArrowType(
             Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
         )
-        button.setToolTip(
+        # A popup here covers this button. The label and accessible text carry the meaning.
+        button.setToolTip("")
+        button.setStatusTip("")
+        button.setAccessibleDescription(
             "Hide the backend log." if expanded else "Show the backend log."
         )
+        if not button.property("leaNoFooterToolTip"):
+            button.installEventFilter(_FooterButtonTipFilter(button))
+            button.setProperty("leaNoFooterToolTip", True)
 
     @staticmethod
     def _make_run_progress_footer() -> tuple[
@@ -2885,9 +2902,6 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             if expanded:
                 height = self._default_dock_heights(self.height())[1]
                 self.resizeDocks([dock], [height], Qt.Orientation.Vertical)
-            tip = "Hide the backend log." if expanded else "Show the backend log."
-            self._act_backend_log.setToolTip(tip)
-            self._act_backend_log.setStatusTip(tip)
             if self._act_backend_log.isChecked() != expanded:
                 self._act_backend_log.setChecked(expanded)
             self._style_backend_log_button(self._btn_backend_log, expanded=expanded)
