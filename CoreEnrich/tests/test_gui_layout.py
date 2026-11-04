@@ -285,9 +285,9 @@ def test_run_progress_footer_is_a_single_row():
     app = _qt_app()
     host = QWidget()
     layout = QVBoxLayout(host)
-    footer, phase, operation, bar, log_button = MainWindow._make_run_progress_footer()
+    footer, status, bar, log_button = MainWindow._make_run_progress_footer()
     layout.addWidget(footer)
-    host.resize(640, 200)
+    host.resize(900, 200)
     host.show()
     app.processEvents()
 
@@ -295,9 +295,9 @@ def test_run_progress_footer_is_a_single_row():
     assert isinstance(footer, QWidget)
     assert not isinstance(footer, QDockWidget)
     assert isinstance(footer.layout(), QHBoxLayout)
-    assert phase.wordWrap() is False
-    assert operation.wordWrap() is False
-    assert phase.text() == "Idle"
+    assert status.wordWrap() is False
+    assert status.text() == "Analysis Progress: Idle"
+    assert status.alignment() & Qt.AlignmentFlag.AlignRight
     assert bar.objectName() == "runProgressBar"
     assert bar.maximumHeight() <= 16
     assert bar.width() <= 200
@@ -309,7 +309,13 @@ def test_run_progress_footer_is_a_single_row():
     assert log_button.toolTip() == ""
     assert log_button.statusTip() == ""
     assert log_button.accessibleDescription() == "Show the backend log."
-    assert footer.layout().itemAt(0).widget() is log_button
+    footer_layout = footer.layout()
+    assert footer_layout.itemAt(0).widget() is log_button
+    assert footer_layout.itemAt(1).spacerItem() is not None
+    assert footer_layout.itemAt(2).widget() is status
+    assert footer_layout.itemAt(3).widget() is bar
+    assert status.x() > log_button.geometry().right()
+    assert bar.x() - status.geometry().right() <= 14
 
     action = QAction("Backend &log")
     action.setCheckable(True)
@@ -324,13 +330,15 @@ def test_run_progress_footer_is_a_single_row():
     )
     assert app.sendEvent(log_button, tip) is True
 
-    phase.setText("Completed: Clustering genes (120.4s)")
-    operation.setText("Comparing gene sets\n" + ("against the collection " * 20))
+    status.setText(
+        "Analysis Progress: Completed: Clustering genes — Comparing gene sets "
+        + ("against the collection " * 20)
+    )
     app.processEvents()
     assert footer.height() <= 36
     assert bar.height() <= 16
-    assert phase.height() <= 36
-    assert operation.height() <= 36
+    assert status.height() <= 36
+    assert bar.x() - status.geometry().right() <= 14
 
 
 def test_form_groups_scroll_instead_of_clipping_when_short():

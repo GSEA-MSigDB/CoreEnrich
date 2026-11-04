@@ -36,6 +36,7 @@ from coreenrich.gui_run import (
     find_report_in_output_dir,
     find_reports_in_output_dir,
     visible_worker_stderr,
+    format_run_progress_text,
     parse_output_directory_marker,
     parse_progress_marker,
     parse_workflow_error_marker,
@@ -1751,8 +1752,15 @@ class AnnotateTab(QWidget):
 class _ElidingLabel(QLabel):
     """One-line label that ellipsizes instead of widening or wrapping the footer."""
 
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        max_hint: int = 240,
+    ) -> None:
         super().__init__(text, parent)
+        self._max_hint = max(0, int(max_hint))
         self.setWordWrap(False)
         self.setMinimumWidth(0)
         self.setTextFormat(Qt.TextFormat.PlainText)
@@ -1763,7 +1771,7 @@ class _ElidingLabel(QLabel):
 
     def sizeHint(self) -> QSize:
         metrics = self.fontMetrics()
-        width = min(metrics.horizontalAdvance(self.text()) + 2, 240)
+        width = min(metrics.horizontalAdvance(self.text()) + 2, self._max_hint)
         return QSize(width, metrics.height())
 
     def paintEvent(self, event) -> None:
@@ -1783,9 +1791,12 @@ class _ElidingLabel(QLabel):
                 Qt.TextElideMode.ElideRight,
                 max(0, self.width()),
             )
+            horizontal = self.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
+            if not int(horizontal):
+                horizontal = Qt.AlignmentFlag.AlignLeft
             painter.drawText(
                 self.rect(),
-                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                int(Qt.AlignmentFlag.AlignVCenter | horizontal),
                 text,
             )
         finally:
@@ -2506,22 +2517,22 @@ class MainWindow(ModelManagerMixin, QMainWindow):
 
     @staticmethod
     def _make_run_progress_footer() -> tuple[
-        QWidget, _ElidingLabel, _ElidingLabel, QProgressBar, QToolButton
+        QWidget, _ElidingLabel, QProgressBar, QToolButton
     ]:
-        """Single-row status: log disclosure, phase, operation, and progress."""
+        """Single-row status: log on the left, analysis progress beside the bar."""
         log_button = QToolButton()
         log_button.setText("Log")
         log_button.setCheckable(True)
         log_button.setChecked(False)
         log_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         MainWindow._style_backend_log_button(log_button, expanded=False)
-        phase = _ElidingLabel("Idle")
-        phase.setObjectName("runProgressPhase")
-        phase.setAccessibleName("Run phase")
-        operation = _ElidingLabel("")
-        operation.setObjectName("runProgressOperation")
-        operation.setAccessibleName("Run operation")
-        operation.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        status = _ElidingLabel("Analysis Progress: Idle", max_hint=1200)
+        status.setObjectName("runProgressPhase")
+        status.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        status.setAccessibleName(status.text())
+        status.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         bar = QProgressBar()
         bar.setObjectName("runProgressBar")
         bar.setAccessibleName("Run progress")
@@ -2541,21 +2552,21 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         layout.setSpacing(10)
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(log_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addWidget(phase, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addWidget(operation, 1, Qt.AlignmentFlag.AlignVCenter)
+        layout.addStretch(1)
+        layout.addWidget(status, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(bar, 0, Qt.AlignmentFlag.AlignVCenter)
-        return footer, phase, operation, bar, log_button
+        return footer, status, bar, log_button
 
     def _install_run_progress_footer(self) -> None:
-        footer, phase, operation, bar, log_button = self._make_run_progress_footer()
-        self._run_phase_label = phase
-        self._run_operation_label = operation
+        footer, status, bar, log_button = self._make_run_progress_footer()
+        self._run_status_label = status
+        self._analysis_progress_text = status.text()
         self._run_progress = bar
         self._btn_backend_log = log_button
         self._backend_log_updating = False
-        status = self.statusBar()
-        status.setSizeGripEnabled(True)
-        status.addWidget(footer, 1)
+        status_bar = self.statusBar()
+        status_bar.setSizeGripEnabled(True)
+        status_bar.addWidget(footer, 1)
 
     def _setup_output_docks(self) -> None:
         self._install_run_progress_footer()
@@ -3181,8 +3192,9 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         if self._is_any_run_active():
             return
         self._footer_note = message
-        self._run_operation_label.setText(message)
-        self._run_operation_label.setToolTip(message)
+        self._run_status_label.setText(message)
+        self._run_status_label.setToolTip(message)
+        self._run_status_label.setAccessibleName(message)
         timer = getattr(self, "_footer_note_timer", None)
         if timer is None:
             timer = QTimer(self)
@@ -3196,11 +3208,16 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self._footer_note = ""
         if (
             note
-            and self._run_operation_label.text() == note
+            and self._run_status_label.text() == note
             and not self._is_any_run_active()
         ):
-            self._run_operation_label.setText("")
-            self._run_operation_label.setToolTip("")
+            restored = (
+                getattr(self, "_analysis_progress_text", "")
+                or "Analysis Progress: Idle"
+            )
+            self._run_status_label.setText(restored)
+            self._run_status_label.setToolTip(restored)
+            self._run_status_label.setAccessibleName(restored)
 
     def clear_saved_tokens(self, wipe_fields=True, notify=True):
         if notify and not self._ask_clear_saved_keys(
@@ -3798,14 +3815,37 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         if has_more:
             self._ui_append_timer.start(10)
 
-    def _set_run_progress_labels(self, phase: str, operation: str) -> None:
-        shown_operation = " ".join(operation.split())
-        self._run_phase_label.setText(phase)
-        self._run_operation_label.setText(shown_operation)
-        self._run_phase_label.setToolTip(phase)
-        self._run_operation_label.setToolTip(operation.strip())
-        summary = phase if not operation.strip() else f"{phase}: {operation.strip()}"
-        self._run_progress.setToolTip(summary)
+    def _show_analysis_progress(self, text: str) -> None:
+        self._analysis_progress_text = text
+        self._footer_note = ""
+        timer = getattr(self, "_footer_note_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        self._run_status_label.setText(text)
+        self._run_status_label.setToolTip(text)
+        self._run_status_label.setAccessibleName(text)
+        self._run_progress.setToolTip(text)
+
+    def _set_run_progress_labels(
+        self,
+        phase: str,
+        operation: str,
+        *,
+        status: str = "",
+        completed: object = None,
+        total: object = None,
+        elapsed_s: object = None,
+    ) -> None:
+        self._show_analysis_progress(
+            format_run_progress_text(
+                phase,
+                operation,
+                status=status,
+                completed=completed,
+                total=total,
+                elapsed_s=elapsed_s,
+            )
+        )
 
     def _show_run_meter(
         self,
@@ -3835,12 +3875,17 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         if status == "failed":
             phase_text = f"Failed: {phase}"
         elif status == "completed":
-            elapsed = progress.get("elapsed_s")
-            suffix = f" ({float(elapsed):.1f}s)" if isinstance(elapsed, (int, float)) else ""
-            phase_text = f"Completed: {phase}{suffix}"
+            phase_text = f"Completed: {phase}"
         else:
             phase_text = phase
-        self._set_run_progress_labels(phase_text, operation)
+        self._set_run_progress_labels(
+            phase_text,
+            operation,
+            status=status,
+            completed=completed,
+            total=total,
+            elapsed_s=progress.get("elapsed_s"),
+        )
         if (
             isinstance(completed, int)
             and not isinstance(completed, bool)
@@ -3860,7 +3905,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             "failed": "Failed",
         }
         label = labels.get(state, state)
-        self._set_run_progress_labels(label, detail)
+        self._set_run_progress_labels(label, detail, status=state)
         self._show_run_meter(
             maximum=100,
             value=100 if state == "completed" else 0,

@@ -168,6 +168,110 @@ def progress_bar_counts(completed: int, total: int) -> tuple[int, int, str]:
     return 100, percent, f"{percent}%"
 
 
+def format_elapsed_seconds(elapsed_s: object) -> str:
+    """Compact duration for the analysis progress line. Empty under one second."""
+    if isinstance(elapsed_s, bool) or not isinstance(elapsed_s, (int, float)):
+        return ""
+    seconds = float(elapsed_s)
+    if seconds < 1:
+        return ""
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    whole = int(round(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    minutes, secs = divmod(whole, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    return f"{minutes}m {secs:02d}s"
+
+
+def format_count_detail(completed: object, total: object) -> str:
+    """Human count for the progress line, or a percent when the total is huge."""
+    if (
+        isinstance(completed, bool)
+        or isinstance(total, bool)
+        or not isinstance(completed, int)
+        or not isinstance(total, int)
+        or total <= 0
+    ):
+        return ""
+    _maximum, _value, label = progress_bar_counts(completed, total)
+    if not label:
+        return ""
+    if label.endswith("%"):
+        return label
+    done = min(total, max(0, completed))
+    percent = min(100, max(0, int(100 * done / total)))
+    if 0 < percent < 100:
+        return f"{done} of {total} ({percent}%)"
+    return f"{done} of {total}"
+
+
+def _operation_includes_count(operation: str, completed: object, total: object) -> bool:
+    """True when the operation text already states this completed/total pair."""
+    if not operation:
+        return False
+    if (
+        isinstance(completed, int)
+        and not isinstance(completed, bool)
+        and isinstance(total, int)
+        and not isinstance(total, bool)
+        and f"{completed}/{total}" in operation.replace(" ", "")
+    ):
+        return True
+    return (
+        "/" in operation
+        and "%" in operation
+        and any(unit in operation for unit in ("KB", "MB", "GB"))
+    )
+
+
+def format_run_progress_text(
+    phase: str,
+    operation: str = "",
+    *,
+    status: str = "",
+    completed: object = None,
+    total: object = None,
+    elapsed_s: object = None,
+) -> str:
+    """One-line analysis status shown beside the progress bar.
+
+    The line always starts with ``Analysis Progress``. Counts, percent, and
+    elapsed time are included when the progress event actually has them.
+    """
+    phase_text = " ".join((phase or "Analysis").split()) or "Analysis"
+    operation_text = " ".join((operation or "").split())
+    parts = [phase_text]
+    if operation_text and operation_text.casefold() != phase_text.casefold():
+        parts.append(operation_text)
+    extras: list[str] = []
+    count = ""
+    if not _operation_includes_count(operation_text, completed, total):
+        count = format_count_detail(completed, total)
+    if count:
+        extras.append(count)
+    elapsed = format_elapsed_seconds(elapsed_s)
+    if (
+        not elapsed
+        and status in {"completed", "failed"}
+        and isinstance(elapsed_s, (int, float))
+        and not isinstance(elapsed_s, bool)
+        and elapsed_s >= 0
+    ):
+        elapsed = f"{float(elapsed_s):.1f}s"
+    if elapsed:
+        extras.append(elapsed)
+    if status == "heartbeat" and not count:
+        extras.append("still running")
+    body = " — ".join(parts)
+    if extras:
+        body = f"{body} · " + " · ".join(extras)
+    return f"Analysis Progress: {body}"
+
+
 def parse_progress_marker(
     text: str, *, expected_token: str | None = None
 ) -> dict | None:

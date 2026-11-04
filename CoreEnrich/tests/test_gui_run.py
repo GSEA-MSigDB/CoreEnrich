@@ -15,6 +15,7 @@ from coreenrich.gui_run import (
     find_reports_in_output_dir,
     parse_output_directory_marker,
     visible_worker_stderr,
+    format_run_progress_text,
     parse_workflow_error_marker,
     progress_bar_counts,
     run_completed_successfully,
@@ -299,6 +300,94 @@ def test_json_partial_status_blocks_legacy_zero_exit_success(tmp_path):
 
 def test_progress_bar_counts_stay_exact_for_small_totals():
     assert progress_bar_counts(3, 12) == (12, 3, "3/12")
+
+
+def test_analysis_progress_text_is_prefixed_and_includes_counts():
+    assert format_run_progress_text("Idle") == "Analysis Progress: Idle"
+    assert (
+        format_run_progress_text(
+            "Cluster annotation",
+            "BRCA_UP",
+            status="progress",
+            completed=4,
+            total=18,
+            elapsed_s=125,
+        )
+        == "Analysis Progress: Cluster annotation — BRCA_UP · 4 of 18 (22%) · 2m 05s"
+    )
+    assert (
+        format_run_progress_text(
+            "Starting",
+            "Preparing the analysis",
+            status="start",
+            elapsed_s=0.2,
+        )
+        == "Analysis Progress: Starting — Preparing the analysis"
+    )
+    assert (
+        format_run_progress_text(
+            "Completed: Output generation",
+            "",
+            status="completed",
+            elapsed_s=3.2,
+        )
+        == "Analysis Progress: Completed: Output generation · 3.2s"
+    )
+    assert (
+        format_run_progress_text(
+            "Completed: Input validation",
+            "checking files and settings",
+            status="completed",
+            elapsed_s=0.4,
+        )
+        == "Analysis Progress: Completed: Input validation — checking files and settings · 0.4s"
+    )
+
+
+def test_analysis_progress_text_keeps_download_detail_without_raw_bytes():
+    assert (
+        format_run_progress_text(
+            "Model availability",
+            "1.2 GB / 6.0 GB (20%)",
+            status="progress",
+            completed=1_200_000_000,
+            total=6_000_000_000,
+            elapsed_s=12.2,
+        )
+        == "Analysis Progress: Model availability — 1.2 GB / 6.0 GB (20%) · 12s"
+    )
+    assert (
+        format_run_progress_text(
+            "Model availability",
+            "",
+            completed=1_200_000_000,
+            total=6_000_000_000,
+        )
+        == "Analysis Progress: Model availability · 20%"
+    )
+
+
+def test_analysis_progress_heartbeat_notes_a_quiet_phase():
+    assert (
+        format_run_progress_text(
+            "Model initialization",
+            "llama",
+            status="heartbeat",
+            elapsed_s=45,
+        )
+        == "Analysis Progress: Model initialization — llama · 45s · still running"
+    )
+    assert (
+        format_run_progress_text(
+            "Cluster annotation",
+            "BRCA_UP",
+            status="heartbeat",
+            completed=4,
+            total=18,
+            elapsed_s=45,
+        )
+        == "Analysis Progress: Cluster annotation — BRCA_UP · 4 of 18 (22%) · 45s"
+    )
 
 
 def test_progress_bar_counts_scale_byte_totals_that_overflow_qt():
