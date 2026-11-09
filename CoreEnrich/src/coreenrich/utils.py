@@ -16,6 +16,7 @@ from coreenrich.lea_paths import (
     humannet_tsv_path,
     promote_saved_humannet,
     read_humannet_stamp,
+    replace_file,
     write_humannet_stamp,
 )
 
@@ -142,7 +143,7 @@ def _download_file_with_ssl_fallback(
                             f"Download exceeds the {max_bytes} byte size limit."
                         )
                     out.write(chunk)
-        os.replace(partial, destination)
+        replace_file(partial, destination)
     finally:
         partial.unlink(missing_ok=True)
 
@@ -468,7 +469,7 @@ def _refresh_humannet_file(tsv: Path) -> None:
         decompress_gzip_limited(gz_path, incoming, max_bytes=HUMANNET_MAX_BYTES)
         if not _usable_saved_network(incoming):
             raise OSError("HumanNet download was empty.")
-        os.replace(incoming, tsv)
+        replace_file(incoming, tsv)
     finally:
         incoming.unlink(missing_ok=True)
         gz_path.unlink(missing_ok=True)
@@ -579,7 +580,7 @@ def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
     weights = []
     genes = set()
 
-    with open(tsv_path, "r") as f:
+    with open(tsv_path, "r", encoding="utf-8") as f:
         for line_number, line in enumerate(f, 1):
             if line_number % 10_000 == 0:
                 check_run_budget()

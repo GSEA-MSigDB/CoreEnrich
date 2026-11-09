@@ -172,6 +172,35 @@ def get_network_cache_dir() -> Path:
     return d
 
 
+# Windows error codes for a file that is briefly locked by another program.
+_WIN_REPLACE_ERRORS = frozenset({5, 32, 33})
+
+
+def replace_file(
+    src: Path,
+    dest: Path,
+    *,
+    attempts: int = 6,
+    sleeper=time.sleep,
+) -> None:
+    """Replace ``dest`` with ``src`` in the same directory.
+
+    A Windows sharing violation is retried. CoreEnrich closes the network
+    file before replacing it, so this covers a short lock such as antivirus.
+    """
+    delay = 0.05
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in _WIN_REPLACE_ERRORS or attempt + 1 == attempts:
+                raise
+            sleeper(delay)
+            delay = min(delay * 2, 0.4)
+
+
 def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     """Write ``text`` to ``path`` via a same-directory replace."""
     path = Path(path)
@@ -184,7 +213,7 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        replace_file(Path(tmp), path)
     except Exception:
         try:
             os.unlink(tmp)
@@ -271,7 +300,7 @@ def promote_saved_humannet() -> Path | None:
             temporary = dest.with_name(dest.name + ".promote")
             try:
                 shutil.copyfile(newest, temporary)
-                os.replace(temporary, dest)
+                replace_file(temporary, dest)
             except OSError:
                 temporary.unlink(missing_ok=True)
     if dest.is_file():

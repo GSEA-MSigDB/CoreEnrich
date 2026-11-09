@@ -235,3 +235,29 @@ def test_humannet_promotion_replaces_a_symlink_without_following_it(
     assert not lea_paths.Path(kept).is_symlink()
     assert outside.read_text(encoding="utf-8") == "secret\n"
     assert not (root / "sessions").exists()
+
+
+def test_replace_file_retries_a_windows_sharing_violation(tmp_path):
+    dest = tmp_path / "HumanNet-FN.symbol.tsv"
+    dest.write_bytes(b"old\n")
+    src = tmp_path / "incoming"
+    src.write_bytes(b"new\n")
+    calls = {"n": 0}
+    real_replace = lea_paths.os.replace
+
+    def flaky(src_path, dest_path):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            exc = PermissionError(13, "The process cannot access the file")
+            exc.winerror = 32
+            raise exc
+        real_replace(src_path, dest_path)
+
+    lea_paths.os.replace = flaky
+    try:
+        lea_paths.replace_file(src, dest, sleeper=lambda _delay: None)
+    finally:
+        lea_paths.os.replace = real_replace
+
+    assert calls["n"] == 3
+    assert dest.read_bytes() == b"new\n"
