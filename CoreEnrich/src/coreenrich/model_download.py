@@ -616,7 +616,11 @@ def resolve_snapshot_file(
     revision: str,
     filename: str,
 ) -> Path:
-    """Return the file under ``snapshots/<commit>/<filename>``."""
+    """Return ``snapshots/<commit>/<filename>``.
+
+    On macOS and Linux that path is a symlink to the one Hub blob. The
+    blob is not copied.
+    """
     if is_mutable_revision(revision):
         raise ModelCacheIntegrityError(
             "Refusing to use mutable model revision "

@@ -157,7 +157,18 @@ def _io_smoke_main() -> None:
 
         matplotlib.use("Agg", force=True)
         import matplotlib.pyplot as plt  # noqa: F401
-        from PIL import Image  # noqa: F401
+        # Pillow 12 swallows a failed `from . import _imaging` unless the
+        # message starts with "The _imaging extension", so `from PIL import
+        # Image` can succeed while the extension never loaded.
+        import PIL._imaging as imaging
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo  # noqa: F401
+
+        if getattr(Image, "core", None) is not imaging:
+            raise RuntimeError(
+                "Pillow Image.core is not the _imaging extension "
+                f"({getattr(Image, 'core', None)!r})."
+            )
     except Exception as exc:
         diag(f"RUNTIME_MPL_PIL_OK=0 ERR={exc!r}")
         raise SystemExit(1) from exc

@@ -34,13 +34,15 @@ if not _INTERNALS_DIR.is_dir():
 _DARWIN = sys.platform == "darwin"
 sys.path.insert(0, str(_SPEC_DIR))
 try:
-    from build_utils import get_pyinstaller_assets
+    from build_utils import FROZEN_PURE_MODULES, get_pyinstaller_assets
 except Exception as e:
     raise RuntimeError(f"Failed to import build_utils from {_SPEC_DIR}: {e}") from e
 
 datas, binaries, hiddenimports = get_pyinstaller_assets(_SPEC_DIR, _PROJECT_ROOT, _INTERNALS_DIR)
 if not hiddenimports:
     raise RuntimeError("PyInstaller asset collection returned no hiddenimports; refusing to freeze an empty bundle.")
+if not FROZEN_PURE_MODULES:
+    raise RuntimeError("Required frozen pure modules are empty; refusing to freeze.")
 
 a = Analysis(
     ["lea_launcher.py"],
@@ -76,6 +78,18 @@ a = Analysis(
     noarchive=False,
     optimize=1,
 )
+
+# Hidden imports that fail to resolve are warnings. matplotlib imports these
+# at module load, and the frozen importer only finds them if they are in the
+# PYZ. A data-file copy under Contents/Resources is not an importable module.
+_pure_names = {str(_entry[0]) for _entry in a.pure}
+_missing_pure = [name for name in FROZEN_PURE_MODULES if name not in _pure_names]
+if _missing_pure:
+    raise RuntimeError(
+        "These modules were not collected into the PYZ archive: "
+        + ", ".join(_missing_pure)
+        + ". matplotlib imports them at startup."
+    )
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

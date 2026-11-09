@@ -126,6 +126,187 @@ def test_new_revision_invalidates_repo_fit_cache(isolated_cache: Path):
     assert get_cached_fit_for_model(repo_id) is None
 
 
+def _blob_symlink(snapshot: Path, blob: Path) -> None:
+    """Link a snapshot name at one blob. Skip where the OS cannot symlink."""
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        snapshot.symlink_to(os.path.relpath(blob, snapshot.parent))
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+    assert snapshot.is_symlink()
+    assert os.path.samestat(snapshot.stat(), blob.stat())
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["repo-blobs", "cache-blobs"])
+def test_find_cached_keeps_commit_for_a_blob_symlink(
+    isolated_cache: Path, shared: bool
+):
+    """The snapshot name is the commit. The bytes stay in the one blob."""
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "a" * 40
+    content = b"shared-blob" if shared else b"repo-blob"
+    digest = hashlib.sha256(content).hexdigest()
+    repo = isolated_cache / "models--owner--model"
+    blob = (isolated_cache if shared else repo) / "blobs" / digest
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(content)
+    snapshot = repo / "snapshots" / revision / filename
+    _blob_symlink(snapshot, blob)
+
+    found = find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+    )
+
+    assert found is not None
+    found_path = Path(found)
+    assert found_path.is_symlink()
+    assert os.path.samestat(found_path.stat(), blob.stat())
+    assert found_path.read_bytes() == content
+    record = model_catalog.get_downloaded_model_record(repo_id)
+    assert record is not None
+    assert record["revision"] == revision
+    assert record["sha256"] == digest
+
+
+def test_find_cached_keeps_one_copy_through_an_xet_blob_chain(isolated_cache: Path):
+    """Xet keeps one file. The recorded digest is the repo blob, not the xet id."""
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "d" * 40
+    content = b"xet-bytes"
+    digest = hashlib.sha256(content).hexdigest()
+    xet_hash = "f" * 64
+    repo = isolated_cache / "models--owner--model"
+    shared = isolated_cache / "blobs" / xet_hash[:2] / xet_hash
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(content)
+    etag = repo / "blobs" / digest
+    etag.parent.mkdir(parents=True)
+    try:
+        etag.symlink_to(os.path.relpath(shared, etag.parent))
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+    snapshot = repo / "snapshots" / revision / filename
+    _blob_symlink(snapshot, etag)
+
+    found = find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+    )
+
+    assert found is not None
+    found_path = Path(found)
+    assert found_path.is_symlink()
+    assert etag.is_symlink()
+    assert os.path.samestat(found_path.stat(), shared.stat())
+    regular = [
+        item
+        for item in isolated_cache.rglob("*")
+        if item.is_file() and not item.is_symlink()
+    ]
+    assert regular == [shared]
+    record = model_catalog.get_downloaded_model_record(repo_id)
+    assert record is not None
+    assert record["revision"] == revision
+    assert record["sha256"] == digest
+    assert record["sha256"] != xet_hash
+
+
+def test_find_cached_ignores_a_partial_snapshot(isolated_cache: Path):
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "e" * 40
+    snapshot = _snapshot(isolated_cache, repo_id, revision, filename, b"partial")
+    Path(str(snapshot) + ".incomplete").write_bytes(b"partial")
+
+    assert (
+        find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+        )
+        is None
+    )
+
+
+def test_find_cached_ignores_a_partial_etag(isolated_cache: Path):
+    """A partial download sits beside ``blobs/<etag>``, not the Xet file."""
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "f" * 40
+    content = b"etag-partial"
+    digest = hashlib.sha256(content).hexdigest()
+    xet_hash = "a" * 64
+    repo = isolated_cache / "models--owner--model"
+    shared = isolated_cache / "blobs" / xet_hash[:2] / xet_hash
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(content)
+    etag = repo / "blobs" / digest
+    etag.parent.mkdir(parents=True)
+    try:
+        etag.symlink_to(os.path.relpath(shared, etag.parent))
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+    snapshot = repo / "snapshots" / revision / filename
+    _blob_symlink(snapshot, etag)
+    Path(str(etag) + ".incomplete").write_bytes(b"partial")
+
+    assert (
+        find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+        )
+        is None
+    )
+
+
+def test_find_cached_rejects_snapshot_symlink_outside_the_cache(
+    isolated_cache: Path, tmp_path: Path
+):
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "b" * 40
+    outside = tmp_path / "outside.gguf"
+    outside.write_bytes(b"not-a-cache-blob")
+    snapshot = (
+        isolated_cache
+        / "models--owner--model"
+        / "snapshots"
+        / revision
+        / filename
+    )
+    _blob_symlink(snapshot, outside)
+
+    assert (
+        find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+        )
+        is None
+    )
+    assert model_catalog.get_downloaded_model_record(repo_id) is None
+
+
+def test_resolve_snapshot_file_returns_the_symlink(
+    isolated_cache: Path,
+):
+    from coreenrich.model_download import resolve_snapshot_file
+
+    filename = "model.gguf"
+    revision = "c" * 40
+    content = b"pinned-snapshot"
+    digest = hashlib.sha256(content).hexdigest()
+    blob = isolated_cache / "blobs" / digest
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(content)
+    repo_cache = isolated_cache / "models--owner--model"
+    snapshot = repo_cache / "snapshots" / revision / filename
+    _blob_symlink(snapshot, blob)
+
+    resolved = resolve_snapshot_file(snapshot, repo_cache, revision, filename)
+
+    assert resolved == snapshot
+    assert resolved.is_symlink()
+    assert os.path.samestat(resolved.stat(), blob.stat())
+    assert resolved.read_bytes() == content
+
+
 def test_configure_huggingface_hub_env_disables_windows_symlink_warning(
     monkeypatch: pytest.MonkeyPatch,
 ):

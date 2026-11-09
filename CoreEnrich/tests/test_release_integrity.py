@@ -219,10 +219,93 @@ def test_frozen_smoke_requires_matplotlib_pil_marker(monkeypatch):
 def test_pyinstaller_spec_keeps_pillow_for_matplotlib():
     spec = (BUILD_SCRIPTS / "CoreEnrich.spec").read_text(encoding="utf-8")
     utils = (BUILD_SCRIPTS / "build_utils.py").read_text(encoding="utf-8")
+    launcher = (BUILD_SCRIPTS / "lea_launcher.py").read_text(encoding="utf-8")
     assert '"PIL"' not in spec
     assert '"Pillow"' not in spec
+    assert "module_collection_mode" not in spec
+    assert "FROZEN_PURE_MODULES" in spec
+    assert "not collected into the PYZ" in spec
     assert '"PIL"' in utils
     assert '"PIL.Image"' in utils
+    assert '"PIL.PngImagePlugin"' in utils
+    assert 'collect_dynamic_libs("PIL")' in utils
+    assert 'collect_dynamic_libs("PIL",' not in utils
+    assert 'collect_submodules("PIL"' in utils
+    assert "PIL" not in build_utils._LAZY_COLLECT_ALL_PACKAGES
+    assert build_utils.FROZEN_PURE_MODULES == (
+        "PIL",
+        "PIL.Image",
+        "PIL.PngImagePlugin",
+    )
+    assert "_ensure_frozen_pillow" not in launcher
+    assert "import PIL._imaging as imaging" in launcher
+    assert "from PIL.PngImagePlugin import PngInfo" in launcher
+
+
+def test_project_requires_pillow_on_every_platform():
+    with (BUILD_SCRIPTS.parent / "pyproject.toml").open("rb") as handle:
+        dependencies = tomllib.load(handle)["project"]["dependencies"]
+    assert "pillow>=10" in dependencies
+    names = [
+        dep.split(">", 1)[0].split("<", 1)[0].split("=", 1)[0].split(";", 1)[0].strip().lower()
+        for dep in dependencies
+    ]
+    assert names.count("pillow") == 1
+    assert "pil" not in names
+
+    with (BUILD_SCRIPTS.parent / "uv.lock").open("rb") as handle:
+        packages = {pkg["name"]: pkg for pkg in tomllib.load(handle)["package"]}
+    assert any(dep["name"] == "pillow" for dep in packages["coreenrich"]["dependencies"])
+    urls = [wheel["url"] for wheel in packages["pillow"]["wheels"]]
+    assert any(url.endswith("cp311-cp311-macosx_11_0_arm64.whl") for url in urls)
+    assert any(url.endswith("cp311-cp311-macosx_10_10_x86_64.whl") for url in urls)
+    for lock_name in (
+        "requirements-runtime-no-llama.lock",
+        "requirements-release-no-llama.lock",
+        "requirements-release.lock",
+    ):
+        lines = (BUILD_SCRIPTS / lock_name).read_text(encoding="utf-8").splitlines()
+        pin = next(line for line in lines if line.startswith("pillow=="))
+        assert pin.startswith("pillow==12.3.0")
+        assert "sys_platform" not in pin
+
+
+def test_freeze_requires_the_pillow_distribution(monkeypatch):
+    def missing(name: str):
+        raise build_utils.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(build_utils.importlib.metadata, "distribution", missing)
+    with pytest.raises(RuntimeError, match="pillow"):
+        build_utils._require_modern_pillow()
+
+
+def test_freeze_rejects_pillow_older_than_the_modern_line(monkeypatch):
+    class Dist:
+        version = "9.5.0"
+
+    monkeypatch.setattr(
+        build_utils.importlib.metadata, "distribution", lambda _name: Dist()
+    )
+    with pytest.raises(RuntimeError, match="pillow 10 or newer"):
+        build_utils._require_modern_pillow()
+
+
+def test_pillow_shared_libraries_stay_in_package_directory():
+    if build_utils.collect_dynamic_libs is None:
+        pytest.skip("PyInstaller hooks are not installed")
+    if build_utils._pillow_package_dir() is None:
+        pytest.skip("Pillow is not installed")
+    _datas, binaries, hiddenimports = build_utils._collect_pillow()
+    for name in build_utils.FROZEN_PURE_MODULES:
+        assert name in hiddenimports
+    assert "PIL.ImageTk" not in hiddenimports
+    assert "PIL.ImageQt" not in hiddenimports
+    dylibs = [(src, dest) for src, dest in binaries if Path(src).suffix == ".dylib"]
+    if sys.platform == "darwin":
+        assert dylibs, "macOS Pillow wheel did not yield .dylibs"
+    for _src, dest in binaries:
+        assert Path(dest) != Path(".")
+        assert "PIL" in Path(dest).parts
 
 
 def test_windows_release_build_disables_host_native_and_avx512():

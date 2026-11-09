@@ -148,28 +148,62 @@ def _hf_hub_repo_cache_dir(cache_root: Path, repo_id: str) -> Path:
     return cache_root / f"models--{repo_id.replace('/', '--')}"
 
 
-def _path_is_inside(path: Path, root: Path) -> bool:
-    """Return True when ``path`` resolves under ``root`` (no traversal)."""
+def _under(path: Path, root: Path) -> bool:
     try:
-        resolved_path = Path(path).expanduser().resolve(strict=False)
-        resolved_root = Path(root).expanduser().resolve(strict=False)
-        return os.path.commonpath([str(resolved_path), str(resolved_root)]) == str(
-            resolved_root
-        )
+        return os.path.commonpath([str(path), str(root)]) == str(root)
     except (ValueError, OSError):
         return False
 
 
+def _abspath(path: Path) -> Path | None:
+    """Absolute path with symlinks kept.
+
+    Hub snapshot names are pointers. ``os.path.abspath`` is how the Hub
+    names one; ``realpath`` would follow it and drop the commit.
+    """
+    try:
+        return Path(os.path.abspath(Path(path).expanduser()))
+    except (OSError, ValueError):
+        return None
+
+
+def _path_is_inside(path: Path, root: Path) -> bool:
+    """Return True when ``path`` is a file in the repo cache ``root``.
+
+    A regular file is the Windows cache. A symlink is the macOS and Linux
+    cache, and its real file must sit in a Hub blob directory.
+    """
+    named = _abspath(path)
+    repo = _abspath(root)
+    if named is None or repo is None or not _under(named, repo):
+        return False
+    if not os.path.islink(path):
+        return True
+    try:
+        target = Path(os.path.realpath(path))
+        repo_real = Path(os.path.realpath(repo))
+    except OSError:
+        return False
+    stores = (repo_real / "blobs", repo_real.parent / "blobs")
+    return any(_under(target, store) for store in stores)
+
+
 def _snapshot_revision(path: Path, repo_cache: Path) -> str | None:
-    """Extract the immutable Hugging Face snapshot revision from ``path``."""
+    """Return the commit directory under ``snapshots/`` without following a pointer."""
     if not _path_is_inside(path, repo_cache):
         return None
-    parts = Path(path).absolute().parts
-    for index, part in enumerate(parts[:-1]):
-        if part == "snapshots" and index + 1 < len(parts):
-            revision = parts[index + 1].strip()
-            return revision or None
-    return None
+    named = _abspath(path)
+    repo = _abspath(repo_cache)
+    if named is None or repo is None:
+        return None
+    try:
+        parts = named.relative_to(repo).parts
+    except ValueError:
+        return None
+    if len(parts) < 3 or parts[0] != "snapshots":
+        return None
+    revision = parts[1].strip()
+    return revision or None
 
 
 def _read_hf_ref_revision(repo_cache: Path, ref: str = "main") -> str | None:
@@ -200,22 +234,24 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _hf_blob_sha256(path: Path, repo_cache: Path) -> str | None:
-    """Return a content-addressed HF blob digest without rereading the file."""
+def _hf_blob_sha256(path: Path) -> str | None:
+    """Return the SHA-256 named by a snapshot pointer, without reading bytes.
+
+    The pointer links to ``blobs/<sha256>``. An Xet blob links that name
+    onward; the second name is not the file hash, so it is not read.
+    """
     try:
-        resolved = path.resolve(strict=True)
+        if not os.path.islink(path):
+            return None
+        name = Path(os.readlink(path)).name
     except OSError:
         return None
-    blob_root = repo_cache / "blobs"
-    if not _path_is_inside(resolved, blob_root):
-        return None
-    name = resolved.name
     return name.lower() if _SHA256_RE.fullmatch(name) else None
 
 
 def _artifact_metadata(path: Path, repo_cache: Path) -> dict:
     stat_result = path.stat()
-    digest = _hf_blob_sha256(path, repo_cache) or _file_sha256(path)
+    digest = _hf_blob_sha256(path) or _file_sha256(path)
     return {
         "path": _normalize_gguf_path(str(path)),
         "filename": path.name,
@@ -246,7 +282,7 @@ def _record_matches_artifact(
         return False
 
     stat_result = path.stat()
-    blob_digest = _hf_blob_sha256(path, repo_cache)
+    blob_digest = _hf_blob_sha256(path)
     if blob_digest is not None:
         actual_digest = blob_digest
     elif (
@@ -298,13 +334,23 @@ def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> No
 
 
 def _blob_has_incomplete_sibling(path: Path) -> bool:
-    """Return True when the resolved blob still has a Hub ``.incomplete`` file."""
+    """Return True when Hub still has ``<etag>.incomplete`` beside this file.
+
+    The snapshot pointer links at ``blobs/<etag>``. That is where a download
+    writes its partial file. The later Xet link is not the partial.
+    """
     try:
-        resolved = path.resolve(strict=True)
+        if os.path.islink(path):
+            link = Path(os.readlink(path))
+            blob = link if link.is_absolute() else path.parent / link
+        else:
+            blob = path
+        located = _abspath(blob)
     except OSError:
         return False
-    sibling = Path(str(resolved) + ".incomplete")
-    return sibling.is_file()
+    if located is None:
+        return False
+    return Path(str(located) + ".incomplete").is_file()
 
 
 def _catalog_pinned_revision(

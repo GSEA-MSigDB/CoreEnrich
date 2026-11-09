@@ -7,6 +7,7 @@ can still run (or print a helpful warning).
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import re
@@ -35,9 +36,22 @@ _LAZY_COLLECT_ALL_PACKAGES = (
     "huggingface_hub",
     "jinja2",
     "markdown2",
-    "PIL",
     "tiktoken",
 )
+
+# matplotlib.colors imports these while the module is loading. They must be
+# collected into the PYZ archive. Do not switch them to module_collection_mode
+# "py": that stores the source only as data files, and the macOS .app bundler
+# moves data to Contents/Resources while sys._MEIPASS is Contents/Frameworks.
+FROZEN_PURE_MODULES = (
+    "PIL",
+    "PIL.Image",
+    "PIL.PngImagePlugin",
+)
+
+# Pillow 10 is the current line: Python 3 only. The legacy PIL distribution
+# stopped at 1.1.7 and uses the same import name.
+_MODERN_PILLOW = (10,)
 
 
 def _skip_noise_submodules(name: str) -> bool:
@@ -318,6 +332,120 @@ def _collect_package_runtime(
     return d, b, h
 
 
+def _release_version(version: str) -> tuple[int, ...]:
+    numbers: list[int] = []
+    for piece in version.split("."):
+        digits: list[str] = []
+        for character in piece:
+            if not character.isdigit():
+                break
+            digits.append(character)
+        if not digits:
+            break
+        numbers.append(int("".join(digits)))
+    return tuple(numbers)
+
+
+def _require_modern_pillow() -> str:
+    """Return the installed pillow version.
+
+    Matplotlib imports this package as ``PIL``. The distribution name is
+    ``pillow``. Pillow 10 or newer is required on every platform.
+    """
+    try:
+        dist = importlib.metadata.distribution("pillow")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RuntimeError(
+            "The pillow distribution is not installed. "
+            "matplotlib imports it as PIL, including in the macOS app."
+        ) from exc
+    version = str(dist.version)
+    if _release_version(version) < _MODERN_PILLOW:
+        minimum = ".".join(str(part) for part in _MODERN_PILLOW)
+        raise RuntimeError(
+            f"pillow {version} is installed. The freeze requires pillow {minimum} or newer."
+        )
+    return version
+
+
+def _pillow_package_dir() -> Path | None:
+    """Locate the installed Pillow package without importing its C extensions."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("PIL")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    return Path(next(iter(spec.submodule_search_locations)))
+
+
+def _collect_pillow() -> Tuple[List, List, List]:
+    """Collect Pillow's vendored shared libraries, not a second copy of the package.
+
+    ``hook-PIL`` does not collect data files. ``import PIL`` works when ``PIL``
+    and ``PIL.Image`` are in the PYZ, which is where a frozen importer looks
+    first. ``collect_all("PIL")`` also copies the ``.py`` files in as data
+    (``include_py_files`` defaults to True). On a macOS ``.app`` those files
+    are stored under ``Contents/Resources`` and cross-linked from
+    ``Contents/Frameworks``. That copy is not the import. Collection mode
+    ``"py"`` removes the modules from the PYZ, and then the import does depend
+    on those links.
+
+    The macOS wheel failure is the extension. Delocate puts libraries in
+    ``PIL/.dylibs`` and links ``_imaging`` with ``@loader_path/.dylibs/<lib>``.
+    PyInstaller 6 rewrites that to ``@rpath/<basename>`` and symlinks the
+    basename at the top of ``Contents/Frameworks`` to the library kept in
+    ``PIL/.dylibs``. ``collect_dynamic_libs("PIL")`` with no ``destdir`` keeps
+    that layout, matching the numpy hook shipped with PyInstaller 6.
+    ``destdir="."`` is the PyInstaller 5 layout; the dependency scan replaces
+    that flattened file with the symlink.
+
+    ``collect_dynamic_libs`` matches ``*.dylib`` and ``lib*.so``, not
+    ``_imaging.cpython-*-darwin.so``. The extension is collected because it
+    is imported. Pillow 12 swallows a failed ``_imaging`` import inside
+    ``Image.py``, so the freeze smoke imports ``PIL._imaging`` itself.
+    """
+    if collect_dynamic_libs is None or collect_submodules is None:
+        raise RuntimeError(
+            "PyInstaller collection hooks are unavailable; refusing to freeze without Pillow."
+        )
+    _require_modern_pillow()
+    if _pillow_package_dir() is None:
+        raise RuntimeError(
+            "pillow is installed, but its PIL package is not importable."
+        )
+    binaries = list(collect_dynamic_libs("PIL"))
+    if sys.platform == "darwin":
+        dylibs = [
+            (src, dest)
+            for src, dest in binaries
+            if Path(src).suffix == ".dylib"
+        ]
+        if not dylibs:
+            raise RuntimeError(
+                "Pillow's macOS wheel has no PIL/.dylibs libraries. "
+                "_imaging cannot load after PyInstaller rewrites its install names to @rpath."
+            )
+        outside_package = [
+            dest for _src, dest in dylibs if "PIL" not in Path(dest).parts
+        ]
+        if outside_package:
+            raise RuntimeError(
+                "Pillow dylibs were collected outside the PIL directory "
+                f"({outside_package}). PyInstaller 6 expects them to stay in PIL/.dylibs."
+            )
+    hiddenimports = list(collect_submodules("PIL", filter=_skip_noise_submodules))
+    missing = [name for name in FROZEN_PURE_MODULES if name not in hiddenimports]
+    if missing:
+        raise RuntimeError(
+            "pillow is missing modules matplotlib imports at startup: "
+            + ", ".join(missing)
+        )
+    return [], binaries, hiddenimports
+
+
 def _deferred_third_party_hiddenimports(spec_dir: Path, internals_dir: Path) -> List[str]:
     """AST scan for imports."""
     try:
@@ -375,9 +503,10 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         "matplotlib",
         "matplotlib.pyplot",
         "matplotlib.colors",
-        # matplotlib.colors imports PIL at module load (Pillow package).
+        # matplotlib.colors imports these from pillow at module load.
         "PIL",
         "PIL.Image",
+        "PIL.PngImagePlugin",
         "numpy",
         "pandas",
         "sklearn.cluster",
@@ -394,6 +523,11 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
     datas += _ld
     binaries += _lb
     hiddenimports += _lh
+
+    _pd, _pb, _ph = _collect_pillow()
+    datas += _pd
+    binaries += _pb
+    hiddenimports += _ph
 
     for pkg, submods in (
         ("PySide6", False),
