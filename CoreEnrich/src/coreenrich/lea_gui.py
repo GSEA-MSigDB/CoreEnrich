@@ -194,6 +194,9 @@ def _qprocess_environment_for_children() -> QProcessEnvironment:
     env.insert("MPLBACKEND", "Agg")
     env.insert("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.insert("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    from coreenrich.lea_paths import NETWORK_SESSION_ENV, begin_network_session
+
+    env.insert(NETWORK_SESSION_ENV, begin_network_session())
     return env
 
 
@@ -2780,6 +2783,9 @@ class MainWindow(ModelManagerMixin, QMainWindow):
 
     def __init__(self):
         super().__init__()
+        from coreenrich.lea_paths import begin_network_session
+
+        begin_network_session()
         self._openai_model_ids: list[str] = []
         self._openai_models_thread: OpenAiModelsThread | None = None
         self._init_window_shell()

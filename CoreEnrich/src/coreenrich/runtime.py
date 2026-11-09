@@ -1949,6 +1949,9 @@ def build_argument_parser() -> WorkflowArgumentParser:
 def main() -> int:
     """Main function to parse arguments and perform the analysis."""
     ensure_stdio_streams()
+    from coreenrich.lea_paths import begin_network_session
+
+    begin_network_session()
     parser = build_argument_parser()
 
     # Parse arguments

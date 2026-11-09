@@ -209,8 +209,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
             <h4>Gene network</h4>
             <p>
                 {{ data.provenance.network.service }}: {{ data.provenance.network.status }}
+                {% if data.provenance.network.persistence == "refreshed" %}
+                — downloaded {{ data.provenance.network.fetched_at }}
+                {% elif data.provenance.network.persistence == "retained" %}
+                — previous file kept{% if data.provenance.network.fetched_at %} from {{ data.provenance.network.fetched_at }}{% endif %}
+                {% endif %}
                 {% if data.provenance.network.reason %}
                 — {{ data.provenance.network.reason }}
+                {% endif %}
+                {% if data.provenance.network.sha256 %}
+                — SHA-256 <code>{{ data.provenance.network.sha256 }}</code>
                 {% endif %}
             </p>
             {% endif %}

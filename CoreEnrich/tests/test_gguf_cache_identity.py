@@ -104,6 +104,73 @@ def test_find_cached_rejects_recorded_digest_mismatch(isolated_cache: Path):
         )
 
 
+def test_find_cached_hashes_when_size_and_mtime_are_unchanged(
+    isolated_cache: Path,
+):
+    repo_id = "owner/model"
+    filename = "shared.gguf"
+    current = _snapshot(isolated_cache, repo_id, "rev-a", filename, b"aaaa")
+    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    assert find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(isolated_cache)
+    )
+    record = model_catalog.get_downloaded_model_record(repo_id)
+    assert record is not None
+    current.write_bytes(b"bbbb")
+    os.utime(current, ns=(int(record["mtime_ns"]), int(record["mtime_ns"])))
+
+    assert current.stat().st_size == record["size"]
+    assert current.stat().st_mtime_ns == record["mtime_ns"]
+    with pytest.raises(ModelCacheIntegrityError, match="digest mismatch"):
+        find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(isolated_cache)
+        )
+
+
+def test_status_listing_does_not_reread_a_size_and_mtime_match(
+    isolated_cache: Path,
+):
+    from coreenrich.model_download import READY, inspect_model_status
+
+    repo_id = "owner/model"
+    filename = "shared.gguf"
+    current = _snapshot(isolated_cache, repo_id, "rev-a", filename, b"aaaa")
+    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    assert find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(isolated_cache)
+    )
+    record = model_catalog.get_downloaded_model_record(repo_id)
+    assert record is not None
+    current.write_bytes(b"bbbb")
+    os.utime(current, ns=(int(record["mtime_ns"]), int(record["mtime_ns"])))
+
+    status = inspect_model_status(repo_id, filename, cache_dir=str(isolated_cache))
+    assert status.state == READY
+    with pytest.raises(ModelCacheIntegrityError, match="digest mismatch"):
+        find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(isolated_cache)
+        )
+
+
+def test_find_cached_accepts_a_nested_gguf_path(isolated_cache: Path):
+    repo_id = "owner/model"
+    filename = "nested/model.gguf"
+    revision = "c" * 40
+    _snapshot(isolated_cache, repo_id, revision, "other/model.gguf", b"other")
+    current = _snapshot(isolated_cache, repo_id, revision, filename, b"nested")
+
+    found = find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=str(isolated_cache), revision=revision
+    )
+
+    assert found is not None
+    assert Path(found).read_bytes() == b"nested"
+    assert Path(found).resolve() == current.resolve()
+    record = model_catalog.get_downloaded_model_record(repo_id)
+    assert record is not None
+    assert record["filename"] == filename
+
+
 def test_new_revision_invalidates_repo_fit_cache(isolated_cache: Path):
     repo_id = "owner/model"
     filename = "shared.gguf"

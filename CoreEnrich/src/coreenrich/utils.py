@@ -1,14 +1,23 @@
 import gzip
+import hashlib
 import os
 import re
 import shutil
 import ssl
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
 
-from coreenrich.lea_paths import get_network_cache_dir, get_output_dir
+from coreenrich.lea_paths import (
+    begin_network_session,
+    get_output_dir,
+    humannet_tsv_path,
+    promote_saved_humannet,
+    read_humannet_stamp,
+    write_humannet_stamp,
+)
 
 import igraph as ig
 import leidenalg
@@ -36,8 +45,14 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics import pairwise_distances, silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 
-# Global cache for HumanNet network to avoid reloading during same run
+# In-process HumanNet graph. The file on disk survives launches.
 _HUMANNET_GRAPH = None
+_HUMANNET_SHA256: str | None = None
+_HUMANNET_PERSISTENCE: str | None = None
+_HUMANNET_SESSION: str | None = None
+_HUMANNET_REASON: str = ""
+_HUMANNET_FETCHED_AT: str = ""
+_HUMANNET_URL = "https://www.inetbio.org/humannet/networks/HumanNet-FN.symbol.tsv.gz"
 
 # If `prepare_gsea_results_workdir` expanded a zip into a staging directory, that absolute
 # path; otherwise None. Used by runtime to remove only the extracted copy on exit, not a
@@ -371,41 +386,168 @@ def jaccard_clustering(
     return cluster_labels, optimal_clusters
 
 
-def download_humannet(cache_dir: str | None = None) -> str:
-    """
-    Download HumanNet-FN.symbol.tsv.gz if not cached, decompress and return path to TSV file.
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    Args:
-        cache_dir (str): Directory to store cached network file.
 
-    Returns:
-        str: Path to the decompressed TSV file.
+def _remember_humannet_file(
+    digest: str,
+    *,
+    persistence: str,
+    reason: str = "",
+    fetched_at: str = "",
+) -> None:
+    """Record which HumanNet file this process will use."""
+    global _HUMANNET_SHA256, _HUMANNET_PERSISTENCE, _HUMANNET_REASON, _HUMANNET_FETCHED_AT
+    _HUMANNET_SHA256 = digest
+    _HUMANNET_PERSISTENCE = persistence
+    _HUMANNET_REASON = reason
+    _HUMANNET_FETCHED_AT = fetched_at
+
+
+def _refresh_failure_reason(exc: Exception) -> str:
+    text = " ".join(str(exc).split()) or type(exc).__name__
+    if len(text) > 300:
+        return text[:297] + "..."
+    return text
+
+
+def _usable_saved_network(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        size = path.stat().st_size
+    except OSError:
+        return False
+    return 0 < size <= HUMANNET_MAX_BYTES
+
+
+def _saved_network_digest(path: Path, stamp: dict) -> str | None:
+    """Return the digest of a saved file that is safe to keep using.
+
+    A file with a recorded digest must still match it. A file saved before
+    digests were recorded is accepted once, and its digest is stored after that.
     """
-    if cache_dir is None:
-        cache_dir = str(get_network_cache_dir())
+    if not _usable_saved_network(path):
+        return None
+    digest = _sha256_file(str(path))
+    expected = str(stamp.get("sha256") or "").lower()
+    if re.fullmatch(r"[0-9a-f]{64}", expected) and digest != expected:
+        return None
+    return digest
+
+
+def _download_humannet_into(cache_dir: str) -> str:
+    """Download into an explicit directory, leaving an existing file in place."""
     os.makedirs(cache_dir, exist_ok=True)
+    tsv = Path(cache_dir) / "HumanNet-FN.symbol.tsv"
+    if _usable_saved_network(tsv):
+        digest = _sha256_file(str(tsv))
+        _remember_humannet_file(digest, persistence="provided")
+        return str(tsv)
+    _refresh_humannet_file(tsv)
+    digest = _sha256_file(str(tsv))
+    _remember_humannet_file(digest, persistence="provided")
+    return str(tsv)
 
-    tsv_path = os.path.join(cache_dir, "HumanNet-FN.symbol.tsv")
 
-    if os.path.exists(tsv_path):
-        diag(f"Using cached HumanNet network: {tsv_path}")
-        return tsv_path
+def _refresh_humannet_file(tsv: Path) -> None:
+    """Download and decompress beside ``tsv``, then replace it."""
+    gz_path = tsv.with_name(tsv.name + ".gz")
+    incoming = tsv.with_name(tsv.name + ".incoming")
+    try:
+        diag(f"Downloading HumanNet network from {_HUMANNET_URL}...")
+        _download_file_with_ssl_fallback(
+            _HUMANNET_URL, str(gz_path), max_bytes=HUMANNET_MAX_BYTES
+        )
+        diag(f"Decompressing {gz_path}...")
+        decompress_gzip_limited(gz_path, incoming, max_bytes=HUMANNET_MAX_BYTES)
+        if not _usable_saved_network(incoming):
+            raise OSError("HumanNet download was empty.")
+        os.replace(incoming, tsv)
+    finally:
+        incoming.unlink(missing_ok=True)
+        gz_path.unlink(missing_ok=True)
 
-    url = "https://www.inetbio.org/humannet/networks/HumanNet-FN.symbol.tsv.gz"
-    gz_path = os.path.join(cache_dir, "HumanNet-FN.symbol.tsv.gz")
 
-    diag(f"Downloading HumanNet network from {url}...")
-    _download_file_with_ssl_fallback(
-        url, gz_path, max_bytes=HUMANNET_MAX_BYTES
+def download_humannet(cache_dir: str | None = None) -> str:
+    """Return the HumanNet TSV, refreshing it once for this app launch.
+
+    The new file is written beside the saved copy and replaces it only after
+    the download and decompress finish. When the server cannot be reached,
+    the previous file is kept and reused for the rest of this launch.
+    An explicit ``cache_dir`` is used as given and is not refreshed.
+    """
+    if cache_dir is not None:
+        return _download_humannet_into(cache_dir)
+
+    session_id = begin_network_session()
+    promote_saved_humannet()
+    tsv = humannet_tsv_path()
+    stamp = read_humannet_stamp()
+    if str(stamp.get("checked_session") or "") == session_id:
+        digest = _saved_network_digest(tsv, stamp)
+        if digest is not None:
+            _remember_humannet_file(
+                digest,
+                persistence=str(stamp.get("persistence") or "retained"),
+                reason=str(stamp.get("refresh_error") or ""),
+                fetched_at=str(stamp.get("fetched_at") or ""),
+            )
+            diag(f"Using HumanNet network already checked this launch: {tsv}")
+            return str(tsv)
+
+    try:
+        _refresh_humannet_file(tsv)
+    except Exception as exc:
+        digest = _saved_network_digest(tsv, stamp)
+        if digest is None:
+            raise
+        reason = _refresh_failure_reason(exc)
+        fetched_at = str(stamp.get("fetched_at") or "")
+        if str(stamp.get("sha256") or "").lower() != digest:
+            fetched_at = ""
+        _remember_humannet_file(
+            digest,
+            persistence="retained",
+            reason=reason,
+            fetched_at=fetched_at,
+        )
+        write_humannet_stamp(
+            {
+                "sha256": digest,
+                "bytes": tsv.stat().st_size,
+                "fetched_at": fetched_at,
+                "persistence": "retained",
+                "checked_session": session_id,
+                "refresh_error": reason,
+            }
+        )
+        diag(
+            "HumanNet could not be refreshed "
+            f"({reason}). Using the previous file: {tsv}"
+        )
+        return str(tsv)
+
+    digest = _sha256_file(str(tsv))
+    fetched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _remember_humannet_file(digest, persistence="refreshed", fetched_at=fetched_at)
+    write_humannet_stamp(
+        {
+            "sha256": digest,
+            "bytes": tsv.stat().st_size,
+            "fetched_at": fetched_at,
+            "persistence": "refreshed",
+            "checked_session": session_id,
+            "refresh_error": "",
+        }
     )
-
-    diag(f"Decompressing {gz_path}...")
-    decompress_gzip_limited(gz_path, tsv_path, max_bytes=HUMANNET_MAX_BYTES)
-
-    os.remove(gz_path)
-
-    diag(f"Cached HumanNet network at {tsv_path}")
-    return tsv_path
+    diag(f"HumanNet network refreshed at {tsv}")
+    return str(tsv)
 
 
 def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
@@ -419,9 +561,10 @@ def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
     Returns:
         ig.Graph: igraph Graph with genes as nodes and interaction scores as edge weights.
     """
-    global _HUMANNET_GRAPH
+    global _HUMANNET_GRAPH, _HUMANNET_SESSION
 
-    if _HUMANNET_GRAPH is not None:
+    session_id = begin_network_session() if cache_dir is None else None
+    if _HUMANNET_GRAPH is not None and _HUMANNET_SESSION == session_id:
         return _HUMANNET_GRAPH
 
     tsv_path = download_humannet(cache_dir)
@@ -464,6 +607,7 @@ def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
 
     diag(f"Loaded HumanNet network: {G.vcount()} nodes, {G.ecount()} edges")
     _HUMANNET_GRAPH = G
+    _HUMANNET_SESSION = session_id
     return G
 
 
@@ -1382,11 +1526,21 @@ def load_humannet_for_params(params, cache_dir: str | None = None):
 def _record_network_provenance(params, status: str, *, reason: str = "") -> None:
     if params is None:
         return
-    params.network_provenance = {
+    reason_text = reason
+    if status == "complete" and not reason_text:
+        reason_text = _HUMANNET_REASON
+    payload = {
         "service": "HumanNet",
         "status": status,
-        "reason": reason,
+        "reason": reason_text,
     }
+    if status == "complete" and _HUMANNET_SHA256:
+        payload["sha256"] = _HUMANNET_SHA256
+        if _HUMANNET_PERSISTENCE:
+            payload["persistence"] = _HUMANNET_PERSISTENCE
+        if _HUMANNET_FETCHED_AT:
+            payload["fetched_at"] = _HUMANNET_FETCHED_AT
+    params.network_provenance = payload
 
 
 def get_gene_summaries(

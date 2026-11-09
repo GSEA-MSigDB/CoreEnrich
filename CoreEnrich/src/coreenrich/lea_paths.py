@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -194,6 +195,91 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
 
 def atomic_write_json(path: Path, payload: object) -> None:
     atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+NETWORK_SESSION_ENV = "COREENRICH_NETWORK_SESSION"
+_NETWORK_SESSION_RE = re.compile(r"^[0-9a-f]{32}$")
+_NETWORK_TSV_NAME = "HumanNet-FN.symbol.tsv"
+_HUMANNET_STAMP_NAME = "humannet.json"
+
+
+def _read_json_object(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def begin_network_session() -> str:
+    """Return the id shared by this application launch and its workers.
+
+    HumanNet refresh runs once for an id. The saved network file stays in
+    place for a later launch when that refresh cannot reach the server.
+    """
+    import secrets
+
+    raw = os.environ.get(NETWORK_SESSION_ENV, "").strip().lower()
+    if _NETWORK_SESSION_RE.fullmatch(raw) is None:
+        raw = secrets.token_hex(16)
+        os.environ[NETWORK_SESSION_ENV] = raw
+    return raw
+
+
+def humannet_tsv_path() -> Path:
+    """Durable HumanNet TSV. A refresh replaces it only after a full download."""
+    return get_network_cache_dir() / _NETWORK_TSV_NAME
+
+
+def humannet_stamp_path() -> Path:
+    return get_network_cache_dir() / _HUMANNET_STAMP_NAME
+
+
+def read_humannet_stamp() -> dict:
+    """Return the recorded digest and last refresh result for HumanNet."""
+    return _read_json_object(humannet_stamp_path())
+
+
+def write_humannet_stamp(payload: dict) -> None:
+    atomic_write_json(humannet_stamp_path(), payload)
+
+
+def promote_saved_humannet() -> Path | None:
+    """Keep one durable HumanNet file and drop per-launch session copies.
+
+    An earlier build stored the file under ``sessions/<id>/``. That copy is
+    moved to the durable path when it is the only saved network.
+    """
+    root = get_network_cache_dir()
+    dest = root / _NETWORK_TSV_NAME
+    if dest.is_symlink():
+        try:
+            dest.unlink()
+        except OSError:
+            return None
+    if not dest.is_file():
+        sessions = root / "sessions"
+        candidates: list[Path] = []
+        if sessions.is_dir():
+            candidates = [
+                path
+                for path in sessions.glob(f"*/{_NETWORK_TSV_NAME}")
+                if path.is_file() and not path.is_symlink()
+            ]
+        if candidates:
+            newest = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+            temporary = dest.with_name(dest.name + ".promote")
+            try:
+                shutil.copyfile(newest, temporary)
+                os.replace(temporary, dest)
+            except OSError:
+                temporary.unlink(missing_ok=True)
+    if dest.is_file():
+        sessions = root / "sessions"
+        if sessions.exists():
+            shutil.rmtree(sessions, ignore_errors=True)
+        return dest
+    return None
 
 
 def write_private_json(path: Path, payload: object) -> None:

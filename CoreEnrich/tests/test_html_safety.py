@@ -5,6 +5,7 @@ import pytest
 from coreenrich.html_safety import (
     is_safe_external_url,
     neutralize_local_report_resources,
+    report_resource_allowed,
     sanitize_markdown_html,
 )
 
@@ -186,11 +187,11 @@ def test_saved_report_html_drops_local_resource_urls():
 <img src="C:/secret.png">
 </body></html>"""
     cleaned = neutralize_local_report_resources(document)
-    assert "file:" not in cleaned
+    assert "file:" not in cleaned.lower()
     assert "C:/secret.png" not in cleaned
     assert "https://example.org/report" in cleaned
-    assert "https://example.org/plot.png" in cleaned
-    assert "plot.png" in cleaned
+    assert "https://example.org/plot.png" not in cleaned
+    assert "plot.png" not in cleaned
     assert "source" in cleaned
     assert "<style>" in cleaned
     assert "none" in cleaned
@@ -205,3 +206,48 @@ def test_report_keeps_file_images_inside_its_directory(tmp_path: Path):
     cleaned = neutralize_local_report_resources(document, report_dir=tmp_path)
     assert "network.png" in cleaned
     assert "win.ini" not in cleaned
+
+
+def test_report_viewer_strips_active_markup_and_encoded_file_urls():
+    encoded = "&#102;ile:///C:/Windows/win.ini"
+    document = (
+        "<div onerror=\"alert(1)\">visible</div>"
+        "<script>alert(1)</script>"
+        f"<style>body{{background:url({encoded})}}</style>"
+        f'<img src="{encoded}">'
+        "<p>after</p>"
+    )
+    cleaned = neutralize_local_report_resources(document)
+    assert "onerror" not in cleaned.lower()
+    assert "<script" not in cleaned.lower()
+    assert "alert" not in cleaned.lower()
+    assert "file:" not in cleaned.lower()
+    assert "win.ini" not in cleaned.lower()
+    assert "visible" in cleaned
+    assert "after" in cleaned
+    assert report_resource_allowed(encoded) is False
+    nested = neutralize_local_report_resources(
+        "<script></div>alert(1)</script><p>kept</p>"
+    )
+    assert "alert" not in nested.lower()
+    assert "kept" in nested
+
+
+def test_report_style_keeps_child_combinators():
+    cleaned = neutralize_local_report_resources(
+        "<style>details.summary-box > summary { color: #222; }</style>"
+        "<p>visible</p>"
+    )
+    assert "details.summary-box > summary" in cleaned
+    assert "&gt;" not in cleaned
+    assert "visible" in cleaned
+
+
+def test_report_sanitizer_escapes_when_parsing_fails(monkeypatch):
+    monkeypatch.setattr(
+        "coreenrich.html_safety.HTMLParser.feed",
+        lambda self, data: (_ for _ in ()).throw(ValueError("parser failed")),
+    )
+    cleaned = neutralize_local_report_resources("<script>alert(1)</script>")
+    assert "<script" not in cleaned
+    assert "&lt;script&gt;" in cleaned

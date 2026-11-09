@@ -180,3 +180,22 @@ def test_unregister_normalizes_the_model_name(tmp_path, monkeypatch):
     assert json.loads(custom.read_text(encoding="utf-8")) == {}
     monkeypatch.undo()
     reload_model_catalog()
+
+
+def test_custom_model_filename_must_stay_inside_the_repository(tmp_path, monkeypatch):
+    custom = tmp_path / "custom_models.json"
+    custom.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(lea_paths, "get_custom_models_path", lambda: custom)
+    try:
+        with pytest.raises(ValueError, match="relative .gguf"):
+            register_custom_llamacpp_model(
+                "escape", "owner/repo", "../credentials.gguf"
+            )
+        register_custom_llamacpp_model(
+            "nested", "owner/repo", "nested/model.gguf"
+        )
+        stored = json.loads(custom.read_text(encoding="utf-8"))
+        assert stored["nested"]["filename"] == "nested/model.gguf"
+    finally:
+        monkeypatch.undo()
+        reload_model_catalog()

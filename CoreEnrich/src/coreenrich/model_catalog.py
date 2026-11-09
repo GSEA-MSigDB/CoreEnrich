@@ -181,8 +181,14 @@ def _normalize_model_entry(raw: dict) -> dict:
     filename = str(raw.get("filename", "")).strip()
     if not repo_id or "/" not in repo_id:
         raise ValueError("repo_id must look like 'owner/repo'.")
-    if not filename:
-        raise ValueError("filename is required.")
+    from coreenrich.gguf_utils import safe_relative_gguf_path
+
+    safe_filename = safe_relative_gguf_path(filename)
+    if safe_filename is None:
+        raise ValueError(
+            "filename must be a relative .gguf path inside the model repository."
+        )
+    filename = safe_filename
     dt_raw = raw.get("default_temperature", 0.7)
     try:
         default_temperature = float(dt_raw)

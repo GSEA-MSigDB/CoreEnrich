@@ -6,8 +6,6 @@ import json
 import math
 import re
 import sys
-import subprocess
-_DEVICE_HEAP_CACHE: dict[str, list[dict]] = {}
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,18 +17,7 @@ from sklearn.cluster import KMeans
 from coreenrich.lea_io import diag
 from coreenrich.lea_paths import get_model_fit_cache_path
 
-if sys.platform == "win32":
-    CREATE_NO_WINDOW = 0x08000000
-    _original_popen = subprocess.Popen
-
-    def _patched_popen(*args, **kwargs):
-        if "creationflags" not in kwargs:
-            kwargs["creationflags"] = CREATE_NO_WINDOW
-        else:
-            kwargs["creationflags"] |= CREATE_NO_WINDOW
-        return _original_popen(*args, **kwargs)
-
-    subprocess.Popen = _patched_popen
+_DEVICE_HEAP_CACHE: dict[str, list[dict]] = {}
 
 # Heuristic defaults
 DEFAULT_MIN_CTX = 512

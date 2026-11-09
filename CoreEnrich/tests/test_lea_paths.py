@@ -1,3 +1,5 @@
+import gzip
+import json
 import os
 import stat
 import time
@@ -65,3 +67,171 @@ def test_find_latest_report_supports_legacy_flat_layout(isolated_writable_root):
 
     latest = lea_paths.find_latest_report("annotate")
     assert latest == legacy
+
+
+def test_network_session_id_is_shared_for_one_launch(
+    isolated_writable_root, monkeypatch
+):
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    saved = lea_paths.humannet_tsv_path()
+    saved.write_text("saved\n", encoding="utf-8")
+
+    first = lea_paths.begin_network_session()
+    assert lea_paths.begin_network_session() == first
+    assert saved.read_text(encoding="utf-8") == "saved\n"
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    second = lea_paths.begin_network_session()
+    assert second != first
+    assert saved.read_text(encoding="utf-8") == "saved\n"
+
+
+def test_humannet_keeps_the_previous_file_when_refresh_fails(
+    isolated_writable_root, monkeypatch
+):
+    from coreenrich import utils
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    monkeypatch.setattr(utils, "_HUMANNET_GRAPH", None)
+    monkeypatch.setattr(utils, "_HUMANNET_SESSION", None)
+    saved = lea_paths.humannet_tsv_path()
+
+    def offline(url, dest, max_bytes=None):
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(utils, "_download_file_with_ssl_fallback", offline)
+    with pytest.raises(TimeoutError, match="offline"):
+        utils.download_humannet()
+    assert not saved.exists()
+
+    def publish(url, dest, max_bytes=None, payload: bytes = b"A\tB\t1.0\n"):
+        import pathlib
+
+        pathlib.Path(dest).write_bytes(gzip.compress(payload))
+
+    monkeypatch.setattr(utils, "_download_file_with_ssl_fallback", publish)
+    first = utils.download_humannet()
+    assert lea_paths.Path(first) == saved
+    assert saved.read_text(encoding="utf-8").startswith("A\tB")
+    stamp = lea_paths.read_humannet_stamp()
+    digest = stamp["sha256"]
+    assert stamp["persistence"] == "refreshed"
+    assert len(digest) == 64
+
+    class Params:
+        pass
+
+    params = Params()
+    utils._record_network_provenance(params, "complete")
+    assert params.network_provenance["sha256"] == digest
+    assert params.network_provenance["persistence"] == "refreshed"
+
+    monkeypatch.setattr(
+        utils,
+        "_download_file_with_ssl_fallback",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("reused")),
+    )
+    assert utils.download_humannet() == first
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+
+    def fail_after_writing_partial(url, dest, max_bytes=None):
+        import pathlib
+
+        pathlib.Path(dest).write_bytes(b"partial-gz")
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(
+        utils, "_download_file_with_ssl_fallback", fail_after_writing_partial
+    )
+    kept = utils.download_humannet()
+    assert lea_paths.Path(kept) == saved
+    assert saved.read_text(encoding="utf-8").startswith("A\tB")
+    assert not saved.with_name(saved.name + ".gz").exists()
+    assert not saved.with_name(saved.name + ".incoming").exists()
+    retained = lea_paths.read_humannet_stamp()
+    assert retained["persistence"] == "retained"
+    assert retained["sha256"] == digest
+    assert retained["refresh_error"] == "offline"
+    utils._record_network_provenance(params, "complete")
+    assert params.network_provenance["persistence"] == "retained"
+    assert params.network_provenance["reason"] == "offline"
+    assert params.network_provenance["sha256"] == digest
+
+    monkeypatch.setattr(
+        utils,
+        "_download_file_with_ssl_fallback",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("retried")),
+    )
+    assert utils.download_humannet() == str(saved)
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    monkeypatch.setattr(
+        utils,
+        "_download_file_with_ssl_fallback",
+        lambda url, dest, max_bytes=None: publish(
+            url, dest, max_bytes, payload=b"C\tD\t1\n"
+        ),
+    )
+    utils.download_humannet()
+    assert saved.read_text(encoding="utf-8").startswith("C\tD")
+    assert lea_paths.read_humannet_stamp()["persistence"] == "refreshed"
+    assert lea_paths.read_humannet_stamp()["sha256"] != digest
+
+
+def test_humannet_promotes_a_session_copy_before_a_failed_refresh(
+    isolated_writable_root, monkeypatch
+):
+    from coreenrich import utils
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    root = lea_paths.get_network_cache_dir()
+    session = root / "sessions" / ("ab" * 16)
+    session.mkdir(parents=True)
+    (session / "HumanNet-FN.symbol.tsv").write_text("A\tB\t1.0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        utils,
+        "_download_file_with_ssl_fallback",
+        lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError("offline")),
+    )
+
+    kept = utils.download_humannet()
+
+    assert lea_paths.Path(kept) == lea_paths.humannet_tsv_path()
+    assert lea_paths.Path(kept).read_text(encoding="utf-8") == "A\tB\t1.0\n"
+    assert not (root / "sessions").exists()
+    assert lea_paths.read_humannet_stamp()["persistence"] == "retained"
+
+
+def test_humannet_promotion_replaces_a_symlink_without_following_it(
+    isolated_writable_root, monkeypatch
+):
+    from coreenrich import utils
+
+    monkeypatch.delenv(lea_paths.NETWORK_SESSION_ENV, raising=False)
+    monkeypatch.setattr(utils, "_HUMANNET_GRAPH", None)
+    monkeypatch.setattr(utils, "_HUMANNET_SESSION", None)
+    outside = isolated_writable_root / "outside.tsv"
+    outside.write_text("secret\n", encoding="utf-8")
+    root = lea_paths.get_network_cache_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    dest = lea_paths.humannet_tsv_path()
+    try:
+        dest.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+    session = root / "sessions" / ("cd" * 16)
+    session.mkdir(parents=True)
+    (session / "HumanNet-FN.symbol.tsv").write_text("A\tB\t1.0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        utils,
+        "_download_file_with_ssl_fallback",
+        lambda *args, **kwargs: (_ for _ in ()).throw(TimeoutError("offline")),
+    )
+
+    kept = utils.download_humannet()
+
+    assert lea_paths.Path(kept).read_text(encoding="utf-8") == "A\tB\t1.0\n"
+    assert not lea_paths.Path(kept).is_symlink()
+    assert outside.read_text(encoding="utf-8") == "secret\n"
+    assert not (root / "sessions").exists()

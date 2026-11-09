@@ -29,8 +29,11 @@ those operators.
   The request contains repository/file identifiers and, when supplied, a
   Hugging Face token; CoreEnrich does not attach scientific prompts or input
   files.
-- The static HumanNet network file may be downloaded for human network
-  clustering. Scientific identifiers are matched locally after download.
+- The HumanNet network file may be downloaded for human network clustering.
+  Each launch tries to download a current copy. The saved file is replaced
+  only after that download finishes. If the server cannot be reached, the
+  last saved copy is used. Scientific identifiers are matched locally and
+  are not part of that request.
 - No telemetry service is built into CoreEnrich.
 
 ## Credentials

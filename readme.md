@@ -172,8 +172,10 @@ API fields in this dialog are the same ones on the analysis tabs.
 ## What leaves the computer
 
 Gene identifiers go to MyGene.info when Gene info is `full` or `short`.
-Analysis prompts go to OpenAI only with a hosted model. Hugging Face and
-HumanNet may be contacted for model or network files; those requests do not
-include your gene lists. See [PRIVACY.md](PRIVACY.md).
+Analysis prompts go to OpenAI only with a hosted model. Hugging Face may be
+contacted for model files. Each launch tries to download a current HumanNet
+file. That download replaces the saved copy only after it finishes. If the
+HumanNet server cannot be reached, CoreEnrich keeps using the last saved copy.
+Those requests do not include your gene lists. See [PRIVACY.md](PRIVACY.md).
 
 Third-party licenses for bundled libraries are in [THIRD-PARTY.md](THIRD-PARTY.md).

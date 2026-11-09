@@ -5,8 +5,8 @@
       "id": "PYSEC-2026-2447",
       "package": "diskcache",
       "affected": "<=5.6.3",
-      "expires": "2026-11-15",
-      "reason": "Transitive llama-cpp-python dependency with no fixed release. CoreEnrich does not import or call diskcache, does not accept a shared cache path, and stores app caches under the current user's writable root. Reassess when diskcache publishes a fix or before the expiry date."
+      "expires": "2027-02-09",
+      "reason": "Reassessed 2026-11-09. PYSEC-2026-2447 / CVE-2025-69872 (pickle load of files inside a diskcache directory) still has no patched PyPI release through diskcache 5.6.3. CoreEnrich does not import or call diskcache and does not open a diskcache directory. Reassess when diskcache publishes a fix or before the expiry date."
     }
   ]
 }

@@ -36,6 +36,9 @@ from coreenrich.gguf_utils import (
     _snapshot_revision,
     configure_huggingface_hub_env,
     find_cached_gguf_for_repo,
+    lexical_path_inside,
+    safe_blob_name,
+    safe_relative_gguf_path,
 )
 from coreenrich.lea_io import diag
 from coreenrich.lea_paths import atomic_write_json
@@ -484,12 +487,8 @@ def release_download_lock(path: Path) -> None:
 
 
 def normalize_etag(etag: str | None) -> str | None:
-    if not etag:
-        return None
-    text = str(etag).strip().strip('"').lower()
-    if text.startswith("w/"):
-        text = text[2:].strip('"')
-    return text or None
+    """Return a single blob-name segment, or None when it could be a path."""
+    return safe_blob_name(etag)
 
 
 def reconcile_partial_blobs(
@@ -738,17 +737,25 @@ def _wait_backoff(
 def _remove_bad_snapshot(
     repo_cache: Path, revision: str | None, filename: str, etag: str | None
 ) -> None:
-    if revision and filename:
-        snapshot = repo_cache / "snapshots" / revision / filename
-        try:
-            if snapshot.is_symlink() or snapshot.is_file():
-                snapshot.unlink()
-        except OSError:
-            pass
-    if etag:
+    """Delete a failed snapshot only when both names stay inside the cache."""
+    safe_revision = str(revision or "").strip().lower()
+    safe_name = safe_relative_gguf_path(filename)
+    if is_immutable_revision(safe_revision) and safe_name:
+        revision_dir = repo_cache / "snapshots" / safe_revision
+        snapshot = revision_dir / safe_name
+        if lexical_path_inside(snapshot, revision_dir):
+            try:
+                if snapshot.is_symlink() or snapshot.is_file():
+                    snapshot.unlink()
+            except OSError:
+                pass
+    blob_name = safe_blob_name(etag)
+    if blob_name:
         blob_dir = repo_cache / "blobs"
         for suffix in ("", ".incomplete"):
-            blob = blob_dir / f"{etag}{suffix}"
+            blob = blob_dir / f"{blob_name}{suffix}"
+            if not lexical_path_inside(blob, blob_dir):
+                continue
             try:
                 if blob.is_file() or blob.is_symlink():
                     blob.unlink()
@@ -819,7 +826,9 @@ def inspect_model_status(
     root = Path(cache_dir or _model_cache_dir())
     repo_cache = _hf_hub_repo_cache_dir(root, repo_id)
     try:
-        cached = find_cached_gguf_for_repo(repo_id, filename, cache_dir=str(root))
+        cached = find_cached_gguf_for_repo(
+            repo_id, filename, cache_dir=str(root), verify_digest=False
+        )
     except ModelCacheIntegrityError as exc:
         return ModelCacheStatus(
             state=INVALID,
@@ -839,7 +848,7 @@ def inspect_model_status(
             expected_bytes=record_size,
             path=cached,
             verification="record",
-            detail="Cached and verified",
+            detail="Cached",
         )
 
     payload = read_download_status(root, repo_id, filename) or {}
@@ -1088,8 +1097,12 @@ def download_model(
     sleeper: Callable[[float], None] = time.sleep,
 ) -> str:
     """Download ``filename`` from ``repo_id`` and return the verified snapshot path."""
-    if not repo_id or not filename:
-        raise ValueError("repo_id and filename are required to download a model.")
+    safe_filename = safe_relative_gguf_path(filename)
+    if not repo_id or safe_filename is None:
+        raise ValueError(
+            "repo_id and a relative .gguf filename are required to download a model."
+        )
+    filename = safe_filename
     from coreenrich.gguf_utils import _model_cache_dir
     from coreenrich.model_catalog import pinned_revision_for_repo
 

@@ -34,6 +34,72 @@ configure_huggingface_hub_env()
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GGUF_NAME_RE = re.compile(r"\.gguf$", re.IGNORECASE)
+
+
+def safe_relative_gguf_path(name: str) -> str | None:
+    """Return a repo-relative ``.gguf`` path, or None when it can escape.
+
+    Subdirectories are allowed. ``..``, absolute paths, drive letters, and
+    NUL bytes are not, so a filename cannot be joined into a delete path
+    outside the snapshot directory.
+    """
+    text = str(name or "").replace("\\", "/").strip()
+    if not text or "\x00" in text or text.startswith("/"):
+        return None
+    if re.match(r"^[A-Za-z]:", text):
+        return None
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in {"", "."}:
+            continue
+        if (
+            part == ".."
+            or part.endswith(":")
+            or part.endswith(".")
+            or part.endswith(" ")
+            or any(ch in part for ch in '<>:"|?*')
+        ):
+            return None
+        parts.append(part)
+    if not parts or _GGUF_NAME_RE.search(parts[-1]) is None:
+        return None
+    return "/".join(parts)
+
+
+def safe_blob_name(name: str | None) -> str | None:
+    """Return one blob filename segment, or None when it is not a name."""
+    text = str(name or "").strip().strip('"')
+    if text.lower().startswith("w/"):
+        text = text[2:].strip().strip('"')
+    text = text.lower()
+    if (
+        not text
+        or text in {".", ".."}
+        or ".." in text
+        or len(text) > 200
+        or any(ch in text for ch in "/\\:\x00")
+    ):
+        return None
+    return text
+
+
+def lexical_path_inside(path: Path, root: Path) -> bool:
+    """Return True when ``path`` stays inside ``root`` without following links.
+
+    ``os.path.abspath`` removes ``..`` but does not resolve the final symlink.
+    That keeps an in-cache snapshot pointer deletable and rejects a path that
+    climbs out of the cache.
+    """
+    named = _abspath(path)
+    base = _abspath(root)
+    if named is None or base is None:
+        return False
+    try:
+        named.relative_to(base)
+    except ValueError:
+        return False
+    return True
 
 
 def get_hf_token(hf_token: str | None = None) -> str | None:
@@ -188,10 +254,8 @@ def _path_is_inside(path: Path, root: Path) -> bool:
     return any(_under(target, store) for store in stores)
 
 
-def _snapshot_revision(path: Path, repo_cache: Path) -> str | None:
-    """Return the commit directory under ``snapshots/`` without following a pointer."""
-    if not _path_is_inside(path, repo_cache):
-        return None
+def _snapshot_parts(path: Path, repo_cache: Path) -> tuple[str, ...] | None:
+    """Return ``snapshots/<revision>/<relative>`` without following a pointer."""
     named = _abspath(path)
     repo = _abspath(repo_cache)
     if named is None or repo is None:
@@ -202,8 +266,32 @@ def _snapshot_revision(path: Path, repo_cache: Path) -> str | None:
         return None
     if len(parts) < 3 or parts[0] != "snapshots":
         return None
+    return parts
+
+
+def _snapshot_revision(path: Path, repo_cache: Path) -> str | None:
+    """Return the commit directory under ``snapshots/`` without following a pointer."""
+    if not _path_is_inside(path, repo_cache):
+        return None
+    parts = _snapshot_parts(path, repo_cache)
+    if parts is None:
+        return None
     revision = parts[1].strip()
     return revision or None
+
+
+def _snapshot_filename(path: Path, repo_cache: Path) -> str | None:
+    """Return the repo-relative file under ``snapshots/<revision>/``."""
+    parts = _snapshot_parts(path, repo_cache)
+    if parts is None:
+        return None
+    return "/".join(parts[2:])
+
+
+def _matches_snapshot_filename(path: Path, repo_cache: Path, filename: str) -> bool:
+    relative = _snapshot_filename(path, repo_cache)
+    wanted = str(filename).replace("\\", "/").lower()
+    return relative is not None and relative.lower() == wanted
 
 
 def _read_hf_ref_revision(repo_cache: Path, ref: str = "main") -> str | None:
@@ -254,7 +342,7 @@ def _artifact_metadata(path: Path, repo_cache: Path) -> dict:
     digest = _hf_blob_sha256(path) or _file_sha256(path)
     return {
         "path": _normalize_gguf_path(str(path)),
-        "filename": path.name,
+        "filename": _snapshot_filename(path, repo_cache) or path.name,
         "revision": _snapshot_revision(path, repo_cache),
         "sha256": digest,
         "size": int(stat_result.st_size),
@@ -268,6 +356,8 @@ def _record_matches_artifact(
     repo_cache: Path,
     filename: str,
     current_revision: str | None,
+    *,
+    verify_digest: bool = True,
 ) -> bool:
     """Validate a persisted model record without trusting path alone."""
     expected_revision = str(record.get("revision") or "")
@@ -281,17 +371,20 @@ def _record_matches_artifact(
     ):
         return False
 
-    stat_result = path.stat()
-    blob_digest = _hf_blob_sha256(path)
-    if blob_digest is not None:
-        actual_digest = blob_digest
-    elif (
-        record.get("size") == int(stat_result.st_size)
-        and record.get("mtime_ns") == int(stat_result.st_mtime_ns)
-    ):
-        actual_digest = expected_digest
-    else:
+    if verify_digest:
         actual_digest = _file_sha256(path)
+    else:
+        stat_result = path.stat()
+        blob_digest = _hf_blob_sha256(path)
+        if blob_digest is not None:
+            actual_digest = blob_digest
+        elif (
+            record.get("size") == int(stat_result.st_size)
+            and record.get("mtime_ns") == int(stat_result.st_mtime_ns)
+        ):
+            actual_digest = expected_digest
+        else:
+            actual_digest = _file_sha256(path)
     if actual_digest.lower() != expected_digest:
         raise ModelCacheIntegrityError(
             f"Cached model digest mismatch for {path}; refusing to load it."
@@ -384,17 +477,24 @@ def find_cached_gguf_for_repo(
     filename: str,
     cache_dir: str | None = None,
     revision: str | None = None,
+    *,
+    verify_digest: bool = True,
 ) -> str | None:
     """Return a GGUF path that belongs to ``repo_id`` only.
 
     Filename matches in other repositories are ignored. A persisted path map
     entry is used only when it still points inside that repository cache.
+
+    ``verify_digest`` reads the file and compares it with the saved SHA-256.
+    Load and download leave it on. A model-list status check turns it off so
+    opening that list does not read every cached model.
     """
-    if not repo_id or not filename:
+    safe_filename = safe_relative_gguf_path(filename)
+    if not repo_id or safe_filename is None:
         return None
+    filename = safe_filename
     cache_root = Path(cache_dir or _model_cache_dir())
     repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
-    target = str(filename).lower()
     if _unverified_download_blocks_use(cache_root, repo_id, filename):
         return None
 
@@ -419,7 +519,7 @@ def find_cached_gguf_for_repo(
         if (
             _is_usable_gguf_artifact(candidate)
             and _path_is_inside(candidate, repo_cache)
-            and candidate.name.lower() == target
+            and _matches_snapshot_filename(candidate, repo_cache, filename)
             and not _blob_has_incomplete_sibling(candidate)
         ):
             return candidate
@@ -440,7 +540,7 @@ def find_cached_gguf_for_repo(
         mapped_path = Path(str(mapped))
         if (
             _path_is_inside(mapped_path, repo_cache)
-            and mapped_path.name.lower() == target
+            and _matches_snapshot_filename(mapped_path, repo_cache, filename)
             and not _blob_has_incomplete_sibling(mapped_path)
             and _record_matches_artifact(
                 mapped_record,
@@ -448,6 +548,7 @@ def find_cached_gguf_for_repo(
                 repo_cache,
                 filename,
                 current_revision or None,
+                verify_digest=verify_digest,
             )
         ):
             return _normalize_gguf_path(str(mapped_path))
@@ -459,7 +560,7 @@ def find_cached_gguf_for_repo(
         if (
             _is_usable_gguf_artifact(current)
             and _path_is_inside(current, repo_cache)
-            and current.name.lower() == target
+            and _matches_snapshot_filename(current, repo_cache, filename)
             and not _blob_has_incomplete_sibling(current)
         ):
             _persist_artifact_identity(repo_id, current, repo_cache)
@@ -474,7 +575,7 @@ def find_cached_gguf_for_repo(
         try:
             if (
                 _is_usable_gguf_artifact(path)
-                and path.name.lower() == target
+                and _matches_snapshot_filename(path, repo_cache, filename)
                 and _path_is_inside(path, repo_cache)
                 and not _blob_has_incomplete_sibling(path)
             ):
@@ -502,13 +603,12 @@ def list_cached_files_for_repo(
     repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
     if not repo_cache.is_dir():
         return []
-    target = str(filename).lower()
     found: list[Path] = []
     for path in repo_cache.rglob("*"):
         try:
             if (
                 _is_usable_gguf_artifact(path)
-                and path.name.lower() == target
+                and _matches_snapshot_filename(path, repo_cache, filename)
                 and _path_is_inside(path, repo_cache)
             ):
                 found.append(path)
@@ -611,7 +711,9 @@ def discard_incomplete_model_cache(
     if not repo_id or not filename:
         return
     cd = cache_dir or _model_cache_dir()
-    if find_cached_gguf_for_repo(repo_id, filename, cache_dir=cd):
+    if find_cached_gguf_for_repo(
+        repo_id, filename, cache_dir=cd, verify_digest=False
+    ):
         return
     repo_cache = _hf_hub_repo_cache_dir(Path(cd), repo_id)
     if repo_cache.is_dir():
@@ -646,7 +748,10 @@ def model_has_cache_artifacts(model: str) -> bool:
     try:
         return bool(
             find_cached_gguf_for_repo(
-                repo_id, str(filename), cache_dir=str(Path(_model_cache_dir()))
+                repo_id,
+                str(filename),
+                cache_dir=str(Path(_model_cache_dir())),
+                verify_digest=False,
             )
         )
     except ModelCacheIntegrityError:

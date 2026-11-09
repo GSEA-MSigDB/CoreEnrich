@@ -440,3 +440,46 @@ def test_verified_record_survives_a_moved_refs_main(cache_root: Path):
     found = find_cached_gguf_for_repo(repo_id, filename, cache_dir=str(cache_root))
     assert found is not None
     assert Path(found).read_bytes() == b"verified"
+
+
+def test_remove_bad_snapshot_cannot_unlink_outside_the_cache(tmp_path: Path):
+    from coreenrich.model_download import _remove_bad_snapshot, download_model
+
+    repo = tmp_path / "models--owner--model"
+    revision = "a" * 40
+    snapshot = repo / "snapshots" / revision / "model.gguf"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"bad")
+    blob = repo / "blobs" / ("b" * 64)
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"bad")
+    outside = tmp_path / "credentials.dpapi.json"
+    outside.write_text("secret", encoding="utf-8")
+    sibling = repo / "model.gguf"
+    sibling.write_bytes(b"keep")
+
+    _remove_bad_snapshot(
+        repo,
+        "../..",
+        "model.gguf",
+        "../../credentials.dpapi.json",
+    )
+    _remove_bad_snapshot(
+        repo,
+        revision,
+        "../../../credentials.dpapi.json",
+        "../../credentials.dpapi.json",
+    )
+
+    assert outside.read_text(encoding="utf-8") == "secret"
+    assert sibling.read_bytes() == b"keep"
+    assert snapshot.is_file()
+    assert blob.is_file()
+
+    _remove_bad_snapshot(repo, revision, "model.gguf", "b" * 64)
+    assert not snapshot.exists()
+    assert not blob.exists()
+    assert outside.is_file()
+
+    with pytest.raises(ValueError, match="relative .gguf"):
+        download_model("owner/repo", "../model.gguf", cache_dir=str(tmp_path))
