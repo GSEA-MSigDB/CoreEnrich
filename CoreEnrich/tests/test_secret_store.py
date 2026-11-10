@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -208,7 +210,8 @@ def test_macos_keychain_keeps_secrets_out_of_process_arguments(
     monkeypatch.setattr(secret_store, "_keychain_add", add)
     monkeypatch.setattr(secret_store, "_keychain_find", find)
     monkeypatch.setattr(secret_store, "_keychain_delete", delete)
-    monkeypatch.setattr(secret_store.subprocess, "run", forbid_subprocess)
+    monkeypatch.setattr(subprocess, "run", forbid_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", forbid_subprocess)
 
     secret_store.save_token_state(
         openai_key="sk-live-secret",
@@ -223,6 +226,95 @@ def test_macos_keychain_keeps_secrets_out_of_process_arguments(
     assert "hf-live-secret" not in preferences
     secret_store.clear_token_state()
     assert stored == {}
+
+
+def test_windows_sid_lookup_is_windows_only(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(secret_store.sys, "platform", "linux")
+    with pytest.raises(secret_store.SecretStoreError, match="Windows"):
+        secret_store._current_windows_sid()
+
+
+def _windows_account_for_sid(sid: str) -> tuple[str, str]:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSidToSidW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.LookupAccountSidW.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    psid = ctypes.c_void_p()
+    if not advapi32.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
+        raise AssertionError(ctypes.WinError(ctypes.get_last_error()))
+    try:
+        name_len = wintypes.DWORD(0)
+        domain_len = wintypes.DWORD(0)
+        use = wintypes.DWORD()
+        advapi32.LookupAccountSidW(
+            None,
+            psid,
+            None,
+            ctypes.byref(name_len),
+            None,
+            ctypes.byref(domain_len),
+            ctypes.byref(use),
+        )
+        name = ctypes.create_unicode_buffer(name_len.value)
+        domain = ctypes.create_unicode_buffer(domain_len.value)
+        if not advapi32.LookupAccountSidW(
+            None,
+            psid,
+            name,
+            ctypes.byref(name_len),
+            domain,
+            ctypes.byref(domain_len),
+            ctypes.byref(use),
+        ):
+            raise AssertionError(ctypes.WinError(ctypes.get_last_error()))
+        return domain.value or "", name.value or ""
+    finally:
+        kernel32.LocalFree(psid)
+
+
+def _windows_user_name() -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.GetUserNameW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetUserNameW.restype = wintypes.BOOL
+    size = wintypes.DWORD(256)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if not advapi32.GetUserNameW(buffer, ctypes.byref(size)):
+        raise AssertionError(ctypes.WinError(ctypes.get_last_error()))
+    return buffer.value
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Process-token SID is Windows-specific.")
+def test_windows_user_sid_is_the_process_account(monkeypatch: pytest.MonkeyPatch):
+    def forbid_subprocess(*args, **kwargs):
+        raise AssertionError(args)
+
+    monkeypatch.setattr(subprocess, "run", forbid_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", forbid_subprocess)
+    sid = secret_store._current_windows_sid()
+    _domain, name = _windows_account_for_sid(sid)
+    assert name.casefold() == _windows_user_name().casefold()
 
 
 def test_invalid_legacy_plaintext_is_removed(

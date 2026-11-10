@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import base64
-import csv
 import ctypes
 import json
-import os
-import subprocess
 import sys
 from ctypes import wintypes
 from pathlib import Path
@@ -83,17 +80,101 @@ def _windows_dpapi(data: bytes, *, decrypt: bool) -> bytes:
 
 
 def _current_windows_sid() -> str:
-    result = subprocess.run(
-        ["whoami", "/user", "/fo", "csv", "/nh"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    row = next(csv.reader([result.stdout.strip()]), [])
-    if len(row) < 2 or not row[1].startswith("S-1-"):
+    """Return the user SID from this process token."""
+    if sys.platform != "win32":
+        raise SecretStoreError("Windows user SID is available only on Windows.")
+
+    token_query = 0x0008
+    token_user_class = 1
+    error_insufficient_buffer = 122
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [
+            ("Sid", ctypes.c_void_p),
+            ("Attributes", wintypes.DWORD),
+        ]
+
+    class TokenUser(ctypes.Structure):
+        _fields_ = [("User", SidAndAttributes)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(),
+        token_query,
+        ctypes.byref(token),
+    ):
+        raise SecretStoreError(
+            "Could not open the process token: "
+            f"{ctypes.WinError(ctypes.get_last_error())}"
+        )
+    try:
+        needed = wintypes.DWORD()
+        advapi32.GetTokenInformation(
+            token, token_user_class, None, 0, ctypes.byref(needed)
+        )
+        if ctypes.get_last_error() != error_insufficient_buffer or not needed.value:
+            raise SecretStoreError(
+                "Could not size the process token user: "
+                f"{ctypes.WinError(ctypes.get_last_error())}"
+            )
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token,
+            token_user_class,
+            buffer,
+            needed.value,
+            ctypes.byref(needed),
+        ):
+            raise SecretStoreError(
+                "Could not read the process token user: "
+                f"{ctypes.WinError(ctypes.get_last_error())}"
+            )
+        user = ctypes.cast(buffer, ctypes.POINTER(TokenUser)).contents
+        rendered = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(
+            user.User.Sid, ctypes.byref(rendered)
+        ):
+            raise SecretStoreError(
+                "Could not render the process token SID: "
+                f"{ctypes.WinError(ctypes.get_last_error())}"
+            )
+        try:
+            sid = rendered.value or ""
+        finally:
+            kernel32.LocalFree(rendered)
+    finally:
+        kernel32.CloseHandle(token)
+    if not sid.startswith("S-1-"):
         raise SecretStoreError("Could not determine the current Windows user SID.")
-    return row[1]
+    return sid
 
 
 _FILE_ALL_ACCESS = 0x1F01FF
@@ -137,7 +218,7 @@ def _windows_sddl_trustee_matches_sid(trustee: str, sid: str) -> bool:
 
     ``ConvertSecurityDescriptorToStringSecurityDescriptor`` renders some
     well-known accounts as aliases (``LA`` for the built-in Administrator)
-    instead of the canonical ``S-1-…`` form returned by ``whoami /user``.
+    instead of the canonical ``S-1-…`` form from the process token.
     """
     if trustee == sid:
         return True
