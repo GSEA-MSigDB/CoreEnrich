@@ -339,7 +339,9 @@ def _hf_blob_sha256(path: Path) -> str | None:
 
 def _artifact_metadata(path: Path, repo_cache: Path) -> dict:
     stat_result = path.stat()
-    digest = _hf_blob_sha256(path) or _file_sha256(path)
+    # The stored digest is the file contents. A blob symlink's name is the
+    # LFS id, and that name is not written down until the bytes are read.
+    digest = _file_sha256(path)
     return {
         "path": _normalize_gguf_path(str(path)),
         "filename": _snapshot_filename(path, repo_cache) or path.name,
@@ -404,7 +406,9 @@ def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> No
         raise ModelCacheIntegrityError(
             f"Cached model is not under an immutable snapshot revision: {path}"
         )
-    previous = get_downloaded_model_record(repo_id) or {}
+    previous = get_downloaded_model_record(
+        repo_id, str(metadata.get("filename") or "") or None
+    ) or {}
     old_identity = (
         str(previous.get("revision") or ""),
         str(previous.get("sha256") or ""),
@@ -450,11 +454,16 @@ def _catalog_pinned_revision(
     repo_id: str, filename: str | None = None
 ) -> str | None:
     try:
-        from coreenrich.model_catalog import pinned_revision_for_repo
+        from coreenrich.model_catalog import (
+            CatalogPinConflict,
+            pinned_revision_for_repo,
+        )
     except Exception:
         return None
     try:
         return pinned_revision_for_repo(repo_id, filename)
+    except CatalogPinConflict:
+        raise
     except Exception:
         return None
 
@@ -504,7 +513,7 @@ def find_cached_gguf_for_repo(
     try:
         from coreenrich.model_catalog import get_downloaded_model_record
 
-        mapped_record = get_downloaded_model_record(repo_id)
+        mapped_record = get_downloaded_model_record(repo_id, filename)
     except Exception:
         mapped_record = None
     recorded_revision = ""
@@ -563,7 +572,8 @@ def find_cached_gguf_for_repo(
             and _matches_snapshot_filename(current, repo_cache, filename)
             and not _blob_has_incomplete_sibling(current)
         ):
-            _persist_artifact_identity(repo_id, current, repo_cache)
+            if verify_digest:
+                _persist_artifact_identity(repo_id, current, repo_cache)
             return _normalize_gguf_path(str(current))
         return None
 
@@ -587,34 +597,9 @@ def find_cached_gguf_for_repo(
     if len(matches) != 1:
         return None
     selected = matches[0]
-    _persist_artifact_identity(repo_id, selected, repo_cache)
+    if verify_digest:
+        _persist_artifact_identity(repo_id, selected, repo_cache)
     return _normalize_gguf_path(str(selected))
-
-
-def list_cached_files_for_repo(
-    repo_id: str,
-    filename: str,
-    cache_dir: str | None = None,
-) -> list[Path]:
-    """List GGUF files for ``filename`` that live under ``repo_id``'s cache."""
-    if not repo_id or not filename:
-        return []
-    cache_root = Path(cache_dir or _model_cache_dir())
-    repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
-    if not repo_cache.is_dir():
-        return []
-    found: list[Path] = []
-    for path in repo_cache.rglob("*"):
-        try:
-            if (
-                _is_usable_gguf_artifact(path)
-                and _matches_snapshot_filename(path, repo_cache, filename)
-                and _path_is_inside(path, repo_cache)
-            ):
-                found.append(path)
-        except OSError:
-            continue
-    return found
 
 
 def _remove_path_entry(path: Path, errors: list[str]) -> bool:
@@ -628,12 +613,177 @@ def _remove_path_entry(path: Path, errors: list[str]) -> bool:
     return False
 
 
-def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
-    """Remove cached local model files and related metadata for a catalog model.
+def _shared_blob_store(cache_root: Path) -> Path | None:
+    return _abspath(cache_root / "blobs")
 
-    Deletes matching GGUF files, the Hugging Face hub cache folder for the repo
-    (blobs/refs/snapshots), the ``model_paths.json`` entry, and any saved VRAM
-    fit profile.
+
+def _resolved_shared_blob(path: Path, cache_root: Path) -> Path | None:
+    """Return the shared-store file a symlink names, when it has one.
+
+    Repo-local blobs live under ``models--org--repo/blobs`` and are not
+    returned. The Xet store is ``<cache>/blobs/<xx>/<hash>``.
+    """
+    store = _shared_blob_store(cache_root)
+    if store is None:
+        return None
+    try:
+        if not os.path.islink(path):
+            return None
+        real = Path(os.path.realpath(path))
+        store_real = Path(os.path.realpath(store))
+    except OSError:
+        return None
+    try:
+        if not real.is_file():
+            return None
+    except OSError:
+        return None
+    if not _under(real, store_real):
+        return None
+    return real
+
+
+def collect_shared_blob_files(repo_cache: Path, cache_root: Path) -> list[Path]:
+    """Shared-store files referenced by symlinks inside one repo cache."""
+    if not repo_cache.is_dir() or _shared_blob_store(cache_root) is None:
+        return []
+    found: list[Path] = []
+    seen: set[str] = set()
+    for path in repo_cache.rglob("*"):
+        real = _resolved_shared_blob(path, cache_root)
+        if real is None:
+            continue
+        key = os.path.normcase(str(real))
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(real)
+    return found
+
+
+def _repo_still_links_shared_blob(cache_root: Path, target: Path) -> bool:
+    try:
+        target_stat = target.stat()
+    except OSError:
+        return False
+    for repo in cache_root.glob("models--*"):
+        if not repo.is_dir():
+            continue
+        for path in repo.rglob("*"):
+            try:
+                if not path.is_symlink():
+                    continue
+                if os.path.samestat(path.stat(), target_stat):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _prune_empty_shared_dirs(start: Path, store: Path) -> None:
+    current = start
+    store_real = _abspath(store)
+    if store_real is None:
+        return
+    while True:
+        named = _abspath(current)
+        if named is None or named == store_real or not _under(named, store_real):
+            return
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def delete_unreferenced_shared_blobs(
+    cache_root: Path, targets: list[Path]
+) -> tuple[int, list[str]]:
+    """Delete shared-store files no remaining repo symlink still names.
+
+    Each blob's ``<name>.refs`` manifest is removed with it. A file still
+    linked from another ``models--*`` directory is left in place.
+    """
+    removed = 0
+    errors: list[str] = []
+    seen: set[str] = set()
+    store = cache_root / "blobs"
+    for target in targets:
+        key = os.path.normcase(str(target))
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved = _resolved_shared_blob_file(target, cache_root)
+        if resolved is None:
+            continue
+        if _repo_still_links_shared_blob(cache_root, resolved):
+            continue
+        for path in (resolved, resolved.with_name(resolved.name + ".refs")):
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+        _prune_empty_shared_dirs(resolved.parent, store)
+    return removed, errors
+
+
+def _resolved_shared_blob_file(path: Path, cache_root: Path) -> Path | None:
+    """Return ``path`` when it is a regular file inside the shared blob store."""
+    store = _shared_blob_store(cache_root)
+    if store is None:
+        return None
+    try:
+        real = Path(os.path.realpath(path))
+        store_real = Path(os.path.realpath(store))
+        if not real.is_file() or real.is_symlink():
+            return None
+    except OSError:
+        return None
+    if not _under(real, store_real):
+        return None
+    return real
+
+
+def _snapshot_files_for_filename(repo_cache: Path, filename: str) -> list[Path]:
+    snapshots = repo_cache / "snapshots"
+    if not snapshots.is_dir():
+        return []
+    found: list[Path] = []
+    for path in snapshots.rglob("*"):
+        try:
+            if not (path.is_symlink() or path.is_file()):
+                continue
+            if _matches_snapshot_filename(path, repo_cache, filename):
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def _repo_has_other_gguf(repo_cache: Path, removing: list[Path]) -> bool:
+    skip = {os.path.normcase(str(path)) for path in removing}
+    for path in repo_cache.rglob("*"):
+        if not str(path).lower().endswith(".gguf"):
+            continue
+        if os.path.normcase(str(path)) in skip:
+            continue
+        try:
+            if path.is_symlink() or path.is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
+    """Remove one catalog model's files without deleting a sibling quant.
+
+    When this file is the only GGUF in the repository cache, the whole
+    ``models--owner--repo`` directory is removed. Shared-store blobs that no
+    remaining repo still links are removed with it. The path-map entry and
+    VRAM fit profile for this file are cleared either way.
 
     Returns ``(removed_count, errors)`` where ``removed_count`` counts deleted
     files plus one per removed cache directory tree.
@@ -655,75 +805,77 @@ def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
         def _resolve_model_name(x):
             return x
 
-        def get_downloaded_model_path(_repo_id: str):
+        def get_downloaded_model_path(_repo_id: str, filename: str | None = None):
             return None
 
-        def remove_downloaded_model_path(_repo_id: str) -> None:
+        def remove_downloaded_model_path(
+            _repo_id: str, filename: str | None = None
+        ) -> None:
             return
 
     canonical = _resolve_model_name(model)
     cfg = LLAMACPP_MODELS.get(canonical) or {}
     repo_id = str(cfg.get("repo_id") or "").strip()
-    filename = cfg.get("filename")
+    filename = str(cfg.get("filename") or "")
     if not filename:
         return 0, []
     cache_root = Path(_model_cache_dir())
     if not cache_root.is_dir():
         if repo_id:
-            remove_downloaded_model_path(repo_id)
+            remove_downloaded_model_path(repo_id, filename)
             clear_cached_fit_for_model(repo_id)
         return 0, []
 
     removed = 0
     errors: list[str] = []
     repo_cache_dir = _hf_hub_repo_cache_dir(cache_root, repo_id) if repo_id else None
-
-    mapped = get_downloaded_model_path(repo_id) if repo_id else None
+    targets = (
+        _snapshot_files_for_filename(repo_cache_dir, filename)
+        if repo_cache_dir is not None
+        else []
+    )
+    mapped = get_downloaded_model_path(repo_id, filename) if repo_id else None
     if mapped:
         mapped_path = Path(mapped)
         if repo_cache_dir is not None and _path_is_inside(mapped_path, repo_cache_dir):
-            if _remove_path_entry(mapped_path, errors):
-                removed += 1
+            if mapped_path not in targets:
+                targets.append(mapped_path)
 
-    if repo_id:
+    other_gguf = (
+        repo_cache_dir is not None
+        and repo_cache_dir.is_dir()
+        and _repo_has_other_gguf(repo_cache_dir, targets)
+    )
+    if other_gguf:
+        shared_blobs: list[Path] = []
+        for path in targets:
+            real = _resolved_shared_blob(path, cache_root)
+            if real is not None:
+                shared_blobs.append(real)
+            if _remove_path_entry(path, errors):
+                removed += 1
+    else:
+        shared_blobs = (
+            collect_shared_blob_files(repo_cache_dir, cache_root)
+            if repo_cache_dir is not None
+            else []
+        )
         if repo_cache_dir is not None and repo_cache_dir.is_dir():
             try:
                 shutil.rmtree(repo_cache_dir)
                 removed += 1
             except OSError as exc:
                 errors.append(f"{repo_cache_dir}: {exc}")
-        remove_downloaded_model_path(repo_id)
+    if repo_id:
+        shared_removed, shared_errors = delete_unreferenced_shared_blobs(
+            cache_root, shared_blobs
+        )
+        removed += shared_removed
+        errors.extend(shared_errors)
+        remove_downloaded_model_path(repo_id, filename)
         clear_cached_fit_for_model(repo_id)
 
     return removed, errors
-
-
-def discard_incomplete_model_cache(
-    repo_id: str,
-    filename: str,
-    cache_dir: str | None = None,
-) -> None:
-    """Remove leftover Hub files when a download did not produce a usable GGUF.
-
-    Hugging Face creates ``models--owner--repo`` before reconstruction finishes.
-    A dropped connection can leave that folder behind without a complete model.
-    """
-    if not repo_id or not filename:
-        return
-    cd = cache_dir or _model_cache_dir()
-    if find_cached_gguf_for_repo(
-        repo_id, filename, cache_dir=cd, verify_digest=False
-    ):
-        return
-    repo_cache = _hf_hub_repo_cache_dir(Path(cd), repo_id)
-    if repo_cache.is_dir():
-        shutil.rmtree(repo_cache, ignore_errors=True)
-    try:
-        from coreenrich.model_catalog import remove_downloaded_model_path
-
-        remove_downloaded_model_path(repo_id)
-    except Exception:
-        pass
 
 
 def model_has_cache_artifacts(model: str) -> bool:
@@ -771,8 +923,8 @@ def ensure_model_available(
 ) -> str:
     """Download or reuse a verified GGUF snapshot for ``repo_id``.
 
-    Partial files are kept when a transfer is interrupted. A model is returned
-    only after revision, size, and available checksum checks pass.
+    A failed transfer starts again. A model is returned only after revision,
+    size, and available checksum checks pass.
     """
     from coreenrich.model_download import download_model
 

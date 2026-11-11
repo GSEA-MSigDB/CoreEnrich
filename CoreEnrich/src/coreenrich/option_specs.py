@@ -151,11 +151,17 @@ def infer_organism_details(genes) -> OrganismInference:
     namespace_votes: dict[str, int] = {}
     human_case = 0
     rodent_case = 0
+    unknown_ensembl = 0
     for raw in genes or []:
         symbol = str(raw).strip()
         namespaced = classify_gene_identifier(symbol)
         if namespaced:
             namespace_votes[namespaced] = namespace_votes.get(namespaced, 0) + 1
+            continue
+        # Ensembl ids we do not recognize (chicken, transcript, protein)
+        # are all capitals and must not be counted as human by symbol case.
+        if symbol.upper().startswith("ENS") and len(symbol) > 4:
+            unknown_ensembl += 1
             continue
         if _ORF_SYMBOL.fullmatch(symbol):
             human_case += 1
@@ -187,6 +193,13 @@ def infer_organism_details(genes) -> OrganismInference:
         )
 
     if human_case == 0 and rodent_case == 0:
+        if unknown_ensembl:
+            return OrganismInference(
+                organism="human",
+                confidence="low",
+                reason="unrecognized Ensembl identifiers",
+                ambiguous=True,
+            )
         return OrganismInference(
             organism="human",
             confidence="low",

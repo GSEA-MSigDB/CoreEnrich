@@ -1,14 +1,16 @@
 <#
 .SYNOPSIS
 Authenticode-sign every executable module in a frozen Windows release.
+
+The certificate must already be in the current user's certificate store.
+Set WINDOWS_CERTIFICATE_THUMBPRINT to that certificate's thumbprint. The
+PFX password is not passed to signtool.
 #>
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$ArtifactRoot,
-    [string]$CertificatePath = $env:WINDOWS_CERTIFICATE_PFX,
-    [string]$CertificatePassword = $env:WINDOWS_CERTIFICATE_PASSWORD,
     [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
@@ -31,13 +33,15 @@ function Invoke-Native {
 if (-not (Test-Path -LiteralPath $ArtifactRoot -PathType Container)) {
     throw "Windows release directory not found: $ArtifactRoot"
 }
-if ([string]::IsNullOrWhiteSpace($CertificatePath) -or
-    -not (Test-Path -LiteralPath $CertificatePath -PathType Leaf)) {
-    throw "WINDOWS_CERTIFICATE_PFX must point to a code-signing certificate."
+
+$Thumbprint = "$env:WINDOWS_CERTIFICATE_THUMBPRINT" -replace '\s', ''
+if ([string]::IsNullOrWhiteSpace($Thumbprint)) {
+    throw "WINDOWS_CERTIFICATE_THUMBPRINT is required; refusing an unsigned release."
 }
-if ([string]::IsNullOrWhiteSpace($CertificatePassword)) {
-    throw "WINDOWS_CERTIFICATE_PASSWORD is required; refusing an unsigned release."
+if ($Thumbprint -notmatch '^[0-9A-Fa-f]{40}$') {
+    throw "WINDOWS_CERTIFICATE_THUMBPRINT must be the certificate store thumbprint."
 }
+$Thumbprint = $Thumbprint.ToUpperInvariant()
 
 $SignTool = (Get-Command "signtool.exe" -ErrorAction Stop).Source
 $Files = Get-ChildItem -LiteralPath $ArtifactRoot -Recurse -File |
@@ -51,8 +55,7 @@ foreach ($File in $Files) {
     Invoke-Native "Signing $($File.FullName)" {
         & $SignTool sign `
             /fd SHA256 `
-            /f $CertificatePath `
-            /p $CertificatePassword `
+            /sha1 $Thumbprint `
             /tr $TimestampUrl `
             /td SHA256 `
             $File.FullName

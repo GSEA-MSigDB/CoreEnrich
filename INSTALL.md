@@ -15,20 +15,6 @@ Download the archive for your platform, extract it, and run:
 - Windows: `CoreEnrich\CoreEnrich.exe`
 - macOS: `CoreEnrich.app`
 
-On Windows, Authenticode should report `Valid`:
-
-```powershell
-Get-AuthenticodeSignature .\CoreEnrich\CoreEnrich.exe
-```
-
-On macOS the app should be signed, notarized, and stapled:
-
-```console
-codesign --verify --deep --strict --verbose=2 CoreEnrich.app
-spctl --assess --type execute --verbose=2 CoreEnrich.app
-xcrun stapler validate CoreEnrich.app
-```
-
 ## Source checkout
 
 Use this only to run or develop from the git tree. It is not how the

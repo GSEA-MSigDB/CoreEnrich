@@ -7,15 +7,19 @@ from coreenrich import lea_paths
 from coreenrich.model_catalog import (
     LLAMACPP_MODELS,
     OFFERED_MODELS,
+    CatalogPinConflict,
     fetch_openai_model_ids,
+    get_downloaded_model_record,
     is_local_catalog_model,
     is_openai_model_name,
     offered_model_names,
     openai_chat_model_ids,
     parse_huggingface_model_reference,
+    pin_custom_model_revision,
     pinned_revision_for_repo,
     register_custom_llamacpp_model,
     reload_model_catalog,
+    remove_downloaded_model_path,
     resolve_model_name,
     save_downloaded_model_path,
     unregister_custom_llamacpp_model,
@@ -70,6 +74,82 @@ def test_custom_model_stores_url_commit_and_not_a_branch(tmp_path, monkeypatch):
         assert stored["sha-model"]["revision"] == sha
         assert pinned_revision_for_repo("owner/custom-repo", "model.gguf") == sha
         assert pinned_revision_for_repo("owner/custom-repo", "other.gguf") is None
+    finally:
+        monkeypatch.undo()
+        reload_model_catalog()
+
+
+def test_two_files_in_one_repo_keep_separate_records(tmp_path, monkeypatch):
+    paths = tmp_path / "model_paths.json"
+    paths.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(lea_paths, "get_model_paths_map_path", lambda: paths)
+    assert save_downloaded_model_path(
+        "owner/repo",
+        str(tmp_path / "a.gguf"),
+        filename="a.gguf",
+        sha256="a" * 64,
+        revision="1" * 40,
+    )
+    assert save_downloaded_model_path(
+        "owner/repo",
+        str(tmp_path / "b.gguf"),
+        filename="b.gguf",
+        sha256="b" * 64,
+        revision="2" * 40,
+    )
+    assert get_downloaded_model_record("owner/repo", "a.gguf")["sha256"] == "a" * 64
+    assert get_downloaded_model_record("owner/repo", "b.gguf")["sha256"] == "b" * 64
+    remove_downloaded_model_path("owner/repo", "a.gguf")
+    assert get_downloaded_model_record("owner/repo", "a.gguf") is None
+    assert get_downloaded_model_record("owner/repo", "b.gguf")["sha256"] == "b" * 64
+
+
+def test_conflicting_pins_for_one_file_are_rejected(tmp_path, monkeypatch):
+    custom = tmp_path / "custom_models.json"
+    custom.write_text(
+        json.dumps(
+            {
+                "one": {
+                    "repo_id": "owner/repo",
+                    "filename": "model.gguf",
+                    "revision": "a" * 40,
+                },
+                "two": {
+                    "repo_id": "owner/repo",
+                    "filename": "model.gguf",
+                    "revision": "b" * 40,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lea_paths, "get_custom_models_path", lambda: custom)
+    reload_model_catalog()
+    try:
+        with pytest.raises(CatalogPinConflict, match="different commits"):
+            pinned_revision_for_repo("owner/repo", "model.gguf")
+    finally:
+        monkeypatch.undo()
+        reload_model_catalog()
+
+
+def test_pin_keeps_a_row_that_cannot_be_normalized(tmp_path, monkeypatch):
+    custom = tmp_path / "custom_models.json"
+    custom.write_text(
+        json.dumps(
+            {
+                "good": {"repo_id": "owner/repo", "filename": "model.gguf"},
+                "bad": {"repo_id": "not-a-repo", "filename": "../escape.gguf"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lea_paths, "get_custom_models_path", lambda: custom)
+    try:
+        assert pin_custom_model_revision("owner/repo", "c" * 40, "model.gguf")
+        stored = json.loads(custom.read_text(encoding="utf-8"))
+        assert stored["good"]["revision"] == "c" * 40
+        assert stored["bad"]["filename"] == "../escape.gguf"
     finally:
         monkeypatch.undo()
         reload_model_catalog()

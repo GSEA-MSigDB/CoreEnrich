@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,43 @@ def test_remove_cached_model_clears_gguf_hf_dir_and_metadata(
     fit_path = lea_paths.get_model_fit_cache_path()
     payload = json.loads(fit_path.read_text(encoding="utf-8"))
     assert repo_id not in payload
+
+
+def test_remove_one_quant_leaves_another_file_in_the_same_repo(
+    writable_root: Path,
+) -> None:
+    repo_id = "google/gemma-4-E2B-it-qat-q4_0-gguf"
+    filename = "gemma-4-E2B_q4_0-it.gguf"
+    cache_root = lea_paths.get_model_cache_dir()
+    pin = model_catalog.LLAMACPP_MODELS["gemma4-e2b"]["revision"]
+    repo_cache = cache_root / "models--google--gemma-4-E2B-it-qat-q4_0-gguf"
+    snapshot = repo_cache / "snapshots" / pin / filename
+    other = repo_cache / "snapshots" / pin / "other.gguf"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"gguf")
+    other.write_bytes(b"other-quant")
+    model_catalog.save_downloaded_model_path(
+        repo_id, str(snapshot), filename=filename, revision=pin, sha256="ab" * 32
+    )
+    model_catalog.save_downloaded_model_path(
+        repo_id,
+        str(other),
+        filename="other.gguf",
+        revision=pin,
+        sha256="cd" * 32,
+    )
+
+    removed, errors = remove_cached_model_artifacts("gemma4-e2b")
+    assert errors == []
+    assert removed >= 1
+    assert not snapshot.exists()
+    assert other.read_bytes() == b"other-quant"
+    assert repo_cache.is_dir()
+    assert model_catalog.get_downloaded_model_record(repo_id, filename) is None
+    assert (
+        model_catalog.get_downloaded_model_record(repo_id, "other.gguf")["sha256"]
+        == "cd" * 32
+    )
 
 
 def test_remove_cached_model_clears_orphan_hf_blob_dir(
@@ -291,6 +329,62 @@ def test_failed_download_keeps_a_complete_cached_gguf(
         repo_id, filename, cache_dir=str(cache_root)
     )
     assert model_has_cache_artifacts("gemma4-e4b")
+
+
+def _symlink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent))
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+
+
+def test_remove_cached_model_drops_unreferenced_shared_blobs(
+    writable_root: Path,
+) -> None:
+    cache_root = lea_paths.get_model_cache_dir()
+    removed_hash = "ab" + "1" * 62
+    kept_hash = "cd" + "2" * 62
+    shared_hash = "ef" + "3" * 62
+    removed_blob = cache_root / "blobs" / removed_hash[:2] / removed_hash
+    kept_blob = cache_root / "blobs" / kept_hash[:2] / kept_hash
+    shared_blob = cache_root / "blobs" / shared_hash[:2] / shared_hash
+    removed_refs = removed_blob.with_name(removed_blob.name + ".refs")
+    for blob, payload in (
+        (removed_blob, b"only-e4b"),
+        (kept_blob, b"only-e2b"),
+        (shared_blob, b"both"),
+    ):
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(payload)
+    removed_refs.write_bytes(b"refs")
+
+    def _link_repo(model_key: str, blob: Path, name: str) -> None:
+        cfg = model_catalog.LLAMACPP_MODELS[model_key]
+        repo = cache_root / f"models--{cfg['repo_id'].replace('/', '--')}"
+        etag = repo / "blobs" / name
+        _symlink(etag, blob)
+        snapshot = repo / "snapshots" / cfg["revision"] / cfg["filename"]
+        _symlink(snapshot, etag)
+
+    _link_repo("gemma4-e4b", removed_blob, "a" * 64)
+    _link_repo("gemma4-e4b", shared_blob, "b" * 64)
+    _link_repo("gemma4-e2b", kept_blob, "c" * 64)
+    _link_repo("gemma4-e2b", shared_blob, "d" * 64)
+
+    removed, errors = remove_cached_model_artifacts("gemma4-e4b")
+    assert errors == []
+    assert removed >= 1
+    assert not removed_blob.exists()
+    assert not removed_refs.exists()
+    assert not (cache_root / "blobs" / removed_hash[:2]).exists()
+    assert kept_blob.read_bytes() == b"only-e2b"
+    assert shared_blob.read_bytes() == b"both"
+    e2b_repo = cache_root / "models--google--gemma-4-E2B-it-qat-q4_0-gguf"
+    assert e2b_repo.is_dir()
+    assert not (
+        cache_root / "models--google--gemma-4-E4B-it-qat-q4_0-gguf"
+    ).exists()
 
 
 def test_cache_helpers_do_not_mutate_real_profile(

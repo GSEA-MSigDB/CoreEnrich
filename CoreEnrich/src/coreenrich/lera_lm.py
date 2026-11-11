@@ -33,6 +33,7 @@ from coreenrich.lea_paths import get_output_dir
 from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
 from coreenrich.workflow import InputValidationError, WorkflowError
 from coreenrich.utils import (
+    ANNOTATION_UNAVAILABLE,
     clean_and_prepare_data_kmeans,
     clean_gene_summaries,
     get_gene_summaries_for_params,
@@ -500,11 +501,7 @@ def main(params):
         annotation_source = (
             raw_summaries if geneinfo_mode == "short" else cleaned_summaries
         )
-        annotation_missing = (
-            "[annotation unavailable]"
-            if geneinfo_mode == "short"
-            else "[annotation unavailable]"
-        )
+        annotation_missing = ANNOTATION_UNAVAILABLE
 
         diag(
             f"Gene summary filtration: {sentence_filtration_percentage:.1f}% of sentences removed"
@@ -552,6 +549,7 @@ def main(params):
         cluster_data_pos[cluster_id] = {
             "cluster_average": cluster_expression_average(cluster_pos),
             "core_genes": {},
+            "gene_count": len(set(cluster_genes_pos)),
         }
 
         if geneinfo_fetches_annotations(params.geneinfo):
@@ -574,6 +572,7 @@ def main(params):
         cluster_data_neg[cluster_id] = {
             "cluster_average": cluster_expression_average(cluster_neg),
             "core_genes": {},
+            "gene_count": len(set(cluster_genes_neg)),
         }
 
         if geneinfo_fetches_annotations(params.geneinfo):

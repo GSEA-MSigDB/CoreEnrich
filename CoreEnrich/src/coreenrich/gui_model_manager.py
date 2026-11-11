@@ -25,6 +25,7 @@ import coreenrich.lea_paths as lea_paths
 import coreenrich.model_catalog as model_catalog
 from coreenrich.gguf_utils import model_has_cache_artifacts
 from coreenrich.model_download import (
+    DOWNLOAD_AGAIN_LABEL,
     FAILED,
     INTERRUPTED,
     INVALID,
@@ -36,10 +37,36 @@ from coreenrich.model_download import (
 )
 
 
+def install_download_close_guard(dlg: QDialog, is_running, on_allow_close) -> None:
+    """Ignore close, Escape, and done() while a download process is running."""
+
+    def _close_event(event) -> None:
+        if is_running():
+            event.ignore()
+            return
+        on_allow_close()
+        QDialog.closeEvent(dlg, event)
+
+    def _reject() -> None:
+        if is_running():
+            return
+        on_allow_close()
+        QDialog.reject(dlg)
+
+    def _done(code) -> None:
+        if is_running():
+            return
+        QDialog.done(dlg, code)
+
+    dlg.closeEvent = _close_event
+    dlg.reject = _reject
+    dlg.done = _done
+
+
 class ModelManagerMixin:
     def open_model_cache_manager(self):
-        # Local import: the thread class lives in lea_gui, which imports this mixin.
-        from coreenrich.lea_gui import ModelDownloadThread
+        # Local import: lea_gui imports this mixin.
+        from coreenrich.lea_gui import ModelDownloadProcess
         dlg = QDialog(self)
         dlg.setWindowTitle("Model Manager")
         dlg.resize(760, 460)
@@ -241,7 +268,7 @@ class ModelManagerMixin:
             state = _selected_state()
             labels = {
                 READY: "Delete Cached Model",
-                INTERRUPTED: "Resume Download",
+                INTERRUPTED: DOWNLOAD_AGAIN_LABEL,
                 FAILED: "Retry Download",
                 INVALID: "Re-download",
             }
@@ -275,7 +302,7 @@ class ModelManagerMixin:
                 return
             token = model_manager_hf_token.text().strip() or None
             cache_dir = str(lea_paths.get_model_cache_dir())
-            thread_state["download"] = ModelDownloadThread(
+            thread_state["download"] = ModelDownloadProcess(
                 canonical=str(canonical),
                 repo_id=str(repo_id),
                 filename=str(filename),
@@ -299,6 +326,9 @@ class ModelManagerMixin:
                 f"Model manager: downloading {canonical} ({repo_id} / {filename})…\n"
             )
 
+            def _message_parent():
+                return self if not dlg.isVisible() else dlg
+
             def _on_ok(model_name: str, local_path: str):
                 self._append_app_log(
                     f"Model manager: downloaded model '{model_name}' to {local_path}.\n"
@@ -306,7 +336,9 @@ class ModelManagerMixin:
 
                 _do_refresh()
                 QMessageBox.information(
-                    dlg, "Model Manager", f"Download complete:\n{local_path}"
+                    _message_parent(),
+                    "Model Manager",
+                    f"Download complete:\n{local_path}",
                 )
 
             def _on_err(model_name: str, message: str):
@@ -318,11 +350,12 @@ class ModelManagerMixin:
                 )
                 _do_refresh()
                 _reset_download_progress()
+                parent = _message_parent()
                 if message.startswith("Download cancelled"):
-                    QMessageBox.information(dlg, "Model Manager", message)
+                    QMessageBox.information(parent, "Model Manager", message)
                     return
                 QMessageBox.warning(
-                    dlg,
+                    parent,
                     "Model Manager",
                     f"Could not download model '{model_name}':\n{message}",
                 )
@@ -515,15 +548,15 @@ class ModelManagerMixin:
         # initial population
         _do_refresh()
 
-        def _dlg_close_event(event):
+        def _download_running() -> bool:
             dl = thread_state.get("download")
-            if dl is not None and dl.isRunning():
-                event.ignore()
-                return
-            _persist_model_manager_credentials()
-            QDialog.closeEvent(dlg, event)
+            return dl is not None and dl.isRunning()
 
-        dlg.closeEvent = _dlg_close_event
+        install_download_close_guard(
+            dlg,
+            _download_running,
+            _persist_model_manager_credentials,
+        )
         dlg.exec()
 
     def _show_import_hf_model_dialog(

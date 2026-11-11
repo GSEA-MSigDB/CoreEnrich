@@ -204,6 +204,9 @@ def test_infer_organism_namespaces_and_ambiguity():
     assert infer_organism_from_symbols(["C9orf72", "C19orf12", "MALAT1"]) == "human"
     assert classify_gene_identifier("ENSG00000000001") == "human"
     assert classify_gene_identifier("ENSGALG00000000001") is None
+    chicken = infer_organism_details(["ENSGALG00000000001"])
+    assert chicken.ambiguous is True
+    assert chicken.reason == "unrecognized Ensembl identifiers"
 
 
 def test_process_model_response_keeps_all_think_blocks():

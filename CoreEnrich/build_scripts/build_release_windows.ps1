@@ -69,6 +69,11 @@ function Resolve-PinnedPython {
     return $HostPython
 }
 
+function Get-PinnedPythonSha256 {
+    param([Parameter(Mandatory = $true)][string]$PythonExe)
+    return (Get-FileHash -LiteralPath $PythonExe -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
 function Invoke-BuildCleanup {
     Write-Host "Cleaning build artifacts..."
     Invoke-Native "clean_build_artifacts.py" { & $HostPython $CleanScript --project-root $RootDir }
@@ -225,7 +230,12 @@ $ExpectedPythonVersion = $ReleasePins.python_standalone.version
 $LlamaPin = $ReleasePins.llama_cpp_python
 $HostPython = Resolve-PinnedPython -ExpectedVersion $ExpectedPythonVersion
 $HostPythonVersion = Get-PythonVersion $HostPython
-Write-Host "Using pinned host Python $HostPythonVersion : $HostPython"
+$HostPythonHash = Get-PinnedPythonSha256 $HostPython
+$ExpectedPythonHash = "$($ReleasePins.windows_python.sha256)".Trim().ToLowerInvariant()
+if ($HostPythonHash -ne $ExpectedPythonHash) {
+    Write-Error "uv python find returned $HostPython with SHA-256 $HostPythonHash, which does not match release_pins.json windows_python.sha256."
+}
+Write-Host "Using pinned host Python $HostPythonVersion ($HostPythonHash) : $HostPython"
 Require-VisualStudio2026
 
 Invoke-Native "verify release lock metadata" {

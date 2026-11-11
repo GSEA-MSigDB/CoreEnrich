@@ -378,11 +378,12 @@ def generate_overall_themes_prompt(
     downregulated_summaries: Dict[str, str] = None,
     pos_phen: str = "",
     neg_phen: str = "",
+    undirected_summaries: Dict[str, str] | None = None,
 ) -> str:
     """Generate a prompt for summarizing overarching themes."""
 
     themes_intro = """
-Based on the provided cluster summaries, generate a cohesive and mechanistically focused narrative describing the the overarching biological themes represented across all clusters.
+Based on the provided cluster summaries, generate a cohesive and mechanistically focused narrative describing the overarching biological themes represented across all clusters.
 
 Guidelines:
 - Identify biological processes, molecular mechanisms, or regulatory programs that recur across multiple clusters.
@@ -443,6 +444,18 @@ Guidelines:
             },
         )
         sections.append(f"\n\n{down_header}:{down_preamble}\n\n{down_data}")
+
+    if undirected_summaries:
+        undirected_data = _untrusted_data_block(
+            "undirected_clusters",
+            {"cluster_summaries": undirected_summaries},
+        )
+        sections.append(
+            "\n\nClusters Without a Clear Direction:\n\n"
+            "These clusters have no majority of positive or negative ranks. "
+            "Do not describe them as upregulated or downregulated.\n\n"
+            f"{undirected_data}"
+        )
 
     prompt_text = "\n".join(sections) + _USER_SCIENTIFIC_REPORT_FOOTER
     meta = estimate_prompt_tokens(themes_system_prompt, prompt_text)

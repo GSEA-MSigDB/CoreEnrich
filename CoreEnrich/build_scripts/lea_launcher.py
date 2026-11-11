@@ -140,6 +140,23 @@ def _llama_smoke_main() -> None:
     raise SystemExit(0)
 
 
+def _hf_xet_version() -> str:
+    """Import the packaged Xet client and its distribution metadata."""
+    from coreenrich.lea_io import diag
+
+    try:
+        import hf_xet
+        import importlib.metadata
+
+        version = importlib.metadata.version("hf_xet")
+        if hf_xet is None or not version:
+            raise RuntimeError("hf_xet did not expose a package version")
+    except Exception as exc:
+        diag(f"HF_XET_IMPORT_OK=0 ERR={exc!r}")
+        raise SystemExit(1) from exc
+    return version
+
+
 def _io_smoke_main() -> None:
     """Verify frozen worker stdout, stderr, and run.log plumbing."""
     from coreenrich.lea_io import (
@@ -149,6 +166,8 @@ def _io_smoke_main() -> None:
         ensure_stdio_streams,
         transcript,
     )
+
+    hf_xet_version = _hf_xet_version()
 
     ensure_stdio_streams()
     os.environ.setdefault("MPLBACKEND", "Agg")
@@ -178,12 +197,14 @@ def _io_smoke_main() -> None:
             transcript("RUNTIME_IO_STDOUT_OK=1")
             diag("RUNTIME_IO_STDERR_OK=1")
             transcript("RUNTIME_MPL_PIL_OK=1")
+            transcript(f"HF_XET_IMPORT_OK=1 VERSION={hf_xet_version}")
             log_text = log_path.read_text(encoding="utf-8")
             required = (
                 "CoreEnrich run log",
                 "RUNTIME_IO_STDOUT_OK=1",
                 "RUNTIME_IO_STDERR_OK=1",
                 "RUNTIME_MPL_PIL_OK=1",
+                "HF_XET_IMPORT_OK=1",
             )
             missing = [marker for marker in required if marker not in log_text]
             if missing:
@@ -239,6 +260,10 @@ def main() -> None:
     if argv and argv[0] == "--lea-smoke-gui":
         _gui_smoke_main()
         return
+    if argv and argv[0] == "--lea-download-model":
+        from coreenrich.model_download_worker import main as download_main
+
+        raise SystemExit(download_main())
 
     from coreenrich.lea_gui import main as gui_main
 

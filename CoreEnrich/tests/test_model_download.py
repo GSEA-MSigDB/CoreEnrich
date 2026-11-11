@@ -1,4 +1,4 @@
-"""Download lifecycle: progress, resume, verification, and cancellation."""
+"""Download lifecycle: progress, partial files, verification, and cancellation."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from coreenrich.model_download import (
     DownloadFailed,
     ModelVerificationError,
     RateEstimator,
+    _HeadlessBar,
+    _displayed_bytes,
     acquire_download_lock,
     download_model,
     format_progress_detail,
@@ -28,6 +30,13 @@ from coreenrich.model_download import (
     reconcile_partial_blobs,
     verify_downloaded_file,
 )
+
+
+def test_http_progress_counts_a_chunk_once():
+    bar = _HeadlessBar(total=100, initial=0)
+    bar.update(10)
+    bar.update_transfer(10)
+    assert _displayed_bytes(bar) == 10
 
 
 @pytest.fixture()
@@ -78,17 +87,23 @@ def test_size_only_verification_is_not_described_as_cryptographic(tmp_path: Path
         )
 
 
-def test_incompatible_partial_is_removed_and_matching_partial_is_kept(tmp_path: Path):
+def test_partial_cleanup_keeps_another_files_incomplete_blob(tmp_path: Path):
     blobs = tmp_path / "blobs"
     blobs.mkdir()
-    stale = blobs / "old.incomplete"
-    stale.write_bytes(b"stale")
+    other = blobs / "old.incomplete"
+    other.write_bytes(b"other-file")
     current = blobs / "new.incomplete"
     current.write_bytes(b"keep")
-    assert reconcile_partial_blobs(tmp_path, "new") == "resume"
+    assert reconcile_partial_blobs(tmp_path, "new") == "partial"
     assert current.is_file()
-    assert not stale.exists()
-    assert reconcile_partial_blobs(tmp_path, None) == "resume"
+    assert other.is_file()
+    unique = blobs / "new.abcd1234.incomplete"
+    unique.write_bytes(b"temp")
+    assert reconcile_partial_blobs(tmp_path, "new") == "partial"
+    assert current.is_file()
+    assert other.is_file()
+    assert not unique.exists()
+    assert reconcile_partial_blobs(tmp_path, None) == "fresh"
     assert current.is_file()
 
 
@@ -153,7 +168,7 @@ def test_failed_transfer_keeps_partial_and_is_not_ready(cache_root: Path):
     assert partial.is_file()
     status = inspect_model_status(repo_id, filename, cache_dir=str(cache_root))
     assert status.state != READY
-    assert status.resumable is True
+    assert status.retryable is True
 
 
 def test_cancel_leaves_partial_download(cache_root: Path):
@@ -227,6 +242,44 @@ def test_second_download_reports_the_lock_holder(cache_root: Path):
     assert str(os.getpid()) in held
     with pytest.raises(DownloadBusy):
         acquire_download_lock(lock)
+
+
+def _age_lock(lock: Path, seconds: float) -> None:
+    stamp = time.time() - seconds
+    os.utime(lock, (stamp, stamp))
+
+
+def test_recent_empty_lock_stays_busy(cache_root: Path):
+    from coreenrich.model_download import _lock_path
+
+    lock = _lock_path(cache_root, "owner/model", "model.gguf")
+    lock.parent.mkdir(parents=True)
+    lock.write_text("", encoding="utf-8")
+    with pytest.raises(DownloadBusy):
+        acquire_download_lock(lock)
+    assert lock.read_text(encoding="utf-8") == ""
+
+
+def test_old_empty_lock_is_replaced(cache_root: Path):
+    from coreenrich.model_download import _lock_path
+
+    lock = _lock_path(cache_root, "owner/model", "model.gguf")
+    lock.parent.mkdir(parents=True)
+    lock.write_text("", encoding="utf-8")
+    _age_lock(lock, 30)
+    acquire_download_lock(lock)
+    assert str(os.getpid()) in lock.read_text(encoding="utf-8")
+
+
+def test_old_corrupt_lock_is_replaced(cache_root: Path):
+    from coreenrich.model_download import _lock_path
+
+    lock = _lock_path(cache_root, "owner/model", "model.gguf")
+    lock.parent.mkdir(parents=True)
+    lock.write_text("{", encoding="utf-8")
+    _age_lock(lock, 30)
+    acquire_download_lock(lock)
+    assert str(os.getpid()) in lock.read_text(encoding="utf-8")
 
 
 def test_catalog_revisions_are_immutable_commits():

@@ -11,7 +11,7 @@ clusters in a multi-step gene extraction, annotation, summarization, and reporti
 process. You can provide GMT file or a pasted gene list to a simplified 
 "annotation-only" workflow.
 
-Download the signed app for Windows or macOS from the GitHub releases page.
+Download the app for Windows or macOS from the GitHub releases page.
 See [INSTALL.md](INSTALL.md).
 
 ## Quick start

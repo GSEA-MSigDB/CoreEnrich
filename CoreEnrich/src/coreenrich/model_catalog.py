@@ -19,6 +19,41 @@ from urllib.parse import unquote, urlparse
 from coreenrich import lea_paths
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_PATH_MAP_SEP = "\n"
+
+
+class CatalogPinConflict(ValueError):
+    """Two catalog rows name different commits for one repository file."""
+
+
+def _model_file_key(repo_id: str, filename: str) -> str:
+    return f"{repo_id}{_PATH_MAP_SEP}{filename}"
+
+
+def _record_matches_filename(record: dict, filename: str | None) -> bool:
+    if not filename:
+        return True
+    wanted = str(filename).replace("\\", "/").lstrip("/").lower()
+    recorded = str(record.get("filename") or "").replace("\\", "/").lstrip("/").lower()
+    if recorded:
+        return recorded == wanted
+    normalized = str(record.get("path") or "").replace("\\", "/").rstrip("/").lower()
+    return bool(wanted) and (
+        normalized.endswith("/" + wanted) or normalized.endswith(wanted)
+    )
+
+
+def _records_for_repo(cache: dict, repo_id: str) -> list[tuple[str, dict]]:
+    """Legacy repo key plus every file key for that repository."""
+    found: list[tuple[str, dict]] = []
+    legacy = cache.get(repo_id)
+    if isinstance(legacy, dict):
+        found.append((repo_id, legacy))
+    prefix = f"{repo_id}{_PATH_MAP_SEP}"
+    for key, value in cache.items():
+        if isinstance(value, dict) and str(key).startswith(prefix):
+            found.append((str(key), value))
+    return found
 
 
 def parse_huggingface_model_reference(
@@ -293,7 +328,12 @@ def save_downloaded_model_path(
     size: int | None = None,
     mtime_ns: int | None = None,
 ) -> bool:
-    """Persist a repository-scoped model artifact identity record."""
+    """Persist artifact identity for one repository file.
+
+    A filename keys the record so a second file in the same repository does
+    not replace the first. Callers that omit a filename keep the legacy
+    repository-only record.
+    """
     try:
         if not repo_id or not path:
             return False
@@ -308,54 +348,100 @@ def save_downloaded_model_path(
         ):
             if value is not None and value != "":
                 record[key] = value
-        mp[str(repo_id)] = record
+        repo = str(repo_id)
+        if filename:
+            legacy = mp.get(repo)
+            if isinstance(legacy, dict):
+                if _record_matches_filename(legacy, filename):
+                    del mp[repo]
+                else:
+                    old_name = str(legacy.get("filename") or "")
+                    if not old_name:
+                        old_path = str(legacy.get("path") or "").replace("\\", "/")
+                        old_name = old_path.rsplit("/", 1)[-1]
+                    if old_name:
+                        mp[_model_file_key(repo, old_name)] = legacy
+                    del mp[repo]
+            mp[_model_file_key(repo, str(filename))] = record
+        else:
+            mp[repo] = record
         _save_model_path_map(mp)
         return True
     except Exception:
         return False
 
 
-def get_downloaded_model_record(repo_id: str) -> dict[str, Any] | None:
-    """Return a copy of a repository's persisted artifact identity record."""
+def get_downloaded_model_record(
+    repo_id: str, filename: str | None = None
+) -> dict[str, Any] | None:
+    """Return a copy of one file's artifact identity, or the sole repo record."""
     try:
         if not repo_id:
             return None
-        record = _load_model_path_map().get(str(repo_id))
-        return dict(record) if isinstance(record, dict) else None
+        mp = _load_model_path_map()
+        repo = str(repo_id)
+        if filename:
+            hit = mp.get(_model_file_key(repo, str(filename)))
+            if isinstance(hit, dict):
+                return dict(hit)
+            legacy = mp.get(repo)
+            if isinstance(legacy, dict) and _record_matches_filename(legacy, filename):
+                return dict(legacy)
+            return None
+        legacy = mp.get(repo)
+        if isinstance(legacy, dict):
+            return dict(legacy)
+        matches = [value for _key, value in _records_for_repo(mp, repo)]
+        if len(matches) == 1:
+            return dict(matches[0])
+        return None
     except Exception:
         return None
 
 
-def get_downloaded_model_path(repo_id: str) -> str | None:
-    """Return a previously-recorded downloaded model path for `repo_id`, or None."""
-    record = get_downloaded_model_record(repo_id)
+def get_downloaded_model_path(
+    repo_id: str, filename: str | None = None
+) -> str | None:
+    """Return a previously recorded path for one repository file, or None."""
+    record = get_downloaded_model_record(repo_id, filename)
     if record and record.get("path"):
         return str(record["path"])
     return None
 
 
-def remove_downloaded_model_path(repo_id: str) -> None:
-    """Drop a persisted repo_id -> path mapping."""
+def remove_downloaded_model_path(
+    repo_id: str, filename: str | None = None
+) -> None:
+    """Drop one file's record, or every record for the repository.
+
+    ``filename`` leaves other files in that repository in place. Omitting it
+    removes the legacy key and every file key for the repository.
+    """
     try:
         if not repo_id:
             return
         mp = _load_model_path_map(strict=True)
-        if str(repo_id) not in mp:
-            return
-        del mp[str(repo_id)]
+        repo = str(repo_id)
+        if filename:
+            mp.pop(_model_file_key(repo, str(filename)), None)
+            legacy = mp.get(repo)
+            if isinstance(legacy, dict) and _record_matches_filename(legacy, filename):
+                del mp[repo]
+        else:
+            for key, _value in _records_for_repo(mp, repo):
+                mp.pop(key, None)
         _save_model_path_map(mp)
     except Exception:
         return
 
 
+def _load_custom_model_document(*, strict: bool = False) -> dict:
+    """Raw ``custom_models.json``. Invalid rows are kept for the caller."""
+    return _read_json_object(_custom_models_path(), strict=strict)
+
+
 def load_custom_llamacpp_models(*, strict: bool = False) -> Dict[str, dict]:
-    path = _custom_models_path()
-    try:
-        payload = _read_json_object(path, strict=strict)
-    except (OSError, json.JSONDecodeError, ValueError):
-        if strict:
-            raise
-        return {}
+    payload = _load_custom_model_document(strict=strict)
     out: Dict[str, dict] = {}
     for key, cfg in payload.items():
         if not isinstance(cfg, dict):
@@ -420,9 +506,9 @@ def register_custom_llamacpp_model(
     if revision:
         raw_entry["revision"] = revision
     entry = _normalize_model_entry(raw_entry)
-    custom = load_custom_llamacpp_models(strict=True)
-    custom[canonical] = entry
-    _save_custom_llamacpp_models(custom)
+    document = _load_custom_model_document(strict=True)
+    document[canonical] = entry
+    _save_custom_llamacpp_models(document)
     reload_model_catalog()
     return canonical
 
@@ -432,11 +518,51 @@ def unregister_custom_llamacpp_model(canonical_name: str) -> None:
         key = _safe_model_key(canonical_name)
     except ValueError:
         return
-    custom = load_custom_llamacpp_models(strict=True)
-    if key in custom:
-        del custom[key]
-        _save_custom_llamacpp_models(custom)
+    document = _load_custom_model_document(strict=True)
+    if key in document:
+        del document[key]
+        _save_custom_llamacpp_models(document)
         reload_model_catalog()
+
+
+def pin_custom_model_revision(
+    repo_id: str,
+    revision: str,
+    filename: str | None = None,
+) -> bool:
+    """Store a resolved commit on custom models that do not already have one.
+
+    Built-in catalog pins are left unchanged. An entry that already names a
+    commit is left unchanged. Rows that cannot be normalized stay on disk
+    untouched.
+    """
+    sha = str(revision or "").strip().lower()
+    if not repo_id or not _COMMIT_RE.fullmatch(sha):
+        return False
+    wanted = str(filename or "").strip().lower()
+    document = _load_custom_model_document(strict=False)
+    changed = False
+    for cfg in document.values():
+        if not isinstance(cfg, dict):
+            continue
+        try:
+            entry = _normalize_model_entry(cfg)
+        except Exception:
+            continue
+        if str(entry.get("repo_id") or "") != repo_id:
+            continue
+        entry_filename = str(entry.get("filename") or "").strip().lower()
+        if wanted and entry_filename != wanted:
+            continue
+        if str(entry.get("revision") or "").strip():
+            continue
+        cfg["revision"] = sha
+        changed = True
+    if not changed:
+        return False
+    _save_custom_llamacpp_models(document)
+    reload_model_catalog()
+    return True
 
 
 def pinned_revision_for_repo(
@@ -446,6 +572,8 @@ def pinned_revision_for_repo(
 
     When ``filename`` is omitted, a pin is returned only when every matching
     catalog row agrees. Two files in one repository do not share a pin.
+    Disagreement for one file raises ``CatalogPinConflict`` instead of
+    following a moving branch.
     """
     if not repo_id:
         return None
@@ -461,6 +589,12 @@ def pinned_revision_for_repo(
         if _COMMIT_RE.fullmatch(revision):
             revisions.append(revision)
     unique = list(dict.fromkeys(revisions))
+    if len(unique) > 1:
+        file_note = f" file {wanted}" if wanted else ""
+        raise CatalogPinConflict(
+            f"Catalog entries for {repo_id}{file_note} name different commits "
+            f"({', '.join(unique)}). Keep one commit SHA for each file."
+        )
     if len(unique) == 1:
         return unique[0]
     return None

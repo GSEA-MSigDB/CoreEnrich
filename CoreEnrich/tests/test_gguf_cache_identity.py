@@ -374,6 +374,50 @@ def test_resolve_snapshot_file_returns_the_symlink(
     assert resolved.read_bytes() == content
 
 
+def test_remove_partial_download_drops_an_unreferenced_xet_blob(
+    isolated_cache: Path,
+) -> None:
+    from coreenrich.model_download import remove_partial_download, write_download_status
+
+    repo_id = "owner/model"
+    filename = "model.gguf"
+    revision = "d" * 40
+    content = b"xet-bytes"
+    digest = hashlib.sha256(content).hexdigest()
+    xet_hash = "f" * 64
+    repo = isolated_cache / "models--owner--model"
+    shared = isolated_cache / "blobs" / xet_hash[:2] / xet_hash
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(content)
+    refs = shared.with_name(shared.name + ".refs")
+    refs.write_bytes(b"manifest")
+    etag = repo / "blobs" / digest
+    etag.parent.mkdir(parents=True)
+    try:
+        etag.symlink_to(os.path.relpath(shared, etag.parent))
+    except OSError as exc:
+        pytest.skip(f"symlinks are not available: {exc}")
+    snapshot = repo / "snapshots" / revision / filename
+    _blob_symlink(snapshot, etag)
+    write_download_status(
+        isolated_cache,
+        {
+            "repo_id": repo_id,
+            "filename": filename,
+            "state": "interrupted",
+            "revision": revision,
+            "etag": digest,
+        },
+    )
+
+    assert remove_partial_download(repo_id, filename, cache_dir=str(isolated_cache))
+    assert not shared.exists()
+    assert not refs.exists()
+    assert not (isolated_cache / "blobs" / xet_hash[:2]).exists()
+    assert not snapshot.exists()
+    assert not etag.exists()
+
+
 def test_configure_huggingface_hub_env_disables_windows_symlink_warning(
     monkeypatch: pytest.MonkeyPatch,
 ):

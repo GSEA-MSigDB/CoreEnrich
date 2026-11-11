@@ -4,7 +4,9 @@ PyInstaller only follows import statements it can resolve without executing code
 This module AST-walks source trees for:
 
 * imports not at module top level (functions, methods, branches, try blocks)
-* ``importlib.import_module("pkg")`` / ``__import__("pkg")`` with string literals
+* ``importlib.import_module("pkg")`` and ``from importlib import import_module``
+  followed by ``import_module("pkg")``, including calls at module scope
+* ``__import__("pkg")`` with a string literal
 
 Use the results as ``Analysis(..., hiddenimports=...)`` and/or PyInstaller hook
 ``hiddenimports`` globals. Stdlib and build-only modules are filtered out.
@@ -69,6 +71,39 @@ def _module_from_string_arg(node: ast.AST) -> str | None:
     return None
 
 
+def _remember_importlib_aliases(
+    node: ast.AST,
+    modules: set[str],
+    functions: set[str],
+) -> None:
+    """Remember local names that call ``importlib.import_module``."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name == "importlib":
+                modules.add(alias.asname or alias.name)
+        return
+    if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+        for alias in node.names:
+            if alias.name == "import_module":
+                functions.add(alias.asname or alias.name)
+
+
+def _dynamic_import_target(
+    node: ast.Call,
+    modules: set[str],
+    functions: set[str],
+) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "import_module":
+        if isinstance(func.value, ast.Name) and func.value.id in modules and node.args:
+            return _module_from_string_arg(node.args[0])
+        return None
+    if isinstance(func, ast.Name) and node.args:
+        if func.id in functions or func.id == "__import__":
+            return _module_from_string_arg(node.args[0])
+    return None
+
+
 def _iter_python_files(paths: Iterable[Path]) -> list[Path]:
     out: list[Path] = []
     for path in paths:
@@ -95,17 +130,26 @@ def collect_deferred_imports(paths: Iterable[Path]) -> dict[str, set[str]]:
 
         found: set[str] = set()
 
+        importlib_modules = {"importlib"}
+        import_module_names: set[str] = set()
+
         class _Visitor(ast.NodeVisitor):
             def __init__(self) -> None:
                 self._depth = 0
 
             def _record(self, node: ast.Import | ast.ImportFrom) -> None:
+                _remember_importlib_aliases(
+                    node, importlib_modules, import_module_names
+                )
                 if self._depth > 0:
                     found.update(_module_from_import(node))
 
             def visit_Module(self, node: ast.Module) -> None:
                 for stmt in node.body:
                     if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                        _remember_importlib_aliases(
+                            stmt, importlib_modules, import_module_names
+                        )
                         continue
                     if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
                         continue
@@ -149,31 +193,9 @@ def collect_deferred_imports(paths: Iterable[Path]) -> dict[str, set[str]]:
                 self._visit_nested(node)
 
             def visit_Call(self, node: ast.Call) -> None:
-                if self._depth == 0:
-                    self.generic_visit(node)
-                    return
-
-                mod = None
-                if isinstance(node.func, ast.Attribute):
-                    if (
-                        node.func.attr == "import_module"
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "importlib"
-                        and node.args
-                    ):
-                        mod = _module_from_string_arg(node.args[0])
-                    elif (
-                        node.func.attr == "import_module"
-                        and isinstance(node.func.value, ast.Attribute)
-                        and isinstance(node.func.value.value, ast.Name)
-                        and node.func.value.value.id == "importlib"
-                        and node.func.value.attr == "import_module"
-                        and node.args
-                    ):
-                        mod = _module_from_string_arg(node.args[0])
-                elif isinstance(node.func, ast.Name) and node.func.id == "__import__" and node.args:
-                    mod = _module_from_string_arg(node.args[0])
-
+                mod = _dynamic_import_target(
+                    node, importlib_modules, import_module_names
+                )
                 if mod:
                     found.add(mod)
                 self.generic_visit(node)

@@ -5,8 +5,7 @@ import os
 import re
 import sys
 import tempfile
-import threading
-import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import coreenrich.lea_paths as lea_paths
@@ -22,7 +21,6 @@ from coreenrich.secret_store import (
 )
 from coreenrich.gguf_utils import (
     configure_huggingface_hub_env,
-    ensure_model_available,
     remove_cached_model_artifacts,
 )
 from coreenrich.gui_run import (
@@ -122,7 +120,6 @@ from coreenrich.gui_model_manager import ModelManagerMixin
 from coreenrich.gui_report import (
     _json_results_to_html_document,
     _result_plain_text_document,
-    _result_view_empty_html,
 )
 from coreenrich.gui_style import (
     apply_app_stylesheet,
@@ -131,19 +128,26 @@ from coreenrich.gui_style import (
 
 from coreenrich.version import __version__ as COREENRICH_VERSION
 
-# QTextBrowser-only results viewer (no QtWebEngine/Chromium, too much app bloat).
-_QWEB_RESULT_VIEW: type | None = None
-_ReportQWebPage = None
+_WORKER_START_TIMEOUT_MS = 5000
+
 
 def maybe_reexec_under_project_venv():
-    """Re-exec under LEA_VENV or ./.venv if the current interpreter is not that venv (same rules as run_gui.sh)."""
+    """Re-exec under LEA_VENV or a project .venv above this file."""
     if lea_paths.is_pyinstaller_bundle():
         return
     if os.environ.get("LEA_NO_VENV_REEXEC", "").strip().lower() in ("1", "true", "yes"):
         return
-    root = Path(__file__).resolve().parent
     env_dir = (os.environ.get("LEA_VENV") or "").strip()
-    base = Path(env_dir) if env_dir else (root / ".venv")
+    base = Path(env_dir) if env_dir else None
+    if base is None:
+        start = Path(__file__).resolve().parent
+        for parent in (start, *list(start.parents)[:6]):
+            candidate = parent / ".venv"
+            if (candidate / "pyvenv.cfg").is_file():
+                base = candidate
+                break
+    if base is None:
+        return
     if sys.platform == "win32":
         cand = base / "Scripts" / "python.exe"
         vpy = str(cand) if cand.is_file() else None
@@ -256,146 +260,14 @@ class GseaLoadThread(QThread):
             self.finished_err.emit(str(e), path)
 
 
-class HubDownloadProgress:
-    """tqdm-compatible bar for ``hf_hub_download`` HTTP chunks and Xet transfers.
-
-    Hugging Face Xet reports network bytes via ``update_transfer`` and disk
-    reconstruction via ``update``. Older adapters only implemented ``update``,
-    so the GUI bar stayed on "Fetching size…" during Xet downloads.
-    """
-
-    def __init__(self, *, on_progress, authoritative_size=None, state=None, **kwargs):
-        t = kwargs.get("total")
-        self._http_total: int | None = int(t) if t is not None else None
-        init = kwargs.get("initial", 0)
-        self._initial: int = int(init) if init is not None else 0
-        self._n: int = self._initial
-        self._transfer_n: int = 0
-        self._authoritative = (
-            int(authoritative_size)
-            if authoritative_size is not None and int(authoritative_size) > 0
-            else None
-        )
-        self._on_progress = on_progress
-        self._state = state if state is not None else {
-            "base": 0, "last_n": 0, "part": 0}
-        self._state["base"] += max(0, int(self._state["last_n"]))
-        self._state["last_n"] = 0
-        self._state["part"] += 1
-        self._part_no: int = int(self._state["part"])
-        self._last_emit = 0.0
-        self._last_emitted_n = 0
-        self._emit(force=True)
-
-    @property
-    def n(self) -> int:
-        return self._n
-
-    @n.setter
-    def n(self, value: int) -> None:
-        self._n = max(0, int(value))
-
-    @property
-    def total(self) -> int | None:
-        total = self._effective_total()
-        return total if total > 0 else self._http_total
-
-    @total.setter
-    def total(self, value: int | None) -> None:
-        if value is None:
-            return
-        self._http_total = max(self._http_total or 0, int(value))
-        self._emit()
-
-    def _display_n(self) -> int:
-        return max(self._n, self._transfer_n)
-
-    def _effective_total(self) -> int:
-        if self._authoritative and self._authoritative > 0:
-            return self._authoritative
-        ht = self._http_total or 0
-        if ht <= 0:
-            return 0
-        if self._initial > 0 and ht < self._initial:
-            return max(self._initial + ht, self._display_n())
-        displayed = self._display_n()
-        if displayed > ht:
-            return displayed
-        return ht
-
-    def _progress_delta(self, n: object, *, none_means: int) -> int:
-        if n is None:
-            return none_means
-        return int(n)
-
-    def _emit(self, *, force: bool = False) -> None:
-        now = time.monotonic()
-        displayed = self._display_n()
-        part_total = self._effective_total()
-        # Init paints 0/total. Keep the 50ms UI throttle, but never hide the
-        # first bytes, a retry rollback, or the final catch-up to 100%.
-        if not force and (now - self._last_emit) < 0.05:
-            first_bytes = self._last_emitted_n <= 0 and displayed > 0
-            went_backwards = displayed < self._last_emitted_n
-            reached_end = part_total > 0 and displayed >= part_total
-            if not first_bytes and not went_backwards and not reached_end:
-                return
-        self._last_emit = now
-        self._last_emitted_n = displayed
-        self._state["last_n"] = max(int(self._state["last_n"]), displayed)
-        overall_done = int(self._state["base"]) + displayed
-        overall_total = 0
-        if self._authoritative and self._authoritative > 0:
-            overall_total = int(self._authoritative)
-        elif part_total > 0:
-            overall_total = int(self._state["base"]) + part_total
-        phase = "Downloading" if self._transfer_n >= self._n else f"Part {self._part_no}"
-        self._on_progress(
-            overall_done,
-            overall_total,
-            displayed,
-            part_total,
-            phase,
-        )
-
-    def __enter__(self) -> "HubDownloadProgress":
-        self._emit(force=True)
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        self._emit(force=True)
-        return None
-
-    def update(self, n: int | float | None = 1) -> None:
-        self._n = max(0, self._n + self._progress_delta(n, none_means=1))
-        self._emit()
-
-    def update_transfer(self, n: int | float | None = 1) -> None:
-        self._transfer_n = max(
-            0, self._transfer_n + self._progress_delta(n, none_means=0)
-        )
-        self._emit()
-
-    def set_postfix_str(self, *_args: object, **_kwargs: object) -> None:
-        return None
-
-    def set_transfer_postfix_str(self, *_args: object, **_kwargs: object) -> None:
-        return None
-
-    def refresh(self) -> None:
-        self._emit(force=True)
-
-    def close(self) -> None:
-        self._emit(force=True)
-
-
-class ModelDownloadThread(QThread):
-    """Download one Hugging Face model file off the UI thread with progress reporting."""
+class ModelDownloadProcess(QObject):
+    """Download one model in a child process the UI can terminate."""
 
     finished_ok = Signal(str, str)
     finished_err = Signal(str, str)
     progress = Signal(object, object, object, object, str)
     log_line = Signal(str)
+    finished = Signal()
 
     def __init__(
         self,
@@ -411,83 +283,142 @@ class ModelDownloadThread(QThread):
         self._filename = filename
         self._token = token
         self._cache_dir = cache_dir
-        self._cancel = threading.Event()
+        self._reported = False
+        self._settled = False
+        self._cancel_requested = False
+        self._kill_after_ms = STOP_TERMINATE_WAIT_MS
+        self._stdout = ""
+        self._program: str | None = None
+        self._arguments: list[str] | None = None
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.SeparateChannels)
+        self._process.readyReadStandardOutput.connect(self._read_stdout)
+        self._process.readyReadStandardError.connect(self._read_stderr)
+        self._process.errorOccurred.connect(self._on_process_error)
+        self._process.finished.connect(self._on_finished)
+        self._kill_timer = QTimer(self)
+        self._kill_timer.setSingleShot(True)
+        self._kill_timer.timeout.connect(self._kill_if_running)
+
+    def isRunning(self) -> bool:
+        return self._process.state() != QProcess.NotRunning
+
+    def _command(self) -> tuple[str, list[str]]:
+        if self._program is not None and self._arguments is not None:
+            return self._program, list(self._arguments)
+        if lea_paths.is_pyinstaller_bundle():
+            return str(lea_paths.frozen_runtime_executable()), ["--lea-download-model"]
+        return sys.executable, ["-u", "-m", "coreenrich.model_download_worker"]
+
+    def start(self) -> None:
+        from coreenrich.option_specs import HF_TOKEN_ENV
+
+        job = json.dumps(
+            {
+                "repo_id": self._repo_id,
+                "filename": self._filename,
+                "cache_dir": self._cache_dir,
+            }
+        )
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("COREENRICH_DOWNLOAD_JOB", job)
+        if self._token:
+            env.insert(HF_TOKEN_ENV, self._token)
+        elif env.contains(HF_TOKEN_ENV):
+            env.remove(HF_TOKEN_ENV)
+        self._process.setProcessEnvironment(env)
+        program, arguments = self._command()
+        self._process.start(program, arguments)
 
     def cancel(self) -> None:
-        self._cancel.set()
-        self.requestInterruption()
+        if not self.isRunning():
+            return
+        self._cancel_requested = True
+        self._process.write(b"cancel\n")
+        self._process.terminate()
+        if not self._kill_timer.isActive():
+            self._kill_timer.start(self._kill_after_ms)
 
-    def run(self):
+    def _kill_if_running(self) -> None:
+        if self.isRunning():
+            self._process.kill()
+
+    def _read_stdout(self) -> None:
+        self._stdout += bytes(self._process.readAllStandardOutput()).decode(
+            "utf-8", errors="replace"
+        )
+        while "\n" in self._stdout:
+            line, self._stdout = self._stdout.split("\n", 1)
+            self._handle_line(line.strip())
+
+    def _read_stderr(self) -> None:
+        text = bytes(self._process.readAllStandardError()).decode(
+            "utf-8", errors="replace"
+        )
+        if text:
+            self.log_line.emit(text if text.endswith("\n") else text + "\n")
+
+    def _handle_line(self, line: str) -> None:
+        if not line:
+            return
         try:
-            configure_huggingface_hub_env()
-            from huggingface_hub import (
-                get_hf_file_metadata,
-                hf_hub_url,
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            self.log_line.emit(line + "\n")
+            return
+        event = str(payload.get("event") or "")
+        if event == "progress":
+            self.progress.emit(
+                payload.get("done"),
+                payload.get("total"),
+                payload.get("part_done"),
+                payload.get("part_total"),
+                str(payload.get("phase") or "Downloading"),
+            )
+            return
+        if event == "log":
+            text = str(payload.get("line") or "")
+            self.log_line.emit(text if text.endswith("\n") else text + "\n")
+            return
+        if event == "ok":
+            self._reported = True
+            self.finished_ok.emit(self._canonical, str(payload.get("path") or ""))
+            return
+        if event == "err":
+            self._reported = True
+            self.finished_err.emit(self._canonical, str(payload.get("message") or ""))
+
+    def _on_process_error(self, error) -> None:
+        # FailedToStart does not emit finished(). Crashes do, so leave those
+        # to _on_finished and avoid a second completion signal.
+        if error == QProcess.ProcessError.FailedToStart:
+            self._on_finished(-1, QProcess.ExitStatus.NormalExit)
+
+    def _on_finished(self, exit_code: int, _status) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self._read_stdout()
+        self._read_stderr()
+        self._kill_timer.stop()
+        if not self._reported:
+            from coreenrich.model_download import (
+                DownloadCancelled,
+                user_message_for_error,
             )
 
-            try:
-                from huggingface_hub.utils import disable_progress_bars
-
-                disable_progress_bars()
-            except Exception:
-                pass
-
-            from coreenrich.model_catalog import pinned_revision_for_repo
-            from coreenrich.model_download import resolve_immutable_revision
-
-            # Same commit the downloader will fetch. A size lookup against
-            # "main" can disagree with an unpinned custom model's resolved SHA.
-            resolved_revision = resolve_immutable_revision(
-                self._repo_id,
-                self._token,
-                pinned_revision_for_repo(self._repo_id, self._filename),
-            )
-
-            authoritative_size: int | None = None
-            try:
-                meta_url = hf_hub_url(
-                    repo_id=self._repo_id,
-                    filename=self._filename,
-                    revision=resolved_revision,
-                    repo_type="model",
+            if self._cancel_requested:
+                message = user_message_for_error(
+                    DownloadCancelled("Download cancelled.")
                 )
-                meta = get_hf_file_metadata(
-                    meta_url, token=self._token, timeout=60.0)
-                if meta.size is not None and int(meta.size) > 0:
-                    authoritative_size = int(meta.size)
-            except Exception:
-                pass
-
-            worker = self
-            progress_state: dict[str, int] = {
-                "base": 0, "last_n": 0, "part": 0}
-
-            class _HfQtProgress(HubDownloadProgress):
-                def __init__(self, **kwargs: object) -> None:
-                    super().__init__(
-                        on_progress=worker.progress.emit,
-                        authoritative_size=authoritative_size,
-                        state=progress_state,
-                        **kwargs,
-                    )
-
-            cache = Path(self._cache_dir).expanduser().resolve()
-            cache.mkdir(parents=True, exist_ok=True)
-            cache_dir = str(cache.expanduser().absolute())
-
-            local_path = ensure_model_available(
-                self._repo_id,
-                self._filename,
-                token=self._token,
-                cache_dir=cache_dir,
-                tqdm_class=_HfQtProgress,
-                on_event=lambda _event, line: worker.log_line.emit(line + "\n"),
-                cancel_event=self._cancel,
-                revision=resolved_revision,
-            )
-            self.finished_ok.emit(self._canonical, str(local_path))
-        except Exception as exc:
-            self.finished_err.emit(self._canonical, str(exc))
+            elif exit_code < 0:
+                message = "Failed to start the download process."
+            else:
+                message = f"Download process exited {exit_code}."
+            self._reported = True
+            self.finished_err.emit(self._canonical, message)
+        self.finished.emit()
 
 
 _GET_MODELS_LABEL = "Get Models"
@@ -579,18 +510,14 @@ def _set_result_widget_html(
     report_dir: Path | None = None,
 ) -> None:
     html_doc = neutralize_local_report_resources(html_doc, report_dir=report_dir)
-    if _QWEB_RESULT_VIEW and isinstance(widget, _QWEB_RESULT_VIEW):
-        widget.setHtml(html_doc, base_url or _RESULT_VIEW_ABOUT_BLANK)
-    elif isinstance(widget, QTextBrowser):
+    if isinstance(widget, QTextBrowser):
         if base_url is not None:
             widget.document().setBaseUrl(base_url)
         widget.setHtml(html_doc)
 
 
 def _set_result_widget_text(widget, text: str) -> None:
-    if _QWEB_RESULT_VIEW and isinstance(widget, _QWEB_RESULT_VIEW):
-        _set_result_widget_html(widget, _result_plain_text_document(text))
-    elif isinstance(widget, QTextBrowser):
+    if isinstance(widget, QTextBrowser):
         widget.setPlainText(text)
 
 
@@ -621,10 +548,7 @@ def _saved_html_report_path(path: Path) -> Path | None:
 def _load_path_into_result_view(result_widget, file_path: str) -> bool:
     """Load a result file into the Results tab (QTextBrowser). Returns True on success."""
     path = str(Path(file_path).expanduser().absolute())
-    is_web = bool(_QWEB_RESULT_VIEW and isinstance(
-        result_widget, _QWEB_RESULT_VIEW))
-    is_text = isinstance(result_widget, QTextBrowser)
-    if not (is_web or is_text):
+    if not isinstance(result_widget, QTextBrowser):
         return False
     try:
         saved_html = _saved_html_report_path(Path(path))
@@ -754,9 +678,7 @@ class ResultsViewer(QWidget):
         if current_steps == target_steps:
             return
         diff = target_steps - current_steps
-        if _QWEB_RESULT_VIEW and isinstance(widget, _QWEB_RESULT_VIEW):
-            widget.setZoomFactor(self._zoom_pct / 100.0)
-        elif isinstance(widget, QTextBrowser):
+        if isinstance(widget, QTextBrowser):
             if diff > 0:
                 widget.zoomIn(diff)
             else:
@@ -791,26 +713,13 @@ class ResultsViewer(QWidget):
         return isinstance(w, QTextBrowser) and not w.toPlainText().strip()
 
     def _reset_result_tab_to_placeholder(self, w) -> None:
-        if _QWEB_RESULT_VIEW and isinstance(w, _QWEB_RESULT_VIEW):
-            _set_result_widget_html(
-                w, _result_view_empty_html(self._EMPTY_TAB_PLACEHOLDER_TEXT)
-            )
-        elif isinstance(w, QTextBrowser):
+        if isinstance(w, QTextBrowser):
             w.clear()
             w.setPlaceholderText(self._EMPTY_TAB_PLACEHOLDER_TEXT)
         _set_result_widget_empty_state(w, True)
         w.setProperty(_RESULT_VIEW_PATH_PROP, "")
 
     def _make_result_browser(self):
-        if _QWEB_RESULT_VIEW and _ReportQWebPage:
-            wv = _QWEB_RESULT_VIEW(self)
-            wv.setPage(_ReportQWebPage(wv))
-            wv.setProperty(_RESULT_VIEW_ZOOM_PROP, 0)
-            _set_result_widget_html(
-                wv, _result_view_empty_html("No file loaded in this tab.")
-            )
-            _set_result_widget_empty_state(wv, True)
-            return wv
         br = QTextBrowser(self)
         br.setReadOnly(True)
         br.setOpenExternalLinks(False)
@@ -852,7 +761,7 @@ class ResultsViewer(QWidget):
     def _on_tab_close_requested(self, index: int):
         if self._tab_widget.count() == 1:
             w = self._tab_widget.widget(0)
-            if (_QWEB_RESULT_VIEW and isinstance(w, _QWEB_RESULT_VIEW)) or isinstance(w, QTextBrowser):
+            if isinstance(w, QTextBrowser):
                 self._reset_result_tab_to_placeholder(w)
                 self._tab_widget.setTabText(
                     0, self._resync_sole_empty_tab_title())
@@ -1872,6 +1781,141 @@ class _SecretLineEdit(QLineEdit):
             self.setMinimumWidth(floor)
 
 
+@dataclass(frozen=True)
+class _FinishedRunCopy:
+    """Dialog, toast, and footer text for one finished worker."""
+
+    success_log: str | None
+    success_footer: str
+    success_dialog: tuple[str, str] | None
+    success_toast: str
+    partial_log: str
+    partial_footer: str
+    partial_dialog: tuple[str, str]
+    partial_toast: str
+    missing_log: str
+    missing_footer: str
+    missing_dialog: tuple[str, str]
+    missing_toast: str
+    failure_log: str | None
+    failure_title: str
+    failure_intro: str | None
+    failure_fallback: str
+    failure_toast: str
+
+
+_ANALYSIS_RUN_COPY = _FinishedRunCopy(
+    success_log=None,
+    success_footer="Analysis completed.",
+    success_dialog=(
+        "Success",
+        "Analysis completed successfully.\nCheck the output directory for results.",
+    ),
+    success_toast="Analysis run completed successfully.",
+    partial_log=(
+        "\nAnalysis completed with one or more empty or truncated model responses. "
+        "The report is marked partial and must be reviewed before use.\n"
+    ),
+    partial_footer="Analysis completed with a partial report.",
+    partial_dialog=(
+        "Partial analysis",
+        "The run produced a partial report because one or more model responses "
+        "were empty or truncated. Review the warning in the report before use.",
+    ),
+    partial_toast="Analysis completed with a partial report.",
+    missing_log=(
+        "Analysis finished with exit code 0, but the expected report file was not found "
+        "in this run's output folder.\n"
+    ),
+    missing_footer="The worker exited normally but no report was found for this run.",
+    missing_dialog=(
+        "Incomplete run",
+        "The worker exited normally but no report was found for this run.",
+    ),
+    missing_toast="Analysis finished without a report.",
+    failure_log=None,
+    failure_title="Error",
+    failure_intro="Analysis failed (exit_code={exit_code}).",
+    failure_fallback="See Live run output and Backend log for diagnostics.",
+    failure_toast="Analysis run finished with errors (exit_code={exit_code}).",
+)
+
+_SELF_ASSESS_RUN_COPY = _FinishedRunCopy(
+    success_log=None,
+    success_footer="Self-assessment completed.",
+    success_dialog=(
+        "Success",
+        "Self-assessment completed successfully.\n"
+        "A new report was written; the original was left unchanged.",
+    ),
+    success_toast="Self-assessment completed successfully.",
+    partial_log=(
+        "\nSelf-assessment completed with one or more empty or truncated "
+        "model responses. The report is marked partial.\n"
+    ),
+    partial_footer="Self-assessment completed with a partial report.",
+    partial_dialog=(
+        "Partial self-assessment",
+        "The run produced a partial report because one or more model "
+        "responses were empty or truncated.",
+    ),
+    partial_toast="Self-assessment completed with a partial report.",
+    missing_log=(
+        "Self-assessment finished with exit code 0, but the expected "
+        "report file was not found in this run's output folder.\n"
+    ),
+    missing_footer="The worker exited normally but no self-assessment report was found.",
+    missing_dialog=(
+        "Incomplete run",
+        "The worker exited normally but no self-assessment report was found.",
+    ),
+    missing_toast="Self-assessment finished without a report.",
+    failure_log=None,
+    failure_title="Error",
+    failure_intro="Self-assessment failed (exit_code={exit_code}).",
+    failure_fallback="See Live run output and Backend log for diagnostics.",
+    failure_toast="Self-assessment finished with errors (exit_code={exit_code}).",
+)
+
+_ANNOTATE_RUN_COPY = _FinishedRunCopy(
+    success_log="\nAnnotate run completed successfully.\n",
+    success_footer="Annotate run completed.",
+    success_dialog=None,
+    success_toast="Annotate run completed successfully.",
+    partial_log=(
+        "\nAnnotate completed with one or more empty or truncated model responses. "
+        "The generated report is marked partial.\n"
+    ),
+    partial_footer="Annotate completed with a partial report.",
+    partial_dialog=(
+        "Partial annotation",
+        "Annotate produced a partial report because one or more model responses "
+        "were empty or truncated. Review the report before use.",
+    ),
+    partial_toast="Annotate completed with a partial report.",
+    missing_log="\nAnnotate worker exited 0 but no report was found for this run.\n",
+    missing_footer="The worker exited normally but no report was found for this run.",
+    missing_dialog=(
+        "Incomplete run",
+        "The worker exited normally but no report was found for this run.",
+    ),
+    missing_toast="Annotate finished without a report.",
+    failure_log="\nAnnotate run failed (exit_code={exit_code}, status={status}).\n",
+    failure_title="Annotation failed",
+    failure_intro=None,
+    failure_fallback="See Live run output and Backend log",
+    failure_toast="Annotate run finished with errors (exit_code={exit_code}).",
+)
+
+
+def _failure_detail(error, fallback: str) -> str:
+    if isinstance(error, dict):
+        message = error.get("message")
+        if message:
+            return str(message)
+    return fallback
+
+
 class MainWindow(ModelManagerMixin, QMainWindow):
     _SCREEN_MARGIN = 48
     _DEFAULT_WINDOW = QSize(1024, 820)
@@ -2430,6 +2474,15 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self.self_assess_process.finished.connect(self._on_self_assess_finished)
         self.self_assess_process.errorOccurred.connect(
             self._on_self_assess_process_error)
+        self.analysis_process.started.connect(self._note_worker_started)
+        self.annotate_process.started.connect(self._note_worker_started)
+        self.self_assess_process.started.connect(self._note_worker_started)
+        self._worker_start_timer = QTimer(self)
+        self._worker_start_timer.setSingleShot(True)
+        self._worker_start_timer.timeout.connect(self._report_worker_start_failure)
+        self._worker_start_attempt = None
+        self._worker_start_reported_failure = False
+        self._worker_start_timeout_ms = _WORKER_START_TIMEOUT_MS
 
         self.annotate_temp_gmt_path = None
         self._active_run_log_path: Path | None = None
@@ -2879,6 +2932,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         settings.setValue(
             "view/backendLogExpanded", self._dock_backend_log.isVisible()
         )
+        self._persist_remembered_credentials()
 
     def _toggle_dock_float(self, dock: QDockWidget) -> None:
         """Toggle a dock between floating and last docked position (any side or tab)."""
@@ -3157,6 +3211,15 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         core.hf_token.textChanged.connect(_mirror_hf)
         ann.annotate_hf_token.textChanged.connect(_mirror_hf)
         res.assess_hf_token.textChanged.connect(_mirror_hf)
+        for field in (
+            core.key,
+            ann.annotate_key,
+            res.assess_key,
+            core.hf_token,
+            ann.annotate_hf_token,
+            res.assess_hf_token,
+        ):
+            field.editingFinished.connect(self._persist_remembered_credentials)
 
     @staticmethod
     def _mirror_line_edit(target: QLineEdit, text: str) -> None:
@@ -3167,6 +3230,10 @@ class MainWindow(ModelManagerMixin, QMainWindow):
 
     def _sync_token_fields_from_main(self):
         self._sync_credentials_from("core")
+
+    def _persist_remembered_credentials(self) -> None:
+        if self.coreenrich_tab.remember_tokens.isChecked():
+            self.save_token_cache()
 
     def save_token_cache(self):
         try:
@@ -3344,6 +3411,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
                 "canonical": canonical,
                 "repo_id": meta.get("repo_id", ""),
                 "filename": meta.get("filename", ""),
+                "revision": str(meta.get("revision") or "").strip(),
                 "state": state,
                 "status": status,
             })
@@ -3360,10 +3428,11 @@ class MainWindow(ModelManagerMixin, QMainWindow):
                 detail = " · " + status.detail
             if status is not None and status.error_kind == "stall":
                 detail += " · stalled"
+            pin = f"\n{row['revision']}" if row["revision"] else ""
             label = (
                 f"{row['canonical']}\n"
                 f"{state_label}{detail} · {row['repo_id']}\n"
-                f"{row['filename']}"
+                f"{row['filename']}{pin}"
             )
 
             item = QListWidgetItem(label)
@@ -3524,13 +3593,12 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self.self_assess_process.setProcessEnvironment(env)
 
         self._refresh_run_controls()
-        self.self_assess_process.start()
-        if not self.self_assess_process.waitForStarted(5000):
-            self._append_app_log("Failed to start the self-assessment process.\n")
-            self._finish_active_run("self_assess")
-            QMessageBox.critical(
-                self, "Error", "Failed to start the self-assessment process."
-            )
+        self._begin_worker_process(
+            self.self_assess_process,
+            kind="self_assess",
+            failure_log="Failed to start the self-assessment process.\n",
+            failure_message="Failed to start the self-assessment process.",
+        )
 
     def _on_self_assess_stdout(self):
         data = bytes(self.self_assess_process.readAllStandardOutput()).decode(
@@ -3556,7 +3624,66 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self._append_analysis_output(out)
         self._append_worker_stderr("self_assess", err, final=True)
 
+    def _present_run_outcome(
+        self,
+        outcome: str,
+        *,
+        exit_code: int,
+        spec: _FinishedRunCopy,
+        status_label: str = "",
+        on_reports=None,
+        after_failure=None,
+    ) -> None:
+        """Show the shared completion dialog, toast, and progress footer."""
+        if outcome == "success":
+            if spec.success_log:
+                self._append_app_log(spec.success_log)
+            if on_reports is not None:
+                on_reports()
+            self._show_run_terminal_state("completed", spec.success_footer)
+            if spec.success_dialog is not None:
+                title, body = spec.success_dialog
+                QMessageBox.information(self, title, body)
+            self._show_os_toast("CoreEnrich", spec.success_toast)
+            return
+        if outcome == "partial":
+            self._show_run_terminal_state("completed", spec.partial_footer)
+            self._append_app_log(spec.partial_log)
+            if on_reports is not None:
+                on_reports()
+            title, body = spec.partial_dialog
+            QMessageBox.warning(self, title, body)
+            self._show_os_toast("CoreEnrich", spec.partial_toast)
+            return
+        if outcome == "missing_report":
+            self._append_app_log(spec.missing_log)
+            self._show_run_terminal_state("failed", spec.missing_footer)
+            title, body = spec.missing_dialog
+            QMessageBox.warning(self, title, body)
+            self._show_os_toast("CoreEnrich", spec.missing_toast)
+            return
+        if spec.failure_log:
+            self._append_app_log(
+                spec.failure_log.format(exit_code=exit_code, status=status_label)
+            )
+        detail = _failure_detail(self._last_workflow_error, spec.failure_fallback)
+        self._show_run_terminal_state("failed", detail)
+        if spec.failure_intro:
+            body = f"{spec.failure_intro.format(exit_code=exit_code)}\n\n{detail}"
+        else:
+            body = detail
+        QMessageBox.critical(self, spec.failure_title, body)
+        self._show_os_toast(
+            "CoreEnrich", spec.failure_toast.format(exit_code=exit_code)
+        )
+        if after_failure is not None:
+            after_failure()
+
     def _on_self_assess_finished(self, exit_code, exit_status):
+        if self._consume_reported_start_failure():
+            self._drain_self_assess_process_buffers()
+            self._finish_active_run("self_assess")
+            return
         self._drain_self_assess_process_buffers()
         finished_run = self._finish_active_run("self_assess")
         if self._close_coordinator.state in {"cancelling", "ready"}:
@@ -3583,58 +3710,11 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self._append_app_log(
                 f"Loaded self-assessment report into Results: {report}\n"
             )
-        if outcome == "success":
-            QMessageBox.information(
-                self,
-                "Success",
-                "Self-assessment completed successfully.\n"
-                "A new report was written; the original was left unchanged.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Self-assessment completed successfully."
-            )
-        elif outcome == "partial":
-            self._append_app_log(
-                "\nSelf-assessment completed with one or more empty or truncated "
-                "model responses. The report is marked partial.\n"
-            )
-            QMessageBox.warning(
-                self,
-                "Partial self-assessment",
-                "The run produced a partial report because one or more model "
-                "responses were empty or truncated.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Self-assessment completed with a partial report."
-            )
-        elif outcome == "missing_report":
-            self._append_app_log(
-                "Self-assessment finished with exit code 0, but the expected "
-                "report file was not found in this run's output folder.\n"
-            )
-            QMessageBox.warning(
-                self,
-                "Incomplete run",
-                "The worker exited normally but no self-assessment report was found.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Self-assessment finished without a report."
-            )
-        else:
-            detail = (
-                self._last_workflow_error.get("message")
-                if self._last_workflow_error
-                else "See Live run output and Backend log for diagnostics."
-            )
-            QMessageBox.critical(
-                self,
-                "Error",
-                f"Self-assessment failed (exit_code={exit_code}).\n\n{detail}",
-            )
-            self._show_os_toast(
-                "CoreEnrich",
-                f"Self-assessment finished with errors (exit_code={exit_code}).",
-            )
+        self._present_run_outcome(
+            outcome,
+            exit_code=exit_code,
+            spec=_SELF_ASSESS_RUN_COPY,
+        )
 
     def _on_self_assess_process_error(self, process_error):
         self._handle_worker_process_error(
@@ -4023,6 +4103,65 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         if not self._stop_escalate_timer.isActive():
             self._stop_escalate_timer.start(STOP_TERMINATE_WAIT_MS)
 
+    def _begin_worker_process(
+        self,
+        process: QProcess,
+        *,
+        kind: str,
+        failure_log: str,
+        failure_message: str,
+        cleanup=None,
+    ) -> None:
+        """Start a worker and report a failed launch from a timer.
+
+        ``waitForStarted`` would freeze the GUI for the whole timeout. The
+        timer leaves the event loop free and raises the same dialog if the
+        process has not started.
+        """
+        self._worker_start_attempt = {
+            "process": process,
+            "kind": kind,
+            "failure_log": failure_log,
+            "failure_message": failure_message,
+            "cleanup": cleanup,
+            "started": False,
+        }
+        process.start()
+        self._worker_start_timer.start(self._worker_start_timeout_ms)
+
+    def _note_worker_started(self) -> None:
+        attempt = self._worker_start_attempt
+        if attempt is None or self.sender() is not attempt["process"]:
+            return
+        attempt["started"] = True
+        self._worker_start_timer.stop()
+
+    def _report_worker_start_failure(self) -> None:
+        attempt = self._worker_start_attempt
+        if attempt is None or attempt["started"]:
+            return
+        process = attempt["process"]
+        if process.state() == QProcess.Running:
+            return
+        self._worker_start_attempt = None
+        self._worker_start_reported_failure = True
+        if process.state() != QProcess.NotRunning:
+            process.kill()
+        self._append_app_log(attempt["failure_log"])
+        self._finish_active_run(attempt["kind"])
+        cleanup = attempt["cleanup"]
+        if cleanup is not None:
+            cleanup()
+        if self._close_coordinator.state in {"cancelling", "ready"}:
+            return
+        QMessageBox.critical(self, "Error", attempt["failure_message"])
+
+    def _consume_reported_start_failure(self) -> bool:
+        if not self._worker_start_reported_failure:
+            return False
+        self._worker_start_reported_failure = False
+        return True
+
     def _handle_worker_process_error(
         self, kind: str, process_error, proc: QProcess, drain, cleanup=None
     ) -> None:
@@ -4118,6 +4257,10 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         return finished
 
     def _on_analysis_finished(self, exit_code, exit_status):
+        if self._consume_reported_start_failure():
+            self._drain_analysis_process_buffers()
+            self._finish_active_run("coreenrich")
+            return
         self._drain_analysis_process_buffers()
         finished_run = self._finish_active_run("coreenrich")
         if self._close_coordinator.state in {"cancelling", "ready"}:
@@ -4144,57 +4287,11 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self.tabs.setCurrentWidget(self.results_tab)
             self._append_app_log(
                 f"Loaded report into Results: {report}\n")
-        if outcome == "success":
-            self._show_run_terminal_state("completed", "Analysis completed.")
-            QMessageBox.information(
-                self,
-                "Success",
-                "Analysis completed successfully.\nCheck the output directory for results.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Analysis run completed successfully.")
-        elif outcome == "partial":
-            self._show_run_terminal_state("completed", "Analysis completed with a partial report.")
-            self._append_app_log(
-                "\nAnalysis completed with one or more empty or truncated model responses. "
-                "The report is marked partial and must be reviewed before use.\n"
-            )
-            QMessageBox.warning(
-                self,
-                "Partial analysis",
-                "The run produced a partial report because one or more model responses "
-                "were empty or truncated. Review the warning in the report before use.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Analysis completed with a partial report.")
-        elif outcome == "missing_report":
-            self._append_app_log(
-                "Analysis finished with exit code 0, but the expected report file was not found "
-                "in this run's output folder.\n"
-            )
-            QMessageBox.warning(
-                self,
-                "Incomplete run",
-                "The worker exited normally but no report was found for this run.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Analysis finished without a report.")
-        else:
-            detail = (
-                self._last_workflow_error.get("message")
-                if self._last_workflow_error
-                else "See Live run output and Backend log for diagnostics."
-            )
-            self._show_run_terminal_state("failed", detail)
-            QMessageBox.critical(
-                self,
-                "Error",
-                f"Analysis failed (exit_code={exit_code}).\n\n{detail}",
-            )
-            self._show_os_toast(
-                "CoreEnrich",
-                f"Analysis run finished with errors (exit_code={exit_code}).",
-            )
+        self._present_run_outcome(
+            outcome,
+            exit_code=exit_code,
+            spec=_ANALYSIS_RUN_COPY,
+        )
 
     def _on_analysis_process_error(self, process_error):
         self._handle_worker_process_error(
@@ -4290,13 +4387,12 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self.analysis_process.setProcessEnvironment(env)
 
         self._refresh_run_controls()
-        self.analysis_process.start()
-        if not self.analysis_process.waitForStarted(5000):
-            self._append_app_log("Failed to start the analysis process.\n")
-            self._finish_active_run("coreenrich")
-            QMessageBox.critical(
-                self, "Error", "Failed to start the analysis process."
-            )
+        self._begin_worker_process(
+            self.analysis_process,
+            kind="coreenrich",
+            failure_log="Failed to start the analysis process.\n",
+            failure_message="Failed to start the analysis process.",
+        )
 
     def _create_temp_gmt_from_input(self):
         set_name = self.annotate_tab.annotate_set_name.text().strip() or "input_genes"
@@ -4449,14 +4545,13 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self.annotate_process.setProcessEnvironment(process_env)
 
         self._refresh_run_controls()
-        self.annotate_process.start()
-        if not self.annotate_process.waitForStarted(5000):
-            self._append_app_log("Failed to start the annotate process.\n")
-            self._finish_active_run("annotate")
-            self._cleanup_annotate_temp_file()
-            QMessageBox.critical(
-                self, "Error", "Failed to start the annotate process."
-            )
+        self._begin_worker_process(
+            self.annotate_process,
+            kind="annotate",
+            failure_log="Failed to start the annotate process.\n",
+            failure_message="Failed to start the annotate process.",
+            cleanup=self._cleanup_annotate_temp_file,
+        )
 
     def _on_annotate_stdout(self):
         data = bytes(self.annotate_process.readAllStandardOutput()).decode(
@@ -4484,6 +4579,11 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self._request_stop_active_run()
 
     def on_annotate_finished(self, exit_code, exit_status):
+        if self._consume_reported_start_failure():
+            self._drain_annotate_process_buffers()
+            self._finish_active_run("annotate")
+            self._cleanup_annotate_temp_file()
+            return
         self._drain_annotate_process_buffers()
         finished_run = self._finish_active_run("annotate")
         closing = self._close_coordinator.state in {"cancelling", "ready"}
@@ -4504,53 +4604,17 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             crashed=exit_status != QProcess.NormalExit,
             report_path=reports,
         )
-        if outcome == "success":
-            self._append_app_log("\nAnnotate run completed successfully.\n")
-            self._load_annotate_report_into_results_viewer(finished_run)
-            self._show_os_toast(
-                "CoreEnrich", "Annotate run completed successfully.")
-        elif outcome == "partial":
-            self._append_app_log(
-                "\nAnnotate completed with one or more empty or truncated model responses. "
-                "The generated report is marked partial.\n"
-            )
-            if reports:
+        def _load_reports() -> None:
+            if outcome == "success" or reports:
                 self._load_annotate_report_into_results_viewer(finished_run)
-            QMessageBox.warning(
-                self,
-                "Partial annotation",
-                "Annotate produced a partial report because one or more model responses "
-                "were empty or truncated. Review the report before use.",
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Annotate completed with a partial report.")
-        elif outcome == "missing_report":
-            self._append_app_log(
-                "\nAnnotate worker exited 0 but no report was found for this run.\n"
-            )
-            self._show_os_toast(
-                "CoreEnrich", "Annotate finished without a report.")
-        else:
-            self._append_app_log(
-                f"\nAnnotate run failed (exit_code={exit_code}, status={status_label}).\n"
-            )
-            self._show_os_toast(
-                "CoreEnrich",
-                f"Annotate run finished with errors (exit_code={exit_code}).",
-            )
-            if self._last_workflow_error:
-                QMessageBox.critical(
-                    self,
-                    "Annotation failed",
-                    self._last_workflow_error.get("message")
-                    or f"Annotation failed with exit code {exit_code}.",
-                )
+
+        def _log_native_failure() -> None:
             if exit_code in (11, 139):
                 self._append_app_log(
                     "Detected process crash (signal 11/segfault). This is usually from a native backend "
                     "(often llama-cpp). Try a non-llama model (e.g., gpt-5.5), or check llama-cpp setup.\n"
                 )
-            elif exit_code in (6, 134):
+            elif exit_code == 134:
                 self._append_app_log(
                     "Detected process abort (signal 6/SIGABRT). This is also usually from a native backend "
                     "(often llama-cpp / runtime mismatch). Try a non-llama model (e.g., gpt-5.5) to confirm, "
@@ -4562,6 +4626,15 @@ class MainWindow(ModelManagerMixin, QMainWindow):
                     "a backend/runtime mismatch. Try a hosted model first, then re-check local backend setup.\n"
                     "Check run.log in the run output folder for captured diagnostics.\n"
                 )
+
+        self._present_run_outcome(
+            outcome,
+            exit_code=exit_code,
+            spec=_ANNOTATE_RUN_COPY,
+            status_label=status_label,
+            on_reports=_load_reports if outcome in {"success", "partial"} else None,
+            after_failure=_log_native_failure,
+        )
         self._cleanup_annotate_temp_file()
 
     def on_annotate_process_error(self, process_error):

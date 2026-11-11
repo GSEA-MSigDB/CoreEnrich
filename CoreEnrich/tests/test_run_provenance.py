@@ -65,7 +65,7 @@ def test_model_identity_rehashes_local_artifact(
     monkeypatch.setattr(
         runtime,
         "get_downloaded_model_record",
-        lambda _repo: {
+        lambda _repo, _filename=None: {
             "revision": "revision-1",
             "filename": model.name,
             "sha256": hashlib.sha256(b"trusted").hexdigest(),
@@ -81,6 +81,41 @@ def test_model_identity_rehashes_local_artifact(
             model_path=str(model),
             client=argparse.Namespace(_current_fit={}),
         )
+
+
+def test_model_identity_skips_rehash_when_size_and_mtime_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model = tmp_path / "model.gguf"
+    payload = b"trusted-weights"
+    model.write_bytes(payload)
+    stat_result = model.stat()
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        runtime,
+        "get_downloaded_model_record",
+        lambda _repo, _filename=None: {
+            "revision": "revision-1",
+            "filename": model.name,
+            "sha256": digest,
+            "size": stat_result.st_size,
+            "mtime_ns": stat_result.st_mtime_ns,
+        },
+    )
+
+    def _unexpected_hash(_path):
+        raise AssertionError("unchanged size and mtime should not be rehashed")
+
+    monkeypatch.setattr(runtime, "file_sha256", _unexpected_hash)
+    identity = runtime._build_model_identity(
+        argparse.Namespace(model="phi4", seed=1, temp=0.1),
+        is_llamacpp=True,
+        exact_model="phi4",
+        repo_id="owner/model",
+        model_path=str(model),
+        client=argparse.Namespace(_current_fit={}),
+    )
+    assert identity["sha256"] == digest
 
 
 def test_saved_report_renders_provenance(tmp_path: Path):

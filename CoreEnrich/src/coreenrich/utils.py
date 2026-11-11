@@ -1235,6 +1235,15 @@ def kmeans_clustering_with_elbow(data, cluster_max=10, seed=42):
         )
     max_k = max(1, min(int(cluster_max), n_samples, CLUSTER_MAX_HARD))
     X = data.to_numpy() if hasattr(data, "to_numpy") else np.asarray(data)
+    X = np.asarray(X, dtype=float)
+    if X.size:
+        from sklearn.preprocessing import StandardScaler
+
+        # Membership bits and raw ranks (or expression values) share one
+        # Euclidean space. Scale each column so a large rank cannot swamp
+        # a 0/1 membership feature. Constant columns become zeros.
+        X = StandardScaler().fit_transform(X)
+        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
     from coreenrich.run_progress import open_phase, progress_tick
 

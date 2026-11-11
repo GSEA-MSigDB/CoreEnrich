@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import re
 from html.parser import HTMLParser
 from pathlib import Path
@@ -49,8 +50,25 @@ _SAFE_CLASS_RE = re.compile(r"^(?:codehilite|language-[A-Za-z0-9_+.-]+)$")
 _CONTROL_RE = re.compile(r"[\x00-\x20\x7f]")
 
 
+def _public_http_host(netloc: str) -> bool:
+    """Reject loopback, link-local, and private addresses in report links."""
+    host = str(netloc or "").rsplit("@", 1)[-1].strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        host = host[1:end] if end > 1 else ""
+    else:
+        host = host.split(":", 1)[0]
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return bool(address.is_global)
+
+
 def is_safe_external_url(value: str) -> bool:
-    """Allow only explicit HTTP(S) links; reject local and executable schemes."""
+    """Allow only public HTTP(S) links; reject local and executable schemes."""
     candidate = str(value or "").strip()
     if not candidate or _CONTROL_RE.search(candidate):
         return False
@@ -58,7 +76,9 @@ def is_safe_external_url(value: str) -> bool:
         parsed = urlsplit(candidate)
     except ValueError:
         return False
-    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False
+    return _public_http_host(parsed.netloc)
 
 
 def _safe_fragment_href(value: str) -> str | None:

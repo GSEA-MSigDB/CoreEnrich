@@ -64,8 +64,9 @@ jobs:
               $pfx,
               [Convert]::FromBase64String($env:PFX_BASE64)
             )
-            $env:WINDOWS_CERTIFICATE_PFX = $pfx
-            $env:WINDOWS_CERTIFICATE_PASSWORD = $env:PFX_PASSWORD
+            $secure = ConvertTo-SecureString -String $env:PFX_PASSWORD -AsPlainText -Force
+            $imported = Import-PfxCertificate -FilePath $pfx -CertStoreLocation "Cert:\CurrentUser\My" -Password $secure
+            $env:WINDOWS_CERTIFICATE_THUMBPRINT = $imported.Thumbprint
             ./build_scripts/sign_release_windows.ps1 -ArtifactRoot "dist/CoreEnrich"
             python build_scripts/release_integrity.py smoke-frozen `
               --exe "dist/CoreEnrich/CoreEnrich.exe"
@@ -89,8 +90,11 @@ jobs:
           }
           finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfx
-            Remove-Item Env:WINDOWS_CERTIFICATE_PFX -ErrorAction SilentlyContinue
-            Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_THUMBPRINT)) {
+              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($env:WINDOWS_CERTIFICATE_THUMBPRINT)" -ErrorAction SilentlyContinue
+            }
+            Remove-Item Env:WINDOWS_CERTIFICATE_THUMBPRINT -ErrorAction SilentlyContinue
+            Remove-Item Env:PFX_PASSWORD -ErrorAction SilentlyContinue
           }
       # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
@@ -161,6 +165,17 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
+          test -n "${APPLE_ID}" &&
+            test -n "${APPLE_TEAM_ID}" &&
+            test -n "${APPLE_APP_SPECIFIC_PASSWORD}" || {
+              echo "Apple notarization secrets are missing; refusing to publish." >&2
+              exit 1
+            }
+          xcrun notarytool store-credentials "coreenrich-notary" \
+            --apple-id "${APPLE_ID}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --password "@env:APPLE_APP_SPECIFIC_PASSWORD"
+          export COREENRICH_NOTARY_KEYCHAIN_PROFILE="coreenrich-notary"
           bash build_scripts/sign_release_macos.sh "dist/CoreEnrich.app"
           python3 build_scripts/release_integrity.py verify-universal2 \
             --root "dist/CoreEnrich.app"

@@ -144,7 +144,10 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
         return subprocess.CompletedProcess(
             [],
             0,
-            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\nRUNTIME_MPL_PIL_OK=1\n",
+            stdout=(
+                "RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\n"
+                "RUNTIME_MPL_PIL_OK=1\nHF_XET_IMPORT_OK=1\n"
+            ),
             stderr="RUNTIME_IO_STDERR_OK=1\n",
         )
 
@@ -214,6 +217,50 @@ def test_frozen_smoke_requires_matplotlib_pil_marker(monkeypatch):
     monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
     with pytest.raises(RuntimeError, match="matplotlib/PIL"):
         release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+
+
+def test_frozen_smoke_requires_hf_xet_marker(monkeypatch):
+    def fake_run(_exe, argument):
+        if argument == "--lea-smoke-llama":
+            return subprocess.CompletedProcess(
+                [],
+                0,
+                stdout=(
+                    "LLAMA_CPP_IMPORT_OK=1 GPU_BACKEND=1 "
+                    "GPU_OFFLOAD=0 PORTABLE_CPU=1\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            [],
+            0,
+            stdout=(
+                "RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\n"
+                "RUNTIME_MPL_PIL_OK=1\n"
+            ),
+            stderr="RUNTIME_IO_STDERR_OK=1\n",
+        )
+
+    monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
+    with pytest.raises(RuntimeError, match="hf_xet"):
+        release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
+
+
+def test_hf_xet_metadata_copy_failure_is_fatal(monkeypatch):
+    monkeypatch.setattr(build_utils, "collect_data_files", lambda *_a, **_k: [])
+    monkeypatch.setattr(build_utils, "collect_dynamic_libs", lambda *_a, **_k: [])
+    monkeypatch.setattr(build_utils, "collect_submodules", lambda *_a, **_k: [])
+
+    def _boom(_pkg):
+        raise RuntimeError("metadata missing")
+
+    monkeypatch.setattr(build_utils, "copy_metadata", _boom)
+    with pytest.raises(RuntimeError, match="hf_xet"):
+        build_utils._collect_package_runtime("hf_xet", collect_submods=False)
+    datas, _binaries, _hidden = build_utils._collect_package_runtime(
+        "openai", collect_submods=False
+    )
+    assert datas == []
 
 
 def test_pyinstaller_spec_keeps_pillow_for_matplotlib():
@@ -338,7 +385,10 @@ def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
         return subprocess.CompletedProcess(
             [],
             0,
-            stdout="RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\nRUNTIME_MPL_PIL_OK=1\n",
+            stdout=(
+                "RUNTIME_IO_STDOUT_OK=1\nRUNTIME_IO_RUN_LOG_OK=1\n"
+                "RUNTIME_MPL_PIL_OK=1\nHF_XET_IMPORT_OK=1\n"
+            ),
             stderr="RUNTIME_IO_STDERR_OK=1\n",
         )
 
@@ -360,6 +410,7 @@ def test_source_worker_io_smoke_emits_all_markers(capsys):
     assert "RUNTIME_IO_STDOUT_OK=1" in captured.out
     assert "RUNTIME_IO_RUN_LOG_OK=1" in captured.out
     assert "RUNTIME_MPL_PIL_OK=1" in captured.out
+    assert "HF_XET_IMPORT_OK=1" in captured.out
     assert "RUNTIME_IO_STDERR_OK=1" in captured.err
 
 
@@ -496,11 +547,17 @@ def test_signing_scripts_fail_closed_and_verify_signatures():
     )
     macos = (BUILD_SCRIPTS / "sign_release_macos.sh").read_text(encoding="utf-8")
     assert "refusing an unsigned release" in windows
+    assert "WINDOWS_CERTIFICATE_THUMBPRINT" in windows
+    assert "/p " not in windows
     assert "verify /pa /v" in windows.lower()
     assert "refusing an unsigned release" in macos
+    assert "--keychain-profile" in macos
+    assert "--password" not in macos
     assert "notarytool submit" in macos
     assert "stapler staple" in macos
     assert "spctl --assess" in macos
+    assert "--deep" not in macos.split("codesign --verify", 1)[0]
+    assert "--strict" in macos
 
 
 def test_release_dependencies_and_native_source_are_hash_locked():
@@ -520,6 +577,8 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "--no-build-isolation" in windows
     assert "verify-lock-metadata" in windows
     assert "uv python install" in windows
+    assert "windows_python.sha256" in windows
+    assert "Get-FileHash" in windows
     assert "MAX_PATH" in windows
     assert "Initialize-ShortNativeBuildTemp" in windows
     assert "Get-IsolatedWindowsPath" in windows

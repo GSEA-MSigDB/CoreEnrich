@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from coreenrich import runtime
+from coreenrich import lea_paths, model_catalog, runtime
 from coreenrich.workflow import (
     PARTIAL_EXIT_CODE,
     analysis_has_incomplete,
@@ -143,19 +144,39 @@ def test_ephemeral_cleanup_skips_models_that_were_already_cached(
 
 
 def test_ephemeral_cleanup_removes_model_this_run_downloaded(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from coreenrich import runtime
+    monkeypatch.setattr(lea_paths, "app_writable_root", lambda: tmp_path)
+    model_catalog.reload_model_catalog()
+    cfg = model_catalog.LLAMACPP_MODELS["gemma4-e4b"]
+    cache_root = lea_paths.get_model_cache_dir()
+    repo = cache_root / f"models--{cfg['repo_id'].replace('/', '--')}"
+    snapshot = repo / "snapshots" / cfg["revision"] / cfg["filename"]
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_bytes(b"GGUF-bytes")
+    xet_hash = "ab" + "4" * 62
+    shared = cache_root / "blobs" / xet_hash[:2] / xet_hash
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"shared-bytes")
+    refs = shared.with_name(shared.name + ".refs")
+    refs.write_bytes(b"refs")
+    etag = repo / "blobs" / ("e" * 64)
+    try:
+        etag.parent.mkdir(parents=True, exist_ok=True)
+        etag.symlink_to(os.path.relpath(shared, etag.parent))
+        snapshot.unlink()
+        snapshot.symlink_to(os.path.relpath(etag, snapshot.parent))
+        expect_shared_removed = True
+    except OSError:
+        expect_shared_removed = False
 
-    called = []
     monkeypatch.setattr(runtime, "_LAST_RUN_SAVE_MODEL_TO_CACHE", False)
     monkeypatch.setattr(runtime, "_LAST_RUN_DOWNLOADED_MODEL", True)
     monkeypatch.setattr(runtime, "_LAST_RUN_MODEL", "gemma4-e4b")
-    monkeypatch.setattr(
-        runtime,
-        "remove_cached_model_artifacts",
-        lambda model: called.append(model) or (2, []),
-    )
     monkeypatch.setattr(runtime, "diag", lambda *_args, **_kwargs: None)
     runtime._discard_ephemeral_model_cache()
-    assert called == ["gemma4-e4b"]
+
+    assert not repo.exists()
+    if expect_shared_removed:
+        assert not shared.exists()
+        assert not refs.exists()

@@ -1,14 +1,16 @@
 """Hugging Face model download lifecycle, separate from analysis orchestration.
 
-Downloads report real byte progress, keep resumable partial files, and do not
-mark a model ready until size and, when Hub metadata provides one, SHA-256
-checks have passed. Revisions are immutable commit SHAs, never branch names.
+Downloads report real byte progress and do not mark a model ready until size
+and, when Hub metadata provides one, SHA-256 checks have passed. Revisions
+are immutable commit SHAs, never branch names.
 
-A stalled transfer is detected when no new bytes arrive for two minutes. The
-Hugging Face client does not expose a way to interrupt a socket read that is
-already blocked, so that stall is logged and recorded on the download status
-immediately. The attempt ends when the client returns or the next progress
-callback runs. The partial file is kept and the transfer is retried.
+A failed transfer starts again. The installed Hugging Face client writes a
+process-unique temporary file and deletes it on failure, so a later attempt
+does not continue a saved partial. The Hub client may still reuse its own
+chunk cache. A stalled transfer is detected when no new bytes arrive for two
+minutes. The client does not expose a way to interrupt a socket read that is
+already blocked, so that stall is logged and recorded immediately. The
+attempt ends when the client returns or the next progress callback runs.
 """
 
 from __future__ import annotations
@@ -34,7 +36,9 @@ from coreenrich.gguf_utils import (
     _path_is_inside,
     _persist_artifact_identity,
     _snapshot_revision,
+    _resolved_shared_blob,
     configure_huggingface_hub_env,
+    delete_unreferenced_shared_blobs,
     find_cached_gguf_for_repo,
     lexical_path_inside,
     safe_blob_name,
@@ -54,6 +58,9 @@ DEFAULT_STALL_SECONDS = 120.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_SECONDS = (2.0, 8.0, 20.0)
 PROGRESS_LOG_INTERVAL_SECONDS = 15.0
+# An empty or corrupt lock younger than this may still be the publisher
+# writing it. Older than this, nothing can read a pid from it, so it is stale.
+STALE_UNPARSED_LOCK_SECONDS = 5.0
 
 READY = "ready"
 NOT_DOWNLOADED = "not_downloaded"
@@ -64,7 +71,10 @@ VERIFYING = "verifying"
 FAILED = "failed"
 INVALID = "invalid"
 
-RESUMABLE_STATES = frozenset({INTERRUPTED, FAILED, DOWNLOADING, QUEUED})
+DOWNLOAD_AGAIN_LABEL = "Download again"
+_RESTART_NOTE = (
+    "The transfer will start again. The Hub client may reuse its own chunk cache."
+)
 
 
 class DownloadCancelled(Exception):
@@ -106,7 +116,8 @@ class ModelCacheStatus:
     detail: str = ""
     error_kind: str = ""
     verification: str = ""
-    resumable: bool = False
+    # The user can start this download again. It does not mean bytes will continue.
+    retryable: bool = False
     path: str | None = None
 
 
@@ -281,12 +292,9 @@ def classify_download_error(exc: BaseException) -> str:
 def user_message_for_error(exc: BaseException) -> str:
     kind = classify_download_error(exc)
     if kind == "cancelled":
-        return "Download cancelled. The partial download was kept and can be resumed."
+        return f"Download cancelled. {_RESTART_NOTE}"
     if kind == "stall":
-        return (
-            "Download stalled because no data arrived. "
-            "The partial download was kept and can be resumed."
-        )
+        return f"Download stalled because no data arrived. {_RESTART_NOTE}"
     if kind == "conflict":
         return str(exc) or "This model is already being downloaded in another session."
     if kind == "integrity":
@@ -304,7 +312,7 @@ def user_message_for_error(exc: BaseException) -> str:
     if kind == "storage":
         return f"The download could not be written. {exc}"
     if kind == "network":
-        return "The download failed because of a network error. It can be resumed."
+        return f"The download failed because of a network error. {_RESTART_NOTE}"
     detail = " ".join(str(exc).split())
     if detail:
         return f"The download failed. {detail}"
@@ -347,21 +355,6 @@ def download_status_blocks_use(
     if not payload:
         return False
     return str(payload.get("state") or "") != READY
-
-
-def pending_expected_bytes(
-    cache_root: Path, repo_id: str, filename: str
-) -> int | None:
-    """Return the Hub size for a transfer that is not yet verified."""
-    payload = read_download_status(cache_root, repo_id, filename)
-    if not payload or payload.get("state") in {READY, NOT_DOWNLOADED}:
-        return None
-    size = payload.get("expected_bytes")
-    try:
-        value = int(size)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
 
 
 def write_download_status(cache_root: Path, payload: dict) -> None:
@@ -436,10 +429,18 @@ def _read_lock(path: Path) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _unparsed_lock_is_recent(path: Path) -> bool:
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    return age < STALE_UNPARSED_LOCK_SECONDS
+
+
 def _lock_is_live(path: Path) -> bool:
     payload = _read_lock(path)
     if not payload:
-        return path.is_file()
+        return path.is_file() and _unparsed_lock_is_recent(path)
     try:
         pid = int(payload.get("pid") or 0)
     except (TypeError, ValueError):
@@ -450,29 +451,36 @@ def _lock_is_live(path: Path) -> bool:
 
 
 def acquire_download_lock(path: Path) -> None:
-    """Take an exclusive download lock, replacing a lock whose pid is gone."""
+    """Take an exclusive download lock, replacing a lock whose pid is gone.
+
+    The payload is written to a temporary file and published with ``os.link``,
+    so the lock path never appears empty.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"pid": os.getpid(), "created": utc_timestamp()})
     for _attempt in range(2):
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{_attempt}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
         try:
-            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            if _lock_is_live(path):
-                holder = _read_lock(path) or {}
-                raise DownloadBusy(
-                    "This model is already being downloaded "
-                    f"(pid {holder.get('pid', 'unknown')})."
-                )
             try:
-                path.unlink()
-            except OSError as exc:
-                raise DownloadBusy(
-                    f"Could not replace a stale download lock at {path}: {exc}"
-                ) from exc
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        return
+                os.link(tmp, path)
+            except FileExistsError:
+                if _lock_is_live(path):
+                    holder = _read_lock(path) or {}
+                    raise DownloadBusy(
+                        "This model is already being downloaded "
+                        f"(pid {holder.get('pid', 'unknown')})."
+                    )
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    raise DownloadBusy(
+                        f"Could not replace a stale download lock at {path}: {exc}"
+                    ) from exc
+                continue
+            return
+        finally:
+            tmp.unlink(missing_ok=True)
     raise DownloadBusy(f"Could not acquire the download lock at {path}.")
 
 
@@ -491,14 +499,27 @@ def normalize_etag(etag: str | None) -> str | None:
     return safe_blob_name(etag)
 
 
+def _is_stable_partial_name(name: str, etag: str) -> bool:
+    """True for ``<etag>.incomplete``, not ``<etag>.<uuid>.incomplete``."""
+    return name == f"{etag}.incomplete"
+
+
+def _partial_belongs_to_etag(name: str, etag: str) -> bool:
+    return name.startswith(f"{etag}.") and name.endswith(".incomplete")
+
+
 def reconcile_partial_blobs(
     repo_cache: Path, etag: str | None
 ) -> str:
-    """Keep a partial blob only when its name matches the current Hub etag.
+    """Keep a partial blob only when its name is exactly ``<etag>.incomplete``.
 
-    Returns ``fresh``, ``resume``, or ``restart``. A restart means an
-    incompatible partial was removed. Unknown incomplete names are kept when
-    the remote etag is unavailable so a resumable transfer is not discarded.
+    Returns ``fresh``, ``partial``, or ``restart``. ``partial`` means a stable
+    incomplete file is present; the next transfer still starts from the
+    beginning. A process-unique
+    ``<etag>.<uuid>.incomplete`` file is deleted: the Hub client removes
+    that file on failure and the next attempt starts again. A restart means
+    an incompatible partial was removed. Without an etag, existing files are
+    left in place.
     """
     blob_dir = repo_cache / "blobs"
     if not blob_dir.is_dir():
@@ -507,12 +528,13 @@ def reconcile_partial_blobs(
     if not incompletes:
         return "fresh"
     if not etag:
-        return "resume"
-    expected_name = f"{etag}.incomplete"
+        return "fresh"
     kept = False
     removed = False
     for path in incompletes:
-        if path.name == expected_name:
+        if not _partial_belongs_to_etag(path.name, etag):
+            continue
+        if _is_stable_partial_name(path.name, etag):
             kept = True
             continue
         try:
@@ -521,18 +543,20 @@ def reconcile_partial_blobs(
         except OSError:
             pass
     if kept:
-        return "resume"
+        return "partial"
     if removed:
         return "restart"
     return "fresh"
 
 
-def incomplete_byte_count(repo_cache: Path) -> int:
+def incomplete_byte_count(repo_cache: Path, etag: str | None = None) -> int:
     blob_dir = repo_cache / "blobs"
     if not blob_dir.is_dir():
         return 0
     total = 0
     for path in blob_dir.glob("*.incomplete"):
+        if etag and not _partial_belongs_to_etag(path.name, etag):
+            continue
         try:
             total += path.stat().st_size
         except OSError:
@@ -674,14 +698,20 @@ def resolve_immutable_revision(
     token: str | None,
     pinned: str | None = None,
     *,
+    filename: str | None = None,
     model_info=None,
 ) -> str:
     """Return a commit SHA, using the catalog pin when one is configured.
 
-    Unpinned custom models are resolved once from the repository's current
-    commit and then stored in the local identity record. Branch names are
-    rejected.
+    An unpinned custom model is resolved from the repository's current
+    commit. The caller stores that SHA after the file is verified, so a
+    failed download does not pin a commit that does not contain the file.
+    Branch names are rejected. Disagreeing catalog pins raise.
     """
+    from coreenrich.model_catalog import pinned_revision_for_repo
+
+    if not pinned:
+        pinned = pinned_revision_for_repo(repo_id, filename)
     if pinned:
         text = str(pinned).strip().lower()
         if not is_immutable_revision(text):
@@ -734,21 +764,50 @@ def _wait_backoff(
     return cancel_event is None or not cancel_event.is_set()
 
 
+def _unlink_noted_shared_blob(
+    path: Path, cache_root: Path, shared: list[Path]
+) -> None:
+    resolved = _resolved_shared_blob(path, cache_root)
+    if resolved is not None:
+        shared.append(resolved)
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _another_snapshot_uses_blob(repo_cache: Path, blob: Path) -> bool:
+    """True when a snapshot symlink still names this blob file."""
+    snapshots = repo_cache / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    try:
+        blob_stat = blob.stat()
+    except OSError:
+        return False
+    for path in snapshots.rglob("*"):
+        try:
+            if path.is_symlink() and os.path.samestat(path.stat(), blob_stat):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _remove_bad_snapshot(
     repo_cache: Path, revision: str | None, filename: str, etag: str | None
 ) -> None:
     """Delete a failed snapshot only when both names stay inside the cache."""
+    cache_root = repo_cache.parent
+    shared: list[Path] = []
     safe_revision = str(revision or "").strip().lower()
     safe_name = safe_relative_gguf_path(filename)
     if is_immutable_revision(safe_revision) and safe_name:
         revision_dir = repo_cache / "snapshots" / safe_revision
         snapshot = revision_dir / safe_name
         if lexical_path_inside(snapshot, revision_dir):
-            try:
-                if snapshot.is_symlink() or snapshot.is_file():
-                    snapshot.unlink()
-            except OSError:
-                pass
+            _unlink_noted_shared_blob(snapshot, cache_root, shared)
     blob_name = safe_blob_name(etag)
     if blob_name:
         blob_dir = repo_cache / "blobs"
@@ -756,11 +815,10 @@ def _remove_bad_snapshot(
             blob = blob_dir / f"{blob_name}{suffix}"
             if not lexical_path_inside(blob, blob_dir):
                 continue
-            try:
-                if blob.is_file() or blob.is_symlink():
-                    blob.unlink()
-            except OSError:
-                pass
+            if suffix == "" and _another_snapshot_uses_blob(repo_cache, blob):
+                continue
+            _unlink_noted_shared_blob(blob, cache_root, shared)
+    delete_unreferenced_shared_blobs(cache_root, shared)
 
 
 def remove_partial_download(
@@ -787,19 +845,20 @@ def remove_partial_download(
     if status.get("state") == READY:
         return False
     repo_cache = _hf_hub_repo_cache_dir(root, repo_id)
+    etag = normalize_etag(status.get("etag"))
     _remove_bad_snapshot(
         repo_cache,
         str(status.get("revision") or "") or None,
         filename,
-        normalize_etag(status.get("etag")),
+        etag,
     )
     blob_dir = repo_cache / "blobs"
-    if blob_dir.is_dir():
+    shared: list[Path] = []
+    if etag and blob_dir.is_dir():
         for path in blob_dir.glob("*.incomplete"):
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            if _partial_belongs_to_etag(path.name, etag):
+                _unlink_noted_shared_blob(path, root, shared)
+    delete_unreferenced_shared_blobs(root, shared)
     try:
         _status_path(root, repo_id, filename).unlink()
     except OSError:
@@ -809,7 +868,7 @@ def remove_partial_download(
     except OSError:
         pass
     try:
-        remove_downloaded_model_path(repo_id)
+        remove_downloaded_model_path(repo_id, filename)
     except Exception:
         pass
     return True
@@ -834,7 +893,7 @@ def inspect_model_status(
             state=INVALID,
             detail=str(exc),
             error_kind="integrity",
-            resumable=True,
+            retryable=True,
         )
     if cached:
         record_size = None
@@ -853,7 +912,9 @@ def inspect_model_status(
 
     payload = read_download_status(root, repo_id, filename) or {}
     lock = _lock_path(root, repo_id, filename)
-    downloaded = incomplete_byte_count(repo_cache)
+    downloaded = incomplete_byte_count(
+        repo_cache, normalize_etag(payload.get("etag"))
+    )
     expected = payload.get("expected_bytes")
     try:
         expected_int = int(expected) if expected is not None else None
@@ -890,7 +951,7 @@ def inspect_model_status(
         detail=str(payload.get("detail") or ""),
         error_kind=str(payload.get("error_kind") or ""),
         verification=str(payload.get("verification") or ""),
-        resumable=state in {INTERRUPTED, FAILED, INVALID} or downloaded > 0,
+        retryable=state in {INTERRUPTED, FAILED, INVALID} or downloaded > 0,
     )
 
 
@@ -1166,7 +1227,11 @@ def download_model(
         emit("queued", f"{repo_id} / {filename}")
         try:
             resolved_revision = resolve_immutable_revision(
-                repo_id, token, pinned, model_info=model_info
+                repo_id,
+                token,
+                pinned,
+                filename=filename,
+                model_info=model_info,
             )
         except Exception as exc:
             message = user_message_for_error(exc)
@@ -1240,25 +1305,25 @@ def download_model(
             raise DownloadFailed(message, kind="missing")
 
         repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
-        resume_kind = reconcile_partial_blobs(repo_cache, etag)
-        if resume_kind == "restart":
+        partial_state = reconcile_partial_blobs(repo_cache, etag)
+        if partial_state == "restart":
             emit(
                 "interrupted",
                 "Remote file identity changed or the partial file was incompatible. "
                 "Starting a clean download.",
             )
-        elif resume_kind == "resume":
+        elif partial_state == "partial":
             emit(
-                "resumed",
-                "Resuming from the partial download "
-                f"({format_byte_size(incomplete_byte_count(repo_cache))}).",
+                "interrupted",
+                "A partial file is already in the cache. "
+                f"{_RESTART_NOTE}",
             )
         save_state(
             DOWNLOADING,
             revision=resolved_revision,
             expected_bytes=expected_size,
             etag=etag,
-            downloaded_bytes=incomplete_byte_count(repo_cache),
+            downloaded_bytes=incomplete_byte_count(repo_cache, etag),
             detail="Downloading",
         )
         emit("started", f"revision {resolved_revision}")
@@ -1280,7 +1345,7 @@ def download_model(
                     revision=resolved_revision,
                     expected_bytes=expected_size,
                     etag=etag,
-                    downloaded_bytes=incomplete_byte_count(repo_cache) or _session.done,
+                    downloaded_bytes=incomplete_byte_count(repo_cache, etag) or _session.done,
                     detail=message,
                     error_kind="stall",
                 )
@@ -1291,7 +1356,7 @@ def download_model(
                     revision=resolved_revision,
                     expected_bytes=expected_size,
                     etag=etag,
-                    downloaded_bytes=incomplete_byte_count(repo_cache) or _session.done,
+                    downloaded_bytes=incomplete_byte_count(repo_cache, etag) or _session.done,
                     detail="Downloading",
                     error_kind="",
                 )
@@ -1347,6 +1412,9 @@ def download_model(
                     detail=verified.get("note") or "Verified",
                 )
                 emit("completed", final_path)
+                from coreenrich.model_catalog import pin_custom_model_revision
+
+                pin_custom_model_revision(repo_id, resolved_revision, filename)
                 return final_path
             except DownloadCancelled as exc:
                 save_state(
@@ -1354,7 +1422,7 @@ def download_model(
                     revision=resolved_revision,
                     expected_bytes=expected_size,
                     etag=etag,
-                    downloaded_bytes=incomplete_byte_count(repo_cache) or session.done,
+                    downloaded_bytes=incomplete_byte_count(repo_cache, etag) or session.done,
                     detail=user_message_for_error(exc),
                     error_kind="cancelled",
                 )
@@ -1388,7 +1456,7 @@ def download_model(
                 kind = classify_download_error(exc)
                 message = user_message_for_error(exc)
                 diagnostic = redact_secret(traceback.format_exc(), token)
-                resumable = kind in {"network", "stall", "storage", "cancelled"}
+                retryable = kind in {"network", "stall", "storage", "cancelled"}
                 if kind in {"network", "stall"} and attempt < max_attempts:
                     delay = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)]
                     emit(
@@ -1401,7 +1469,7 @@ def download_model(
                         revision=resolved_revision,
                         expected_bytes=expected_size,
                         etag=etag,
-                        downloaded_bytes=incomplete_byte_count(repo_cache) or session.done,
+                        downloaded_bytes=incomplete_byte_count(repo_cache, etag) or session.done,
                         detail=f"Retrying after {kind} failure",
                         error_kind=kind,
                     )
@@ -1412,22 +1480,25 @@ def download_model(
                             revision=resolved_revision,
                             expected_bytes=expected_size,
                             etag=etag,
-                            downloaded_bytes=incomplete_byte_count(repo_cache) or session.done,
+                            downloaded_bytes=incomplete_byte_count(repo_cache, etag) or session.done,
                             detail=user_message_for_error(cancelled),
                             error_kind="cancelled",
                         )
                         emit("cancelled", user_message_for_error(cancelled))
                         raise cancelled
-                    emit("resumed", f"Retry attempt {attempt + 1} of {max_attempts}.")
+                    emit(
+                        "retrying",
+                        f"Retry attempt {attempt + 1} of {max_attempts}. {_RESTART_NOTE}",
+                    )
                     continue
-                state = INTERRUPTED if resumable else FAILED
-                event = "interrupted" if resumable else "failed"
+                state = INTERRUPTED if retryable else FAILED
+                event = "interrupted" if retryable else "failed"
                 save_state(
                     state,
                     revision=resolved_revision,
                     expected_bytes=expected_size,
                     etag=etag,
-                    downloaded_bytes=incomplete_byte_count(repo_cache) or session.done,
+                    downloaded_bytes=incomplete_byte_count(repo_cache, etag) or session.done,
                     detail=message,
                     error_kind=kind,
                 )

@@ -18,6 +18,11 @@ def test_external_url_policy_allows_only_explicit_http_s():
     assert is_safe_external_url("file:///etc/passwd") is False
     assert is_safe_external_url("//example.org/report") is False
     assert is_safe_external_url("https:\n//example.org") is False
+    assert is_safe_external_url("http://127.0.0.1/") is False
+    assert is_safe_external_url("http://169.254.169.254/") is False
+    assert is_safe_external_url("http://[::1]/") is False
+    assert is_safe_external_url("http://10.0.0.1/") is False
+    assert is_safe_external_url("http://localhost/report") is False
 
 
 def test_markdown_html_sanitizer_drops_active_content_and_unsafe_attributes():
@@ -198,14 +203,18 @@ def test_saved_report_html_drops_local_resource_urls():
 
 
 def test_report_keeps_file_images_inside_its_directory(tmp_path: Path):
-    image = tmp_path / "network.png"
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    image = report_dir / "network.png"
     image.write_bytes(b"\x89PNG\r\n")
-    uri = image.as_uri()
-    outside = Path("C:/Windows/win.ini")
-    document = f'<img src="{uri}"><img src="{outside.as_uri()}">'
-    cleaned = neutralize_local_report_resources(document, report_dir=tmp_path)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside = outside_dir / "secret.png"
+    outside.write_bytes(b"secret")
+    document = f'<img src="{image.as_uri()}"><img src="{outside.as_uri()}">'
+    cleaned = neutralize_local_report_resources(document, report_dir=report_dir)
     assert "network.png" in cleaned
-    assert "win.ini" not in cleaned
+    assert "secret.png" not in cleaned
 
 
 def test_report_viewer_strips_active_markup_and_encoded_file_urls():

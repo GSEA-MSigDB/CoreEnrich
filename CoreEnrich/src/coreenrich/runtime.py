@@ -125,6 +125,10 @@ from coreenrich.token_utils import (
 )
 
 LENGTH_TRUNCATION_MAX_RETRIES = 2
+# The OpenAI SDK's own ceiling is a 600 second read. Keep that, and fail
+# quickly when the connection itself cannot be opened.
+OPENAI_CLIENT_TIMEOUT_SECONDS = 600.0
+OPENAI_CONNECT_TIMEOUT_SECONDS = 5.0
 
 
 class WorkflowArgumentParser(argparse.ArgumentParser):
@@ -136,6 +140,27 @@ class WorkflowArgumentParser(argparse.ArgumentParser):
 _LAST_RUN_SAVE_MODEL_TO_CACHE = True
 _LAST_RUN_MODEL = ""
 _LAST_RUN_DOWNLOADED_MODEL = False
+_LAST_RUN_LLAMA = None
+
+
+def _retain_llama_client(client, is_llamacpp: bool) -> None:
+    """Keep the live llama.cpp instance so teardown can close its mapping."""
+    global _LAST_RUN_LLAMA
+    if not is_llamacpp:
+        _release_llama_client()
+        return
+    previous = _LAST_RUN_LLAMA
+    _LAST_RUN_LLAMA = client
+    if previous is not None and previous is not client:
+        close_llama_instance(previous)
+
+
+def _release_llama_client() -> None:
+    """Close the retained llama.cpp instance, if one is still open."""
+    global _LAST_RUN_LLAMA
+    client = _LAST_RUN_LLAMA
+    _LAST_RUN_LLAMA = None
+    close_llama_instance(client)
 
 
 def close_llama_instance(llm) -> None:
@@ -488,7 +513,15 @@ def initialize_client(
     if api_key:
         from openai import OpenAI
 
-        client = OpenAI(api_key=api_key)
+        import httpx
+
+        client = OpenAI(
+            api_key=api_key,
+            timeout=httpx.Timeout(
+                OPENAI_CLIENT_TIMEOUT_SECONDS,
+                connect=OPENAI_CONNECT_TIMEOUT_SECONDS,
+            ),
+        )
         try:
             setattr(client, "model_path", None)
         except Exception:
@@ -1418,7 +1451,11 @@ def _build_model_identity(
         "temperature": float(getattr(params, "temp", 0.0)),
     }
     if is_llamacpp:
-        record = get_downloaded_model_record(str(repo_id or "")) or {}
+        catalog_cfg = LLAMACPP_MODELS.get(identity["canonical"]) or {}
+        record = get_downloaded_model_record(
+            str(repo_id or ""),
+            str(catalog_cfg.get("filename") or "") or None,
+        ) or {}
         revision = str(record.get("revision") or "")
         digest = str(record.get("sha256") or "")
         if not revision or len(digest) != 64:
@@ -1427,11 +1464,27 @@ def _build_model_identity(
                 "refusing an unreproducible run."
             )
         try:
-            actual_digest = file_sha256(str(model_path or ""))
-        except OSError as exc:
-            raise ModelSetupError(
-                f"Could not hash the local model artifact {model_path}: {exc}"
-            ) from exc
+            stat_result = Path(str(model_path or "")).stat()
+            stored_size = int(record.get("size"))
+            stored_mtime = int(record.get("mtime_ns"))
+        except (OSError, TypeError, ValueError):
+            stat_result = None
+            stored_size = None
+            stored_mtime = None
+        unchanged = (
+            stat_result is not None
+            and stored_size == int(stat_result.st_size)
+            and stored_mtime == int(stat_result.st_mtime_ns)
+        )
+        if unchanged:
+            actual_digest = digest
+        else:
+            try:
+                actual_digest = file_sha256(str(model_path or ""))
+            except OSError as exc:
+                raise ModelSetupError(
+                    f"Could not hash the local model artifact {model_path}: {exc}"
+                ) from exc
         if actual_digest.lower() != digest.lower():
             raise ModelSetupError(
                 "Local model content no longer matches its recorded SHA-256; "
@@ -1619,9 +1672,13 @@ def generate_self_assessment(
     Returns:
         dict: Self-assessment results
     """
+    core_genes = current_cluster_data.get("core_genes") or {}
+    gene_count = current_cluster_data.get("gene_count")
+    if gene_count is None:
+        gene_count = len(core_genes)
     cluster_self_assess_prompt_obj = generate_self_assessment_prompt(
-        current_cluster_data["gene_count"],
-        current_cluster_data["core_genes"],
+        int(gene_count),
+        core_genes,
         response_text,
     )
 
@@ -1705,6 +1762,7 @@ def generate_overall_themes(
     pos_phen: str,
     neg_phen: str,
     params,
+    undirected_summaries: dict | None = None,
 ) -> dict:
     """
     Generate overall themes from cluster summaries.
@@ -1724,7 +1782,11 @@ def generate_overall_themes(
         dict: Themes generation results with reasoning and response
     """
     overall_prompt_obj = generate_overall_themes_prompt(
-        summaries, downregulated_summaries, pos_phen, neg_phen
+        summaries,
+        downregulated_summaries,
+        pos_phen,
+        neg_phen,
+        undirected_summaries or {},
     )
     overall_prompt_text, _ = _prompt_to_text_and_meta(overall_prompt_obj)
 
@@ -2023,6 +2085,8 @@ def main() -> int:
                             total=total,
                         )
 
+                    from coreenrich.resource_limits import run_cancellation_event
+
                     model_path = ensure_model_available(
                         repo_id,
                         filename,
@@ -2030,6 +2094,7 @@ def main() -> int:
                         cache_dir=_model_cache_dir(),
                         on_event=lambda _event, line: diag(line),
                         on_progress=_download_progress,
+                        cancel_event=run_cancellation_event(),
                     )
                     _LAST_RUN_DOWNLOADED_MODEL = True
                     diag(f"GGUF downloaded: {model_path}")
@@ -2064,6 +2129,7 @@ def main() -> int:
             n_gpu_layers_override=getattr(params, "n_gpu_layers", None),
             model_compute=getattr(params, "model_compute", None),
         )
+        _retain_llama_client(client, is_llamacpp)
     except WorkflowError:
         init_model_phase.fail()
         raise
@@ -2290,7 +2356,10 @@ def main() -> int:
                         )
                         summary_prompt_obj = (
                             generate_individual_cluster_summary_annotation_prompt(
-                                cluster_key_inner, data
+                                cluster_key_inner,
+                                data,
+                                params.pos_phen,
+                                params.neg_phen,
                             )
                         )
                         summary_prompt_text, summary_prompt_meta = _prompt_to_text_and_meta(summary_prompt_obj)
@@ -2550,14 +2619,17 @@ def main() -> int:
         # Collate individual summaries into an overall themes prompt
         downregulated_summaries = {}
         summaries = {}
+        undirected_summaries = {}
         for cluster_key, data in analysis_dict.items():
             cluster_data = lea_results.get(cluster_key)
-            if cluster_data and cluster_data.get("direction", 0) == -1:
-                downregulated_summaries[cluster_key] = data.get(
-                    "summary", "No summary available."
-                )
+            direction = cluster_data.get("direction", 0) if cluster_data else 0
+            summary = data.get("summary", "No summary available.")
+            if direction == -1:
+                downregulated_summaries[cluster_key] = summary
+            elif direction == 1:
+                summaries[cluster_key] = summary
             else:
-                summaries[cluster_key] = data.get("summary", "No summary available.")
+                undirected_summaries[cluster_key] = summary
 
         themes_phase = open_phase("High-level summary", "overall themes")
         try:
@@ -2571,6 +2643,7 @@ def main() -> int:
                 params.pos_phen,
                 params.neg_phen,
                 params,
+                undirected_summaries,
             )
         except Exception:
             themes_phase.fail()
@@ -2885,13 +2958,21 @@ def main() -> int:
 
 def _discard_ephemeral_model_cache() -> None:
     """Delete a model only when this run downloaded it and the user opted out of keeping it."""
+    _release_llama_client()
     if _LAST_RUN_SAVE_MODEL_TO_CACHE or not _LAST_RUN_DOWNLOADED_MODEL:
         return
-    removed, _errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+    removed, errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+    for error in errors:
+        diag(f"Could not remove cached model file: {error}")
     if removed > 0:
         diag(
             f"Removed {removed} cached file(s) for model "
             f"{resolve_model_name_from_catalog(_LAST_RUN_MODEL)} "
+            "(save_model_to_cache=False)."
+        )
+    elif errors:
+        diag(
+            "Cached model files could not be removed "
             "(save_model_to_cache=False)."
         )
 

@@ -199,6 +199,23 @@ def test_lera_themes_prompt_keeps_negative_in_downregulated_section():
     assert "tumor" in upregulated_section
 
 
+def test_theme_prompt_keeps_a_direction_tie_out_of_upregulated():
+    prompt = generate_overall_themes_prompt(
+        {"Cluster_1": "up biology"},
+        {"Cluster_2": "down biology"},
+        undirected_summaries={"Cluster_0": "tied biology"},
+    )["prompt"]
+    undirected = prompt[prompt.index("Clusters Without a Clear Direction") :]
+    upregulated = prompt[
+        prompt.index("Upregulated Cluster Summaries") : prompt.index(
+            "Downregulated Cluster Summaries"
+        )
+    ]
+    assert "tied biology" in undirected
+    assert "tied biology" not in upregulated
+    assert "Do not describe them as upregulated" in undirected
+
+
 def test_unclosed_think_tag_does_not_delete_the_answer():
     parsed = process_model_response(
         "TP53 regulates apoptosis.\n<think>TP53"

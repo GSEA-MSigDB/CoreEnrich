@@ -264,16 +264,20 @@ def main(params):
             )
         )
 
-        plt.plot(
+        elbow_figure = plt.figure()
+        elbow_axes = elbow_figure.add_subplot(111)
+        elbow_axes.plot(
             range(1, len(wcss) + 1),
             wcss,
             marker="o",
         )
-        plt.xlabel("Number of Clusters")
-        plt.ylabel("Within-Cluster Sum of Squares (WCSS)")
-        plt.title("kMeans Elbow Plot")
-        plt.axvline(x=elbow_point, color="red", linestyle="--", label="Elbow Point")
-        plt.legend()
+        elbow_axes.set_xlabel("Number of Clusters")
+        elbow_axes.set_ylabel("Within-Cluster Sum of Squares (WCSS)")
+        elbow_axes.set_title("kMeans Elbow Plot")
+        elbow_axes.axvline(
+            x=elbow_point, color="red", linestyle="--", label="Elbow Point"
+        )
+        elbow_axes.legend()
         # Save elbow plot with a safe, descriptive filename derived from the GSEA workdir
         safe_prefix = (
             re.sub(
@@ -287,7 +291,8 @@ def main(params):
         elbow_filename = os.path.join(
             out_dir, f"{safe_prefix}_cluster_elbow.png"
         )
-        plt.savefig(elbow_filename)
+        elbow_figure.savefig(elbow_filename)
+        plt.close(elbow_figure)
         diag(f"k-means elbow: k={elbow_point} (plot saved to {elbow_filename})")
 
         relevant_clusters = list(range(elbow_point))
@@ -455,15 +460,9 @@ def main(params):
         network_phase.succeed()
         return flattened_cluster_data
 
-    else:
-        raise RuntimeError(
-            "Error: Invalid clustering method specified. Please choose one of 'kmeans', 'jaccard', or 'network'."
-        )
-
-    if remove_gsea_workdir:
-        shutil.rmtree(gsea_work_dir, ignore_errors=True)
-
-    return cluster_data
+    raise RuntimeError(
+        "Error: Invalid clustering method specified. Please choose one of 'kmeans', 'jaccard', or 'network'."
+    )
 
 
 if __name__ == "__main__":

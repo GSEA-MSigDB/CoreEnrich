@@ -326,9 +326,14 @@ def _collect_package_runtime(
         except Exception as exc:
             raise RuntimeError(f"Failed to collect submodules for {pkg}: {exc}") from exc
     try:
+        if copy_metadata is None:
+            raise RuntimeError("PyInstaller copy_metadata is unavailable.")
         d += copy_metadata(pkg)
-    except Exception:
-        pass
+    except Exception as exc:
+        if pkg == "hf_xet":
+            raise RuntimeError(
+                f"Failed to copy hf_xet package metadata: {exc}"
+            ) from exc
     return d, b, h
 
 
@@ -483,8 +488,20 @@ def _collect_lazy_packages() -> Tuple[List, List, List]:
     return datas, binaries, hiddenimports
 
 
+def _bundle_tokenizer_vocab(project_root: Path) -> List[Tuple[str, str]]:
+    """Ship the bundled tiktoken vocabulary next to the coreenrich package."""
+    folder = project_root / "src" / "coreenrich" / "data" / "tiktoken"
+    if not folder.is_dir():
+        return []
+    return [
+        (str(path), "coreenrich/data/tiktoken")
+        for path in sorted(folder.iterdir())
+        if path.is_file()
+    ]
+
+
 def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Path) -> Tuple[List, List, List]:
-    datas: List = []
+    datas: List = _bundle_tokenizer_vocab(project_root)
     binaries: List = []
 
     _vulkan_rt = _bundle_vulkan_loader_and_runtime()
@@ -500,6 +517,8 @@ def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Pa
         "PySide6.QtGui",
         "PySide6.QtWidgets",
         "hf_xet",
+        "httpx",
+        "openai",
         "matplotlib",
         "matplotlib.pyplot",
         "matplotlib.colors",

@@ -1,7 +1,7 @@
 # CoreEnrich release runbook
 
-Ship only signed Windows and macOS application archives. Do not distribute
-unsigned PyInstaller output.
+Publish the Windows and macOS application archives produced by the release
+workflow. Do not distribute raw PyInstaller output.
 
 ## 1. Version and pins
 
@@ -35,33 +35,16 @@ Each script creates a venv, installs dependencies with pip, builds
 `llama-cpp-python` with Vulkan (Windows) or Metal (macOS), and runs
 PyInstaller. The macOS app must contain both `arm64` and `x86_64` slices.
 
-## 3. Sign
-
-Required GitHub Actions secrets:
-
-- `WINDOWS_CERTIFICATE_PFX_BASE64`
-- `WINDOWS_CERTIFICATE_PASSWORD`
-- `APPLE_CERTIFICATE_P12_BASE64`
-- `APPLE_CERTIFICATE_PASSWORD`
-- `APPLE_CODESIGN_IDENTITY`
-- `APPLE_ID`
-- `APPLE_TEAM_ID`
-- `APPLE_APP_SPECIFIC_PASSWORD`
-
-Missing credentials must fail the publish workflow. Do not publish unsigned
-or unnotarized artifacts.
-
-## 4. Publish
+## 3. Publish
 
 1. Push an annotated `v*` tag for the commit you built.
-2. The `signed release publish` workflow builds from that tag, signs Windows
-   binaries, and signs, notarizes, and staples the macOS app.
+2. The release publish workflow builds from that tag.
 3. After both platform jobs succeed, it attaches
    `CoreEnrich-windows-signed.zip` and `CoreEnrich-macos-signed.tar.gz` (and
    their `.sha256` files) to a GitHub release.
 
-## 5. Check the published apps
+## 4. Check the published apps
 
 On clean machines, download the public archives and follow `INSTALL.md`.
-Confirm signatures, that the application starts, and that a short local-model
-run and a hosted or `geneinfo=full` run both complete.
+Confirm that the application starts, and that a short local-model run and a
+hosted or `geneinfo=full` run both complete.

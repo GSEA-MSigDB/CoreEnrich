@@ -97,6 +97,8 @@ jobs:
           --metadata build_scripts/release-lock-metadata.json
       - name: Lint for correctness errors
         run: uv run --no-sync ruff check src tests build_scripts
+      - name: Check deferred imports are bundled
+        run: uv run --no-sync python build_scripts/scan_try_imports.py --check
       - name: Type-check security and workflow boundaries
         run: >-
           uv run --no-sync mypy

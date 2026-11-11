@@ -22,7 +22,6 @@ CredentialSource = Literal["core", "annotate"]
 CloseDecision = Literal["accept", "defer", "ignore"]
 RunOutcome = Literal["success", "partial", "failed", "missing_report"]
 
-OUTPUT_DIR_MARKER = " output directory: "
 STOP_TERMINATE_WAIT_MS = 8000
 ANNOTATE_REPORT_MANIFEST = "annotate-reports.json"
 SELF_ASSESS_REPORT_BASENAME = "Self_Assessment"

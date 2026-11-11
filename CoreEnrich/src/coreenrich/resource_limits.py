@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -141,6 +142,32 @@ def check_run_budget() -> None:
     """Check cancellation and elapsed runtime without consuming an LLM call."""
     if _ACTIVE_BUDGET is not None:
         _ACTIVE_BUDGET._check_state()
+
+
+def run_cancellation_event() -> threading.Event | None:
+    """Event that is set when the active run's cancel file appears.
+
+    Download code watches this event. ``check_run_budget`` only runs at model
+    calls, so a multi-gigabyte download would otherwise ignore Stop until the
+    process is killed.
+    """
+    budget = _ACTIVE_BUDGET
+    if budget is None or budget.cancel_path is None:
+        return None
+    event = threading.Event()
+    path = budget.cancel_path
+
+    def _watch() -> None:
+        while not event.wait(0.2):
+            try:
+                if path.is_file():
+                    event.set()
+                    return
+            except OSError:
+                return
+
+    threading.Thread(target=_watch, name="run-cancel", daemon=True).start()
+    return event
 
 
 def ensure_llm_token_capacity(requested_tokens: int) -> None:

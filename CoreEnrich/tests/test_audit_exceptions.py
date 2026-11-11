@@ -16,7 +16,7 @@ def test_dependency_audit_exception_is_narrow_and_not_expired():
         / "security"
         / "dependency-audit-exceptions.json"
     )
-    assert active_exception_ids(path, today=date(2026, 8, 15)) == [
+    assert active_exception_ids(path, today=date.today()) == [
         "PYSEC-2026-2447"
     ]
 

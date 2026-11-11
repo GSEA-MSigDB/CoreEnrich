@@ -29,6 +29,8 @@ those operators.
   The request contains repository/file identifiers and, when supplied, a
   Hugging Face token; CoreEnrich does not attach scientific prompts or input
   files.
+- Token estimates for prompts use a vocabulary file shipped with CoreEnrich.
+  That estimate does not contact a tokenizer host and does not send prompt text.
 - The HumanNet network file may be downloaded for human network clustering.
   Each launch tries to download a current copy. The saved file is replaced
   only after that download finishes. If the server cannot be reached, the

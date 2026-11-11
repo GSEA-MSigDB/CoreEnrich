@@ -19,8 +19,8 @@ installed package metadata for the authoritative text.
 | openai | Apache-2.0 | Hosted model client |
 | huggingface-hub | Apache-2.0 | Model download |
 | llama-cpp-python | MIT | Local GGUF runtime |
-| diskcache | Apache-2.0 | Local cache |
-| tiktoken | MIT | Hosted tokenizer estimates |
+| diskcache | Apache-2.0 | Transitive local cache from llama-cpp-python. CoreEnrich does not import it. |
+| tiktoken | MIT | Tokenizer estimates; the cl100k_base vocabulary is bundled |
 | gguf | MIT | GGUF metadata |
 | hf_xet | Apache-2.0 | Hugging Face transfer |
 | PySide6 | LGPL-3.0 / commercial | GUI |

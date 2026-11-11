@@ -409,11 +409,14 @@ def _prepare_model_client(params: SimpleNamespace):
                     f"from: repo={repo_id!r}"
                 )
                 try:
+                    from coreenrich.resource_limits import run_cancellation_event
+
                     model_path = ensure_model_available(
                         repo_id,
                         filename,
                         token=hf_token_sanitized,
                         cache_dir=_model_cache_dir(),
+                        cancel_event=run_cancellation_event(),
                     )
                     _LAST_RUN_DOWNLOADED_MODEL = True
                     diag(f"GGUF downloaded: {model_path}")
@@ -452,6 +455,9 @@ def _prepare_model_client(params: SimpleNamespace):
         client=client,
     )
     diag(f"Initialized client: is_llamacpp={is_llamacpp}, model={exact_model}")
+    from coreenrich.runtime import _retain_llama_client
+
+    _retain_llama_client(client, is_llamacpp)
     return client, is_llamacpp, exact_model
 
 
@@ -635,13 +641,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _discard_ephemeral_model_cache() -> None:
+    from coreenrich.runtime import _release_llama_client
+
+    _release_llama_client()
     if _LAST_RUN_SAVE_MODEL_TO_CACHE or not _LAST_RUN_DOWNLOADED_MODEL:
         return
-    removed, _errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+    removed, errors = remove_cached_model_artifacts(_LAST_RUN_MODEL)
+    for error in errors:
+        diag(f"Could not remove cached model file: {error}")
     if removed > 0:
         diag(
             f"Removed {removed} cached file(s) for model "
             f"{resolve_model_name_from_catalog(_LAST_RUN_MODEL)} "
+            "(save_model_to_cache=False)."
+        )
+    elif errors:
+        diag(
+            "Cached model files could not be removed "
             "(save_model_to_cache=False)."
         )
 

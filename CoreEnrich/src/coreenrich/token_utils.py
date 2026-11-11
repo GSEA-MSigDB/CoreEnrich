@@ -2,11 +2,61 @@
 
 Provides utilities to estimate token counts for system and user prompts.
 When a loaded llama.cpp client is available, prefer its GGUF tokenizer.
+
+The cl100k_base vocabulary is bundled. Tiktoken is not allowed to download
+another encoding.
 """
+import hashlib
+import os
 from math import ceil
+from pathlib import Path
 from typing import Any, Optional, Dict
 
 _cached_encodings: Dict[str, object] = {}
+_TIKTOKEN_CACHE = Path(__file__).resolve().parent / "data" / "tiktoken"
+_fallback_logged = False
+_tiktoken_reader_installed = False
+
+
+def _configure_tiktoken() -> None:
+    """Point tiktoken at the bundled vocabulary and refuse network fetches."""
+    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(_TIKTOKEN_CACHE))
+    global _tiktoken_reader_installed
+    if _tiktoken_reader_installed:
+        return
+    try:
+        import tiktoken.load as load
+    except Exception:
+        return
+
+    def read_file(blobpath: str) -> bytes:
+        if "://" not in blobpath:
+            with open(blobpath, "rb") as handle:
+                return handle.read()
+        cache_key = hashlib.sha1(blobpath.encode()).hexdigest()
+        bundled = _TIKTOKEN_CACHE / cache_key
+        if bundled.is_file():
+            return bundled.read_bytes()
+        raise FileNotFoundError(blobpath)
+
+    load.read_file = read_file
+    _tiktoken_reader_installed = True
+
+
+def _log_token_estimate_fallback() -> None:
+    global _fallback_logged
+    if _fallback_logged:
+        return
+    _fallback_logged = True
+    try:
+        from coreenrich.lea_io import diag
+
+        diag(
+            "Token estimate used the character heuristic because the bundled "
+            "tokenizer was unavailable."
+        )
+    except Exception:
+        return
 
 PROMPT_NCTX_OUTPUT_RESERVE_FRAC = 0.15
 PROMPT_NCTX_TEMPLATE_OVERHEAD = 64
@@ -17,6 +67,7 @@ class InsufficientContextError(ValueError):
 
 
 def _get_encoding(model: Optional[str] = None):
+    _configure_tiktoken()
     try:
         import tiktoken
     except Exception:
@@ -55,13 +106,14 @@ def estimate_tokens(text: str, model: Optional[str] = None) -> int:
         return 0
     enc = _get_encoding(model)
     if enc is None:
+        _log_token_estimate_fallback()
         # Fallback heuristic: assume ~1 token per 4 characters (conservative)
         return max(1, int(len(text) / 4))
     try:
         toks = enc.encode(text)
         return len(toks)
     except Exception:
-        # graceful fallback
+        _log_token_estimate_fallback()
         return max(1, int(len(text) / 4))
 
 

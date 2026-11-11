@@ -712,6 +712,11 @@ def smoke_frozen_worker(
             "Frozen worker matplotlib/PIL import marker missing. Output:\n"
             f"{io_output}"
         )
+    if "HF_XET_IMPORT_OK=1" not in io_output:
+        raise RuntimeError(
+            "Frozen worker hf_xet import marker missing. Output:\n"
+            f"{io_output}"
+        )
     return f"{llama_output}{io_output}"
 
 
