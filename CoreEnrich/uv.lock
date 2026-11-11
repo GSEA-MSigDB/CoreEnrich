@@ -362,7 +362,6 @@ version = "0.1"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
-    { name = "diskcache" },
     { name = "gguf" },
     { name = "hf-xet" },
     { name = "huggingface-hub" },
@@ -416,7 +415,6 @@ requires-dist = [
     { name = "certifi", specifier = ">=2024.0.0" },
     { name = "cmake", marker = "extra == 'build'" },
     { name = "delocate", marker = "sys_platform == 'darwin' and extra == 'build'", specifier = ">=0.13" },
-    { name = "diskcache", specifier = ">=5.6.1" },
     { name = "flake8", marker = "extra == 'dev'", specifier = "==6.1.0" },
     { name = "gguf", specifier = ">=0.19.0" },
     { name = "hf-xet", specifier = ">=1.6.0,<2" },
