@@ -178,4 +178,5 @@ file. That download replaces the saved copy only after it finishes. If the
 HumanNet server cannot be reached, CoreEnrich keeps using the last saved copy.
 Those requests do not include your gene lists. See [PRIVACY.md](PRIVACY.md).
 
+CoreEnrich is distributed under the BSD-style terms in [LICENSE](LICENSE).
 Third-party licenses for bundled libraries are in [THIRD-PARTY.md](THIRD-PARTY.md).
