@@ -407,7 +407,7 @@ try {
     Invoke-Native "frozen GUI startup smoke" {
         & $PythonBin $IntegrityScript smoke-frozen-gui --exe $ExePath
     }
-    foreach ($DocName in @("readme.md", "INSTALL.md", "PRIVACY.md", "RELEASE.md", "THIRD-PARTY.md")) {
+    foreach ($DocName in @("LICENSE", "readme.md", "INSTALL.md", "PRIVACY.md", "RELEASE.md", "THIRD-PARTY.md")) {
         $DocPath = Join-Path $RepositoryRoot $DocName
         if (-not (Test-Path $DocPath)) {
             Write-Error "Required release documentation is missing: $DocPath"

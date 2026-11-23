@@ -186,7 +186,7 @@ for arch in arm64 x86_64; do
     --exe "${SMOKE_EXE}" \
     --architecture "${arch}"
 done
-for doc in readme.md INSTALL.md PRIVACY.md RELEASE.md THIRD-PARTY.md; do
+for doc in LICENSE readme.md INSTALL.md PRIVACY.md RELEASE.md THIRD-PARTY.md; do
   [[ -f "${REPOSITORY_ROOT}/${doc}" ]] || {
     echo "ERROR: Required release documentation is missing: ${REPOSITORY_ROOT}/${doc}" >&2
     exit 1
