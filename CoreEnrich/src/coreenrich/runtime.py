@@ -79,7 +79,9 @@ from coreenrich.promptTemplates import (
 )
 from coreenrich.response_utils import (
     extract_finish_reason,
+    extract_proposed_name,
     extract_response_text,
+    extract_summary_from_response,
     extract_usage,
     is_length_truncated,
     mark_completion,
@@ -1513,48 +1515,6 @@ def _build_model_identity(
             }
         )
     return identity
-
-
-def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
-    """
-    Extract clean summary by removing standard prefixes.
-
-    Args:
-        response_text (str): Raw response text
-        cluster_key (str): Cluster identifier
-
-    Returns:
-        str: Cleaned summary text
-    """
-    summary_prefix_pattern = rf"^{re.escape(cluster_key)}\s*Summary:\s*"
-    return re.sub(
-        summary_prefix_pattern, "", response_text, flags=re.IGNORECASE
-    ).strip()
-
-
-def extract_proposed_name(response_text: str) -> tuple:
-    """
-    Extract proposed name and clean summary from response text.
-
-    Args:
-        response_text (str): Raw response text
-
-    Returns:
-        tuple: (cleaned_summary, proposed_name) where proposed_name is empty if not found
-    """
-    proposed_name = ""
-    summary = response_text
-
-    proposed_name_match = re.search(
-        r"Proposed Name:\s*(.*)", response_text, re.IGNORECASE | re.DOTALL
-    )
-    if proposed_name_match:
-        proposed_name = proposed_name_match.group(1).strip()
-        summary = re.sub(
-            r"Proposed Name:\s*.*", "", summary, flags=re.IGNORECASE | re.DOTALL
-        ).strip()
-
-    return summary, proposed_name
 
 
 def save_analysis_results(

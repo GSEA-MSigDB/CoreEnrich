@@ -49,6 +49,9 @@ dependencies = [
     "numexpr>=2.8.0"
 ]
 
+[project.scripts]
+coreenrich-skill = "coreenrich.claude_skill:main"
+
 [project.optional-dependencies]
 dev = [
     "black==24.10.0",

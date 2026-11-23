@@ -18,6 +18,8 @@ from coreenrich.promptTemplates import (
 from coreenrich.reportFormat import format_text
 from coreenrich.response_utils import (
     extract_finish_reason,
+    extract_proposed_name,
+    extract_summary_from_response,
     is_length_truncated,
     mark_completion,
     process_model_response,
@@ -222,6 +224,27 @@ def test_unclosed_think_tag_does_not_delete_the_answer():
     )
     assert "TP53 regulates apoptosis." in parsed["response"]
     assert parsed["reasoning"] == "TP53"
+
+
+def test_report_summary_parsers_keep_the_application_contract():
+    assert (
+        extract_summary_from_response("Cluster_0 Summary: DNA repair.", "Cluster_0")
+        == "DNA repair."
+    )
+    assert (
+        extract_summary_from_response("cluster_0   summary: DNA repair.", "Cluster_0")
+        == "DNA repair."
+    )
+    untouched = "  Cluster_0 Summary: DNA repair."
+    assert extract_summary_from_response(untouched, "Cluster_0") == untouched.strip()
+    summary, proposed = extract_proposed_name(
+        "SET_A Summary:\nRepair is coordinated.\nProposed Name: DNA_REPAIR"
+    )
+    assert proposed == "DNA_REPAIR"
+    assert extract_summary_from_response(summary, "SET_A") == "Repair is coordinated."
+    no_name, empty = extract_proposed_name("No label here.")
+    assert no_name == "No label here."
+    assert empty == ""
 
 
 def test_numbered_report_text_becomes_a_list():

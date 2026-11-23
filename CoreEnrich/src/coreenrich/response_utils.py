@@ -403,3 +403,32 @@ def mark_completion(processed: dict, response_obj) -> dict:
     else:
         processed.pop("incomplete", None)
     return processed
+
+
+def extract_summary_from_response(response_text: str, cluster_key: str) -> str:
+    """Drop a leading "<cluster> Summary:" label from a summary response."""
+    summary_prefix_pattern = rf"^{re.escape(cluster_key)}\s*Summary:\s*"
+    return re.sub(
+        summary_prefix_pattern, "", response_text, flags=re.IGNORECASE
+    ).strip()
+
+
+def extract_proposed_name(response_text: str) -> tuple[str, str]:
+    """Split a trailing "Proposed Name:" line from an annotation summary.
+
+    Returns ``(summary, proposed_name)``. ``proposed_name`` is empty when the
+    response has no such line.
+    """
+    proposed_name = ""
+    summary = response_text
+
+    proposed_name_match = re.search(
+        r"Proposed Name:\s*(.*)", response_text, re.IGNORECASE | re.DOTALL
+    )
+    if proposed_name_match:
+        proposed_name = proposed_name_match.group(1).strip()
+        summary = re.sub(
+            r"Proposed Name:\s*.*", "", summary, flags=re.IGNORECASE | re.DOTALL
+        ).strip()
+
+    return summary, proposed_name

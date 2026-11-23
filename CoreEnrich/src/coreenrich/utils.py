@@ -20,15 +20,27 @@ from coreenrich.lea_paths import (
     write_humannet_stamp,
 )
 
-import igraph as ig
-import leidenalg
+try:
+    import igraph as ig
+except ImportError:  # HumanNet communities are optional for the skill sandbox.
+    ig = None
+try:
+    import leidenalg
+except ImportError:
+    leidenalg = None
+try:
+    import networkx as nx
+except ImportError:
+    nx = None
+try:
+    import requests
+except ImportError:
+    requests = None
 import matplotlib
 matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
-import networkx as nx
 import numpy as np
 import pandas as pd
-import requests
 from coreenrich.lea_io import diag, transcript
 from coreenrich.resource_limits import (
     CLUSTER_MAX_HARD,
@@ -119,8 +131,11 @@ def _download_file_with_ssl_fallback(
     partial = destination.with_suffix(destination.suffix + ".part")
     partial.unlink(missing_ok=True)
     req = urllib.request.Request(url)
+    # Honor HTTP(S)_PROXY so a sandboxed Claude Code session can reach an
+    # allowed host. urlopen() does not consult those variables.
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=120) as response:
+        with opener.open(req, timeout=120) as response:
             raw_length = response.headers.get("Content-Length")
             if raw_length:
                 try:
@@ -551,7 +566,7 @@ def download_humannet(cache_dir: str | None = None) -> str:
     return str(tsv)
 
 
-def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
+def load_humannet_graph(cache_dir: str | None = None) -> "ig.Graph":
     """
     Load HumanNet network into an igraph graph with caching.
     Only loads the network once per run.
@@ -564,6 +579,10 @@ def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
     """
     global _HUMANNET_GRAPH, _HUMANNET_SESSION
 
+    if ig is None:
+        raise ImportError(
+            "python-igraph is not installed, so HumanNet clustering is unavailable."
+        )
     session_id = begin_network_session() if cache_dir is None else None
     if _HUMANNET_GRAPH is not None and _HUMANNET_SESSION == session_id:
         return _HUMANNET_GRAPH
@@ -614,7 +633,7 @@ def load_humannet_graph(cache_dir: str | None = None) -> ig.Graph:
 
 def visualize_subclusters(
     cluster_id: str,
-    subgraph: ig.Graph,
+    subgraph: "ig.Graph",
     communities: list,
     genes_not_in_network: set,
     output_dir: str | None = None,
@@ -623,6 +642,9 @@ def visualize_subclusters(
     """
     Visualize subclusters with per-subcluster coloring and gene labels.
     """
+    if nx is None:
+        diag("networkx is not installed; skipping the subcluster drawing.")
+        return
     output_dir = output_dir or _default_plot_dir()
     os.makedirs(output_dir, exist_ok=True)
 
@@ -921,7 +943,7 @@ def cap_network_communities(
 def subcluster_genes(
     cluster_id: str,
     core_genes: dict,
-    humannet_graph: ig.Graph = None,
+    humannet_graph: "ig.Graph | None" = None,
     max_subclusters: int = 3,
     allow_semantic_fallback: bool = True,
     seed: int = 42,
@@ -1014,6 +1036,8 @@ def subcluster_genes(
         )
 
     try:
+        if leidenalg is None:
+            raise ImportError("leidenalg is not installed.")
         partition = leidenalg.find_partition(
             subgraph,
             leidenalg.RBConfigurationVertexPartition,
@@ -1577,6 +1601,18 @@ def get_gene_summaries(
     gene_list = [str(gene) for gene in genes]
     summaries = {}
     mode = (geneinfo or "full").strip().lower()
+    if requests is None and mode != "none":
+        result = {gene: ANNOTATION_UNAVAILABLE for gene in gene_list}
+        status = {
+            "service": "MyGene.info",
+            "status": "unavailable",
+            "reason": "The requests package is not installed.",
+            "requested_genes": len(gene_list),
+            "annotated_genes": 0,
+            "unavailable_genes": len(gene_list),
+            "failures": ["requests is not installed"],
+        }
+        return (result, status) if return_status else result
     if mode == "none":
         result = {gene: "" for gene in gene_list}
         status = {

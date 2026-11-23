@@ -144,6 +144,15 @@ Use `--force` to redo clusters that already have a self-assessment. The source
 run folder must still contain gene context (`Cluster_Data.json` for LEA/Annotate,
 or the LERA residual cluster JSON files).
 
+## Claude skill
+
+This repository includes a Claude Agent Skill at `.claude/skills/coreenrich/`.
+Claude Code loads that skill from the checkout. CoreEnrich parses, filters,
+clusters, and renders the HTML report. Claude writes each cluster interpretation.
+The prepare, answer, and submit loop is in `.claude/skills/coreenrich/SKILL.md`.
+The first run installs the scientific packages into `~/.coreenrich/skill-venv`
+when they are missing and PyPI is reachable.
+
 ## Model Manager
 
 **Model Manager → Manage Cached Models…** opens a dialog where you can:

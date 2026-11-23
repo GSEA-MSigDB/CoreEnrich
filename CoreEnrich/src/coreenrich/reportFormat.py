@@ -7,9 +7,17 @@ template used to generate the final report pages.
 import html as html_lib
 import re
 
-import markdown2
-from jinja2 import Environment, select_autoescape
-from markupsafe import Markup
+try:
+    import markdown2
+except ImportError:
+    markdown2 = None
+try:
+    from jinja2 import Environment, select_autoescape
+    from markupsafe import Markup
+except ImportError:
+    Environment = None
+    select_autoescape = None
+    Markup = None
 
 from coreenrich.html_safety import sanitize_markdown_html
 
@@ -329,10 +337,17 @@ def _balanced_boxed_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+def _plain_format_text(text: str) -> str:
+    """Escape report text when Markdown libraries are not installed."""
+    return html_lib.escape(str(text)).replace("\n", "<br>\n")
+
+
 def format_text(text):
     """Formats Markdown and handles the special \\boxed{} case."""
     if not text:
         return ""
+    if markdown2 is None or Markup is None:
+        return _plain_format_text(text)
 
     text = str(text)
     boxed_parts: list[str] = []
@@ -369,6 +384,34 @@ def get_jinja_environment():
     return _JINJA_ENV
 
 
+def _plain_report(combined_data) -> str:
+    """Readable HTML report that uses only the Python standard library."""
+    data = combined_data or {}
+    parts = [
+        "<!DOCTYPE html>",
+        "<html lang=\"en\"><head><meta charset=\"utf-8\">",
+        "<title>Analysis Results</title></head><body>",
+        "<h1>Results summary</h1>",
+        "<h2>Overall themes</h2>",
+        f"<div>{_plain_format_text(data.get('themes') or '')}</div>",
+        "<h2>Cluster summaries</h2>",
+    ]
+    analysis = data.get("analysis") or {}
+    if isinstance(analysis, dict):
+        for key, cluster in analysis.items():
+            cluster = cluster if isinstance(cluster, dict) else {}
+            parts.append(f"<h3>{html_lib.escape(str(key))}</h3>")
+            proposed = cluster.get("proposed_name") or ""
+            if proposed:
+                parts.append(f"<p><strong>Name:</strong> {html_lib.escape(str(proposed))}</p>")
+            parts.append(f"<div>{_plain_format_text(cluster.get('summary') or '')}</div>")
+            response = cluster.get("integration_response") or cluster.get("response") or ""
+            parts.append("<h4>Response</h4>")
+            parts.append(f"<div>{_plain_format_text(response)}</div>")
+    parts.append("</body></html>")
+    return "\n".join(parts)
+
+
 def generate_report(combined_data):
     """
     Generate an HTML report from analysis results.
@@ -383,6 +426,8 @@ def generate_report(combined_data):
     Returns:
         str: HTML report content
     """
+    if Environment is None:
+        return _plain_report(combined_data)
     env = get_jinja_environment()
     template = env.from_string(_HTML_TEMPLATE)
     return template.render(data=combined_data)
