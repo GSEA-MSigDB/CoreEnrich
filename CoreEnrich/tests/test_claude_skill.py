@@ -185,8 +185,15 @@ def test_skill_bootstrap_splits_required_and_optional_packages():
     assert module.modules_for_command(["coreenrich_skill.py", "--help"]) == ()
     requirements = (SCRIPT.parent / "requirements.txt").read_text(encoding="utf-8")
     assert "python-igraph" in requirements
+    assert "--hash=sha256:" in requirements
     assert "llama" not in requirements.lower()
     assert "pyside" not in requirements.lower()
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "--require-hashes" in source
+    assert '--only-binary",' in source or "--only-binary" in source
+    assert ":all:" in source
+    assert "shutil.which" in source
+    assert (SCRIPT.parent / "requirements.in").is_file()
 
 
 def test_skill_manifest_matches_the_directory_and_spec():
@@ -205,6 +212,10 @@ def test_skill_manifest_matches_the_directory_and_spec():
     assert 1 <= len(description.group(1)) <= 1024
     assert not description.group(1).startswith(("I ", "You "))
     assert len(compatibility.group(1)) <= 500
+    assert "hash-locked" in compatibility.group(1).lower() or "hash-locked" in body.lower()
+    assert "3.11" in compatibility.group(1)
+    assert "3.12" in compatibility.group(1)
+    assert "CPython 3.11" in compatibility.group(1) or "requires CPython 3.11" in compatibility.group(1)
     assert "references/methods.md" in body
     assert "reference/methods.md" not in body
     assert (SKILL / "references" / "methods.md").is_file()
@@ -230,6 +241,21 @@ def test_existing_session_requires_force(tmp_path):
     with pytest.raises(InputValidationError, match="already exists"):
         ensure_session_available(session_dir, False)
     ensure_session_available(session_dir, True)
+
+
+def test_start_session_clears_stale_response_for_reused_task_ids(tmp_path):
+    params = _params(tmp_path)
+    session_dir = tmp_path / "session"
+    first = start_session(session_dir, params, _lea_clusters())
+    task_id = first["queue"][0]["id"]
+    response = Path(session_dir) / "skill_task" / "response.md"
+    response.write_text("STALE_RESPONSE_FROM_PRIOR_RUN\n", encoding="utf-8")
+    (Path(session_dir) / "skill_task" / "task_id.txt").write_text(
+        task_id + "\n", encoding="utf-8"
+    )
+    second = start_session(session_dir, params, _lea_clusters())
+    assert second["queue"][0]["id"] == task_id
+    assert response.read_text(encoding="utf-8").strip() == ""
 
 
 def test_lea_session_chains_prompts_and_renders_a_report(tmp_path):
@@ -356,6 +382,7 @@ def test_annotate_session_integrates_subclusters(tmp_path):
     clusters = {
         "SET_A": {
             "gene_sets": ["SET_A"],
+            "description": "Curated DNA repair set",
             "gene_count": 2,
             "core_genes": {"TP53": "tumor suppressor", "MDM2": "regulates TP53"},
         }
@@ -399,6 +426,9 @@ def test_annotate_session_integrates_subclusters(tmp_path):
     assert "DNA_REPAIR_UNIQUE" in html
     assert "Repair signaling is coordinated through TP53." in html
     assert session["analysis"]["SET_A"]["proposed_name"] == "DNA_REPAIR_UNIQUE"
+    report_json = json.loads(html_path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert report_json["set_name"] == "SET_A"
+    assert report_json["set_description"] == "Curated DNA repair set"
 
 
 def test_write_gmt_round_trip(tmp_path):

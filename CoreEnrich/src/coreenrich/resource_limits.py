@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import operator
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -16,6 +17,8 @@ ZIP_MAX_MEMBERS = 10_000
 ZIP_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 ZIP_MAX_RATIO = 100.0
 ZIP_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+GSEA_DISCOVERY_MAX_FILES = 10_000
+GSEA_DISCOVERY_MAX_DEPTH = 64
 
 XML_MAX_BYTES = 64 * 1024 * 1024
 XML_MAX_ELEMENTS = 500_000
@@ -56,6 +59,38 @@ class ResourceLimitError(ValueError):
     """Raised when an input or run exceeds a configured resource ceiling."""
 
 
+def checked_product(
+    *dimensions: int,
+    limit: int | None = None,
+    label: str = "Matrix",
+) -> int:
+    """Return a dimension product after enforcing a dense-allocation ceiling."""
+    try:
+        parsed = [operator.index(value) for value in dimensions]
+        parsed_limit = operator.index(MATRIX_MAX_CELLS if limit is None else limit)
+    except TypeError as exc:
+        raise ResourceLimitError(
+            f"{label} dimensions and limit must be integers."
+        ) from exc
+    if not parsed:
+        raise ResourceLimitError(f"{label} must have at least one dimension.")
+    if any(value < 0 for value in parsed):
+        raise ResourceLimitError(f"{label} dimensions must not be negative.")
+    if parsed_limit < 1:
+        raise ResourceLimitError(f"{label} cell limit must be positive.")
+
+    product = 1
+    for value in parsed:
+        product *= value
+    if product > parsed_limit:
+        shape = " x ".join(f"{value:,}" for value in parsed)
+        raise ResourceLimitError(
+            f"{label} would materialize {product:,} cells ({shape}); maximum is "
+            f"{parsed_limit:,}. Reduce the input dimensions."
+        )
+    return product
+
+
 @dataclass
 class RunBudget:
     max_calls: int = LLM_MAX_CALLS
@@ -93,6 +128,21 @@ class RunBudget:
             raise ResourceLimitError(
                 "The next model request could exceed the cumulative "
                 f"{self.max_total_tokens} token budget."
+            )
+
+    @property
+    def remaining_calls(self) -> int:
+        return max(0, int(self.max_calls) - int(self.calls))
+
+    def check_stage_capacity(self, stage: str, required_calls: int) -> None:
+        """Require capacity for one already-materialized inference stage."""
+        self._check_state()
+        required = max(0, int(required_calls))
+        remaining = self.remaining_calls
+        if required > remaining:
+            raise ResourceLimitError(
+                f"Stage {stage!r} requires {required} model calls, but only "
+                f"{remaining} calls remain."
             )
 
     def consume(self) -> None:
@@ -173,6 +223,12 @@ def run_cancellation_event() -> threading.Event | None:
 def ensure_llm_token_capacity(requested_tokens: int) -> None:
     if _ACTIVE_BUDGET is not None:
         _ACTIVE_BUDGET.check_token_capacity(requested_tokens)
+
+
+def ensure_stage_call_capacity(stage: str, required_calls: int) -> None:
+    """Check only the next stage after its pending jobs are materialized."""
+    if _ACTIVE_BUDGET is not None:
+        _ACTIVE_BUDGET.check_stage_capacity(stage, required_calls)
 
 
 def record_llm_usage(usage: dict | None) -> None:
@@ -260,6 +316,7 @@ def enforce_zip_limits(
     max_members: int = ZIP_MAX_MEMBERS,
     max_uncompressed: int = ZIP_MAX_UNCOMPRESSED_BYTES,
     max_ratio: float = ZIP_MAX_RATIO,
+    max_depth: int = GSEA_DISCOVERY_MAX_DEPTH,
 ) -> zipfile.ZipFile:
     path = Path(zip_path)
     if path.stat().st_size > max_archive_bytes:
@@ -278,6 +335,18 @@ def enforce_zip_limits(
             )
         total = 0
         for info in infos:
+            depth = len(
+                [
+                    part
+                    for part in info.filename.replace("\\", "/").split("/")
+                    if part and part != "."
+                ]
+            )
+            if depth > max_depth:
+                raise ResourceLimitError(
+                    f"ZIP member {info.filename!r} has depth {depth}; "
+                    f"maximum is {max_depth}."
+                )
             if info.is_dir() or info.filename.endswith("/"):
                 continue
             ratio = _zip_member_ratio(info)
@@ -306,6 +375,7 @@ def extract_zip_limited(
     max_members: int = ZIP_MAX_MEMBERS,
     max_uncompressed: int = ZIP_MAX_UNCOMPRESSED_BYTES,
     max_ratio: float = ZIP_MAX_RATIO,
+    max_depth: int = GSEA_DISCOVERY_MAX_DEPTH,
 ) -> Path:
     dest = Path(dest_dir).resolve()
     dest.mkdir(parents=True, exist_ok=True)
@@ -316,6 +386,7 @@ def extract_zip_limited(
         max_members=max_members,
         max_uncompressed=max_uncompressed,
         max_ratio=max_ratio,
+        max_depth=max_depth,
     ) as zf:
         for info in zf.infolist():
             if is_unsafe_member(info.filename):

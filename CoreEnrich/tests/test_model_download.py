@@ -430,6 +430,16 @@ def test_explicit_revision_wins_over_refs_main(cache_root: Path):
     ref = repo / "refs" / "main"
     ref.parent.mkdir(parents=True)
     ref.write_text(other, encoding="utf-8")
+    stat_result = current.stat()
+    assert model_catalog.save_downloaded_model_path(
+        repo_id,
+        str(current),
+        filename=filename,
+        revision=pinned,
+        sha256=hashlib.sha256(b"pinned").hexdigest(),
+        size=stat_result.st_size,
+        mtime_ns=stat_result.st_mtime_ns,
+    )
 
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(cache_root), revision=pinned

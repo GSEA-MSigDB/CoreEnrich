@@ -1,7 +1,7 @@
 import pytest
 
 from coreenrich.resource_limits import ResourceLimitError
-from coreenrich.llama_fit import TemporaryNctxError
+from coreenrich.llama_fit import TemporaryNctxError, fit_cache_key_for_artifact
 from coreenrich.runtime import (
     _attempt_stepdown_and_retry_llama,
     _ensure_clean_llama_client,
@@ -36,6 +36,11 @@ class _FakeLlama:
 
     def close(self):
         self.closed = True
+
+
+FIT_CACHE_KEY = fit_cache_key_for_artifact(
+    "owner/model", "model.gguf", "a" * 40, "b" * 64
+)
 
 
 class _TokenClient:
@@ -297,6 +302,7 @@ def test_ensure_nctx_jumps_to_covering_candidate(monkeypatch):
     class Client:
         def __init__(self):
             self._current_fit = {"n_ctx": 8960, "n_gpu_layers": 49}
+            self.fit_cache_key = FIT_CACHE_KEY
             self.recreate_kwargs = None
 
         def n_ctx(self):
@@ -355,6 +361,7 @@ def test_ensure_nctx_recreates_with_viable_lower_layer_plan(monkeypatch):
     class Client:
         def __init__(self):
             self._current_fit = {"n_ctx": 1024, "n_gpu_layers": 16}
+            self.fit_cache_key = FIT_CACHE_KEY
             self.recreate_kwargs = None
 
         def n_ctx(self):
@@ -644,6 +651,7 @@ def test_generate_chat_response_switches_candidate_when_output_window_is_below_r
         def __init__(self):
             self.repo_id = "owner/model"
             self._current_fit = {"n_ctx": 512, "n_gpu_layers": 16}
+            self.fit_cache_key = FIT_CACHE_KEY
             self.last_kwargs = None
             self.chat_template_kwargs = {}
 
@@ -704,6 +712,7 @@ def test_generate_chat_response_retries_length_truncation_with_larger_nctx(
         def __init__(self):
             self.repo_id = "owner/model"
             self._current_fit = {"n_ctx": 2048, "n_gpu_layers": 16}
+            self.fit_cache_key = FIT_CACHE_KEY
             self.calls = []
             self.chat_template_kwargs = {}
 
@@ -782,6 +791,7 @@ def test_generate_chat_response_length_retry_grows_by_completion_reserve(
         def __init__(self):
             self.repo_id = "owner/model"
             self._current_fit = {"n_ctx": 2048, "n_gpu_layers": 16}
+            self.fit_cache_key = FIT_CACHE_KEY
             self.calls = []
             self.chat_template_kwargs = {}
 

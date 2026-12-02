@@ -3,12 +3,19 @@ name: supported install and tests
 on:
   workflow_dispatch:
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Immutable git commit SHA or tag to check out
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  group: tests-${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,6 +37,9 @@ jobs:
         working-directory: CoreEnrich
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           version: "0.11.32"
@@ -78,6 +88,9 @@ jobs:
         working-directory: CoreEnrich
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           version: "0.11.32"
@@ -95,6 +108,13 @@ jobs:
           verify-lock-metadata
           --project-root .
           --metadata build_scripts/release-lock-metadata.json
+      - name: Verify release version sources agree
+        working-directory: ${{ github.workspace }}
+        run: >-
+          uv run --directory CoreEnrich --no-sync python
+          build_scripts/release_integrity.py
+          verify-versions
+          --repository-root ..
       - name: Lint for correctness errors
         run: uv run --no-sync ruff check src tests build_scripts
       - name: Check deferred imports are bundled
@@ -122,11 +142,67 @@ jobs:
             --file ../security/dependency-audit-exceptions.json -- \
             pip-audit --strict --no-deps --disable-pip \
               --requirement "${RUNNER_TEMP}/runtime-requirements.txt"
-      - name: Build and import wheel
+      - name: Build wheel and sdist, then smoke the installed package
         run: |
-          uv build --wheel --no-build-isolation
+          rm -rf dist
+          uv build --no-build-isolation
+          python - <<'PY'
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, wheels
+          assert len(sdists) == 1, sdists
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = set(archive.namelist())
+          assert any(name.endswith("coreenrich/data/tiktoken/9b5ad71b2ce5302211f9c61530b329a4922fc6a4") for name in names), sorted(names)
+          assert any(name.endswith(".dist-info/entry_points.txt") for name in names)
+          assert any(name.endswith(".dist-info/licenses/LICENSE") or "/licenses/LICENSE" in name for name in names), sorted(n for n in names if "licen" in n.lower() or n.endswith("LICENSE"))
+          metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+          meta_text = zipfile.ZipFile(wheels[0]).read(metadata).decode("utf-8")
+          for needle in (
+              "Name: coreenrich",
+              "Version: 0.1",
+              "Requires-Python: >=3.11,<3.12",
+              "Project-URL:",
+              "Classifier:",
+          ):
+              assert needle in meta_text, needle
+          assert "GSEA-MSigDB" in meta_text
+          assert "Summary:" in meta_text and "CoreEnrich Project" not in meta_text
+
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              sdist_names = set(archive.getnames())
+          assert any(name.endswith("/LICENSE") for name in sdist_names), sorted(sdist_names)[:20]
+          assert any(name.endswith("/README.md") for name in sdist_names)
+          print("PACKAGE_ARTIFACT_OK=1")
+          PY
           uv venv "${RUNNER_TEMP}/wheel-smoke" --python 3.11.15
           uv pip install --no-deps \
             --python "${RUNNER_TEMP}/wheel-smoke/bin/python" dist/*.whl
-          "${RUNNER_TEMP}/wheel-smoke/bin/python" -c \
-            "import coreenrich; print(coreenrich.__version__)"
+          "${RUNNER_TEMP}/wheel-smoke/bin/python" - <<'PY'
+          import importlib.metadata
+          import coreenrich
+          from importlib.resources import files
+
+          assert coreenrich.__version__ == "0.1"
+          dist = importlib.metadata.distribution("coreenrich")
+          eps = {ep.name: ep.value for ep in dist.entry_points}
+          for name in (
+              "coreenrich",
+              "coreenrich-runtime",
+              "coreenrich-self-assess",
+              "coreenrich-skill",
+              "coreenrich-gui",
+          ):
+              assert name in eps, eps
+          vocab = files("coreenrich") / "data" / "tiktoken" / "9b5ad71b2ce5302211f9c61530b329a4922fc6a4"
+          assert vocab.is_file(), vocab
+          print("INSTALLED_PACKAGE_SMOKE_OK=1")
+          PY
+          "${RUNNER_TEMP}/wheel-smoke/bin/coreenrich-skill" --help
+          "${RUNNER_TEMP}/wheel-smoke/bin/coreenrich" --help

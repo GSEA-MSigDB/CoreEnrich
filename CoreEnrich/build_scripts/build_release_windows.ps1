@@ -279,18 +279,34 @@ function Find-LocalVulkanSdk {
     return $null
 }
 
-$VulkanSdkDir = Find-LocalVulkanSdk
-if ([string]::IsNullOrWhiteSpace($VulkanSdkDir)) {
+$RequirePinnedVulkan = ($env:COREENRICH_REQUIRE_PINNED_VULKAN -eq "1")
+$VulkanSdkDir = $null
+if (-not $RequirePinnedVulkan) {
+    $VulkanSdkDir = Find-LocalVulkanSdk
+}
+if ($RequirePinnedVulkan -or [string]::IsNullOrWhiteSpace($VulkanSdkDir)) {
     $VulkanUrl = $env:VULKAN_SDK_URL
     $VulkanSha = $env:VULKAN_SDK_SHA256
-    if ([string]::IsNullOrWhiteSpace($VulkanUrl)) {
+    if ($RequirePinnedVulkan) {
+        $VulkanUrl = [string]$ReleasePins.vulkan_windows.url
+        $VulkanSha = [string]$ReleasePins.vulkan_windows.sha256
+        Invoke-Native "require committed Vulkan download pin" {
+            & $HostPython $IntegrityScript require-vulkan-pin `
+                --url="$($env:VULKAN_SDK_URL)" `
+                --sha256="$($env:VULKAN_SDK_SHA256)" `
+                --committed-only
+        }
+    }
+    elseif ([string]::IsNullOrWhiteSpace($VulkanUrl)) {
         $VulkanUrl = [string]$ReleasePins.vulkan_windows.url
     }
-    if ([string]::IsNullOrWhiteSpace($VulkanSha)) {
+    if (-not $RequirePinnedVulkan -and [string]::IsNullOrWhiteSpace($VulkanSha)) {
         $VulkanSha = [string]$ReleasePins.vulkan_windows.sha256
     }
-    Invoke-Native "require pinned Vulkan download" {
-        & $HostPython $IntegrityScript require-vulkan-pin --url="$VulkanUrl" --sha256="$VulkanSha"
+    if (-not $RequirePinnedVulkan) {
+        Invoke-Native "require pinned Vulkan download" {
+            & $HostPython $IntegrityScript require-vulkan-pin --url="$VulkanUrl" --sha256="$VulkanSha"
+        }
     }
     Write-Host "Downloading pinned Vulkan SDK installer..."
     $InstallerPath = Join-Path $env:TEMP "vulkan-sdk-pinned.exe"
@@ -431,6 +447,23 @@ try {
     Invoke-Native "verify CycloneDX SBOM" {
         & $PythonBin $IntegrityScript verify-sbom --sbom $SbomPath `
             --lock $UvLock --requirements $RuntimeRequirements
+    }
+    $NoticesDir = Join-Path $DistDir "third_party_notices"
+    Invoke-Native "write third-party notices bundle" {
+        & $PythonBin $IntegrityScript write-notices --out $NoticesDir `
+            --requirements $RuntimeRequirements
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:COREENRICH_RELEASE_SHA)) {
+        if ([string]::IsNullOrWhiteSpace($env:COREENRICH_RELEASE_TAG)) {
+            Write-Error "COREENRICH_RELEASE_TAG is required when COREENRICH_RELEASE_SHA is set."
+        }
+        $SourceMeta = Join-Path $DistDir "release-source.json"
+        Invoke-Native "write immutable release source metadata" {
+            & $PythonBin $IntegrityScript write-source-metadata `
+                --out $SourceMeta `
+                --commit-sha $env:COREENRICH_RELEASE_SHA `
+                --tag $env:COREENRICH_RELEASE_TAG
+        }
     }
     $ManifestPath = Join-Path $DistDir "release-manifest.json"
     Invoke-Native "write release manifest" {

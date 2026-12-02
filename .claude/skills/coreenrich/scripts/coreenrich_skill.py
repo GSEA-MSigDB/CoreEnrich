@@ -2,14 +2,18 @@
 """Launch the CoreEnrich skill and install its scientific packages when needed.
 
 The first run that lacks those packages creates ``~/.coreenrich/skill-venv``
-and installs ``requirements.txt`` there. Python 3.11 or 3.12 is required for
-that install. A later run reuses the environment.
+and installs the hash-locked ``requirements.txt`` there. Python 3.11 or 3.12
+is required for that install. A later run reuses the environment.
+
+The full CoreEnrich application package requires CPython 3.11 only; this
+bootstrap intentionally allows 3.12 so Claude skill hosts can use either.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -91,9 +95,12 @@ def _add_checkout_to_path() -> None:
 
 
 def _supported_interpreter(executable: str) -> bool:
+    path = Path(executable)
+    if not path.is_file():
+        return False
     try:
         completed = subprocess.run(
-            [executable, "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+            [str(path), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
             check=False,
             capture_output=True,
             text=True,
@@ -103,10 +110,21 @@ def _supported_interpreter(executable: str) -> bool:
     return completed.returncode == 0 and completed.stdout.strip() in {"3.11", "3.12"}
 
 
+def _absolute_interpreter(executable: str) -> str | None:
+    path = Path(executable)
+    if path.is_file():
+        resolved = str(path.resolve())
+        return resolved if _supported_interpreter(resolved) else None
+    located = shutil.which(executable)
+    if not located:
+        return None
+    resolved = str(Path(located).resolve())
+    return resolved if _supported_interpreter(resolved) else None
+
+
 def _find_supported_python() -> str | None:
     if sys.version_info[:2] in _SUPPORTED_PYTHONS:
-        return sys.executable
-    names = ["python3.12", "python3.11", "python"]
+        return str(Path(sys.executable).resolve())
     if sys.platform == "win32":
         for version in ("3.12", "3.11"):
             try:
@@ -119,11 +137,14 @@ def _find_supported_python() -> str | None:
             except OSError:
                 continue
             executable = completed.stdout.strip()
-            if completed.returncode == 0 and executable and _supported_interpreter(executable):
-                return executable
-    for name in names:
-        if _supported_interpreter(name):
-            return name
+            if completed.returncode == 0 and executable:
+                resolved = _absolute_interpreter(executable)
+                if resolved:
+                    return resolved
+    for name in ("python3.12", "python3.11", "python"):
+        resolved = _absolute_interpreter(name)
+        if resolved:
+            return resolved
     return None
 
 
@@ -157,6 +178,10 @@ def _interpreter_missing(python: str, names: tuple[str, ...]) -> list[str]:
 
 
 def _install_requirements(python: str, venv: Path) -> bool:
+    requirements = _requirements_file()
+    if not requirements.is_file():
+        sys.stderr.write(f"Missing hash-locked requirements file: {requirements}\n")
+        return False
     venv.parent.mkdir(parents=True, exist_ok=True)
     created = subprocess.run(
         [python, "-m", "venv", str(venv)],
@@ -174,19 +199,12 @@ def _install_requirements(python: str, venv: Path) -> bool:
         "pip",
         "install",
         "--disable-pip-version-check",
+        "--require-hashes",
+        "--only-binary",
+        ":all:",
+        "-r",
+        str(requirements),
     ]
-    for package in (
-        "numpy",
-        "pandas",
-        "scipy",
-        "scikit-learn",
-        "matplotlib",
-        "pillow",
-        "python-igraph",
-        "leidenalg",
-    ):
-        command.extend(["--only-binary", package])
-    command.extend(["-r", str(_requirements_file())])
     installed = subprocess.run(
         command,
         check=False,

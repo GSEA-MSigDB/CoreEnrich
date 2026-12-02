@@ -13,6 +13,12 @@ import sys
 import threading
 
 
+def _ensure_worker_stdio() -> None:
+    from coreenrich.lea_io import ensure_stdio_streams
+
+    ensure_stdio_streams()
+
+
 def _emit(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
@@ -28,7 +34,23 @@ def _watch_cancel(cancel_event: threading.Event) -> None:
         return
 
 
+def protocol_smoke_main() -> int:
+    """Exercise the real worker JSON protocol without network or model access."""
+    _ensure_worker_stdio()
+    _emit(
+        {
+            "event": "smoke",
+            "protocol": 1,
+            "marker": "DOWNLOAD_WORKER_STDOUT_OK=1",
+        }
+    )
+    sys.stderr.write("DOWNLOAD_WORKER_STDERR_OK=1\n")
+    sys.stderr.flush()
+    return 0
+
+
 def main() -> int:
+    _ensure_worker_stdio()
     raw = os.environ.get("COREENRICH_DOWNLOAD_JOB") or ""
     try:
         job = json.loads(raw)

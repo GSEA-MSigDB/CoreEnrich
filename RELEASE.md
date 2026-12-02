@@ -1,23 +1,32 @@
 # CoreEnrich release runbook
 
-Publish the Windows and macOS application archives produced by the release
-workflow. Do not distribute raw PyInstaller output.
+Publish only the signed Windows/macOS archives. Do not distribute raw PyInstaller output.
 
 ## 1. Version and pins
 
-1. Set the version in `CoreEnrich/pyproject.toml` and
-   `CoreEnrich/src/coreenrich/version.py`.
-2. Change runtime dependencies in `pyproject.toml`. The frozen build installs
-   from the requirement files under `CoreEnrich/build_scripts/` with pip.
-3. If `llama-cpp-python` changes, update the sdist URL, version, and SHA-256
-   in `build_scripts/release_pins.json`.
-4. If the macOS standalone Python changes, update both architecture assets
-   and SHA-256 values in `release_pins.json`.
-5. Windows builds use a local Vulkan SDK if present; otherwise they download
-   the installer URL/SHA-256 from repository variables or `release_pins.json`.
+1. Set version in `CoreEnrich/pyproject.toml` and `CoreEnrich/src/coreenrich/version.py`.
+2. Keep version fields aligned in:
+   `CoreEnrich/build_scripts/CoreEnrich.spec`,
+   `CoreEnrich/build_scripts/file_version_info.txt`,
+   `.claude/skills/coreenrich/SKILL.md`.
+3. If `llama-cpp-python` changes, update URL/version/SHA-256 in `build_scripts/release_pins.json`.
+4. If macOS standalone Python changes, update assets and SHA-256 values in `build_scripts/release_pins.json`.
+5. Signed Windows builds use the committed Vulkan installer pin in `build_scripts/release_pins.json`.
+Use CPython 3.11 for Windows freeze. macOS uses the pinned standalone Python from `build_scripts/release_pins.json`.
 
-Use CPython 3.11 for the Windows freeze. macOS downloads the pinned
-standalone 3.11 from `release_pins.json`.
+### Lock regeneration
+
+After changing `CoreEnrich/pyproject.toml`, `CoreEnrich/uv.lock`, `build_scripts/release_pins.json`,
+or exported requirement lock files, refresh lock metadata:
+
+```console
+python CoreEnrich/build_scripts/release_integrity.py write-lock-metadata \
+  --project-root CoreEnrich \
+  --out CoreEnrich/build_scripts/release-lock-metadata.json
+```
+
+CI runs `verify-lock-metadata`. Skill packages are hash-locked separately in
+`.claude/skills/coreenrich/scripts/requirements.txt`.
 
 ## 2. Build
 
@@ -31,20 +40,20 @@ From `CoreEnrich/`:
 bash build_scripts/build_release_macos.sh
 ```
 
-Each script creates a venv, installs dependencies with pip, builds
-`llama-cpp-python` with Vulkan (Windows) or Metal (macOS), and runs
-PyInstaller. The macOS app must contain both `arm64` and `x86_64` slices.
+Each script creates a venv, installs dependencies, builds `llama-cpp-python`
+with Vulkan (Windows) or Metal (macOS), and runs PyInstaller.
 
-## 3. Publish
+Local checks without signing secrets:
+`verify-versions`, `verify-lock-metadata`, `write-notices`, and packaging tests in `CoreEnrich/tests/`.
 
-1. Push an annotated `v*` tag for the commit you built.
-2. The release publish workflow builds from that tag.
-3. After both platform jobs succeed, it attaches
-   `CoreEnrich-windows-signed.zip` and `CoreEnrich-macos-signed.tar.gz` (and
-   their `.sha256` files) to a GitHub release.
+## 3. Stage a draft release (manual publish)
+
+1. Create an **annotated** tag that matches the version (for example `v0.1` for `0.1`).
+2. Push the tag. The release workflow tests that commit SHA, builds/signs both platforms,
+   verifies archives and `.sha256`, and stages desktop archives, wheel/sdist, and the skill archive on a **draft** release.
+3. Publish the draft manually after QA.
 
 ## 4. Check the published apps
 
 On clean machines, download the public archives and follow `INSTALL.md`.
-Confirm that the application starts, and that a short local-model run and a
-hosted or `geneinfo=full` run both complete.
+Confirm `.sha256`, app startup, one short local-model run, and one hosted or `geneinfo=full` run.

@@ -12,6 +12,7 @@ import argparse
 import json
 import re
 import sys
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,7 @@ from coreenrich.lea_io import (
     str_to_bool,
 )
 from coreenrich.lea_paths import (
+    atomic_publish_text_pair,
     atomic_write_json,
     atomic_write_text,
     begin_network_session,
@@ -437,9 +439,15 @@ def _write_report(output_dir: str, outfile: str, combined: dict, params) -> str:
             analysis_payload=payload,
         )
     try:
+        payload["generation_id"] = uuid.uuid4().hex
+        json_content = json.dumps(payload, indent=2) + "\n"
         html_content = generate_report(payload)
-        atomic_write_json(Path(output_dir) / f"{outfile}.json", payload)
-        atomic_write_text(Path(output_dir) / f"{outfile}.html", html_content)
+        atomic_publish_text_pair(
+            Path(output_dir) / f"{outfile}.json",
+            json_content,
+            Path(output_dir) / f"{outfile}.html",
+            html_content,
+        )
     except Exception as exc:
         raise OutputWriteError(
             f"Could not write report {outfile!r} in {output_dir}: {exc}"
@@ -478,10 +486,13 @@ def _render_annotate(session: dict) -> None:
         stems[name] = stem
     reports = []
     for name, entry in session["analysis"].items():
+        cluster = (session.get("clusters") or {}).get(name, {})
         combined = {
             "themes_reasoning": "",
             "themes": entry.get("summary") or "Single gene set annotation.",
             "analysis": {name: entry},
+            "set_name": name,
+            "set_description": cluster.get("description", ""),
             "pos_phen": params.pos_phen,
             "neg_phen": params.neg_phen,
         }
@@ -631,6 +642,9 @@ def start_session(
         _seed_annotate(session, clusters, subclusters_by_set or {})
         atomic_write_json(output_dir / "Cluster_Data.json", clusters)
     _fill_forward(session)
+    # New sessions reuse task IDs (t0001…). Clear any leftover skill_task files so
+    # --force cannot submit a stale response.md against the restarted queue.
+    _clear_task_dir(session)
     save_session(session)
     publish_status(session)
     return session
@@ -812,7 +826,7 @@ def _prepare_annotate(params) -> tuple[dict, dict]:
 
     gmt_rows = parse_gmt_file(params.zip)
     clusters = {}
-    for set_name, _description, members in gmt_rows:
+    for set_name, description, members in gmt_rows:
         if option_specs.geneinfo_fetches_annotations(params.geneinfo):
             raw = get_gene_summaries_for_params(members, params)
             if (getattr(params, "geneinfo", "full") or "").strip().lower() == "short":
@@ -824,6 +838,7 @@ def _prepare_annotate(params) -> tuple[dict, dict]:
             core = {gene: "" for gene in members}
         clusters[set_name] = {
             "gene_sets": [set_name],
+            "description": description,
             "gene_count": len(members),
             "core_genes": core,
         }

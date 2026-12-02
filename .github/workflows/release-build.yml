@@ -5,8 +5,23 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release-build.yml"
+      - ".github/workflows/release-publish.yml"
+      - ".github/workflows/pytest.yml"
       - "CoreEnrich/build_scripts/**"
+      - "CoreEnrich/src/**"
+      - "CoreEnrich/tests/**"
+      - "CoreEnrich/assets/**"
       - "CoreEnrich/pyproject.toml"
+      - "CoreEnrich/uv.lock"
+      - "CoreEnrich/LICENSE"
+      - "CoreEnrich/README.md"
+      - ".claude/skills/coreenrich/**"
+      - "LICENSE"
+      - "INSTALL.md"
+      - "PRIVACY.md"
+      - "RELEASE.md"
+      - "THIRD-PARTY.md"
+      - "readme.md"
 
 permissions:
   contents: read
@@ -28,6 +43,8 @@ jobs:
       run:
         working-directory: CoreEnrich
     env:
+      # Unsigned PR/manual builds may use repository pins; signed publication
+      # forces committed pins only in release-publish.yml.
       VULKAN_SDK_URL: ${{ vars.VULKAN_SDK_URL }}
       VULKAN_SDK_SHA256: ${{ vars.VULKAN_SDK_SHA256 }}
     steps:
@@ -39,6 +56,11 @@ jobs:
           version: "0.11.32"
           python-version: "3.11.15"
           enable-cache: false
+      - name: Refuse publication from mutable branch builds
+        shell: bash
+        run: |
+          echo "release-build produces unsigned CI artifacts only."
+          echo "Publication archives require release-publish on an immutable tag."
       - name: Build and smoke frozen application
         shell: pwsh
         run: ./build_scripts/build_release_windows.ps1
@@ -57,6 +79,10 @@ jobs:
           python build_scripts/release_integrity.py verify-manifest `
             --root $verify `
             --manifest (Join-Path $verify "release-manifest.json")
+          python build_scripts/release_integrity.py verify-archive `
+            --archive $archive `
+            --platform windows `
+            --destination (Join-Path $env:RUNNER_TEMP "CoreEnrich-windows-archive-check")
       # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         if: github.event_name != 'pull_request' && github.event.repository.visibility == 'public'
@@ -89,6 +115,10 @@ jobs:
           version: "0.11.32"
           python-version: "3.11.15"
           enable-cache: false
+      - name: Refuse publication from mutable branch builds
+        run: |
+          echo "release-build produces unsigned CI artifacts only."
+          echo "Publication archives require release-publish on an immutable tag."
       - name: Build and smoke frozen application
         run: bash build_scripts/build_release_macos.sh
       - name: Package and re-verify artifact
@@ -103,6 +133,10 @@ jobs:
           python3 build_scripts/release_integrity.py verify-manifest \
             --root "${verify}" \
             --manifest "${verify}/release-manifest.json"
+          python3 build_scripts/release_integrity.py verify-archive \
+            --archive "${archive}" \
+            --platform macos \
+            --destination "${RUNNER_TEMP}/CoreEnrich-macos-archive-check"
       # Artifact attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         if: github.event_name != 'pull_request' && github.event.repository.visibility == 'public'

@@ -43,7 +43,7 @@ These match the CoreEnrich application and CLI defaults. `geneinfo` `short` keep
 
 ## Methods
 
-**lea.** GSEA `.zip` or an extracted folder that contains `results.edb` and its `.rnk` file. Leading-edge genes are filtered, clustered, and interpreted. Direction comes from the majority sign of the ranks. The report is `LEA_Cluster_Analysis.html`.
+**lea.** A standard GSEA output `.zip` or extracted results folder that contains exactly one `results.edb` and its sibling `.rnk` ranked list in the same directory. Ambiguous multi-EDB or multi-RNK trees are rejected. Leading-edge genes are filtered, clustered, and interpreted. Direction comes from the majority sign of the ranks. The report is `LEA_Cluster_Analysis.html`.
 
 **lera.** The same GSEA input plus a `.gct` expression table. Residual genes that are strongly differential and not explained by the leading edge are clustered. The report is `LERA_Analysis.html`.
 
@@ -66,7 +66,7 @@ Reports, `skill_session.json`, and `skill_task/` stay in the `--session` directo
 
 ## Where this skill runs
 
-Claude Code loads this folder from `.claude/skills/` in the project or from `~/.claude/skills/` for the current user. From a checkout, the script adds `CoreEnrich/src` to the import path. The first command creates `~/.coreenrich/skill-venv` and installs the scientific packages when they are not already importable. That install needs Python 3.11 or 3.12 and a network path to PyPI. It does not install the local GGUF stack or the desktop UI.
+Claude Code loads this folder from `.claude/skills/` in the project or from `~/.claude/skills/` for the current user. From a checkout, the script adds `CoreEnrich/src` to the import path. The first command creates `~/.coreenrich/skill-venv` and installs the hash-locked scientific packages when they are not already importable. That install needs Python 3.11 or 3.12 and a network path to PyPI. The full CoreEnrich package remains CPython 3.11-only. The skill bootstrap does not install the local GGUF stack or the desktop UI.
 
 claude.ai can run the same install when its network access is enabled. When `python-igraph` cannot be installed, annotation continues without HumanNet communities.
 

@@ -14,6 +14,8 @@ import pandas as pd
 
 
 from coreenrich.resource_limits import (
+    GSEA_DISCOVERY_MAX_DEPTH,
+    GSEA_DISCOVERY_MAX_FILES,
     GMT_MAX_BYTES,
     GMT_MAX_MEMBERS_PER_SET,
     GMT_MAX_SETS,
@@ -44,13 +46,47 @@ def _contains_unsafe_control(value: str) -> bool:
     )
 
 
+def _bounded_directory_files(directory: str) -> list[str]:
+    """Enumerate a directory tree within file-count and depth ceilings."""
+    base = os.path.abspath(directory)
+    paths: list[str] = []
+    for root, directories, files in os.walk(base):
+        relative = os.path.relpath(root, base)
+        depth = 0 if relative == os.curdir else len(relative.split(os.sep))
+        if depth > GSEA_DISCOVERY_MAX_DEPTH:
+            raise ResourceLimitError(
+                "GSEA directory depth exceeds the "
+                f"{GSEA_DISCOVERY_MAX_DEPTH} level limit."
+            )
+
+        directories[:] = sorted(
+            name
+            for name in directories
+            if not os.path.islink(os.path.join(root, name))
+        )
+        if depth == GSEA_DISCOVERY_MAX_DEPTH and directories:
+            raise ResourceLimitError(
+                "GSEA directory depth exceeds the "
+                f"{GSEA_DISCOVERY_MAX_DEPTH} level limit."
+            )
+
+        for name in sorted(files):
+            paths.append(os.path.abspath(os.path.join(root, name)))
+            if len(paths) > GSEA_DISCOVERY_MAX_FILES:
+                raise ResourceLimitError(
+                    "GSEA directory contains more than "
+                    f"{GSEA_DISCOVERY_MAX_FILES} files."
+                )
+    return paths
+
+
 def find_results_edb_in_dir(directory: str) -> str | None:
     """Return the absolute path to the only ``results.edb`` under ``directory``."""
     edb_paths = sorted(
         {
-            os.path.abspath(os.path.join(root, "results.edb"))
-            for root, _, files in os.walk(directory)
-            if "results.edb" in files
+            path
+            for path in _bounded_directory_files(directory)
+            if os.path.basename(path) == "results.edb"
         }
     )
     if not edb_paths:
@@ -70,10 +106,9 @@ def find_edb_and_rnk(directory: str) -> tuple[str | None, str | None]:
     Multiple EDB files, or multiple RNK files in that folder, are rejected so a
     leading-edge index is never applied to a different GSEA run.
     """
+    all_files = _bounded_directory_files(directory)
     edb_paths = [
-        os.path.abspath(os.path.join(root, "results.edb"))
-        for root, _, files in os.walk(directory)
-        if "results.edb" in files
+        path for path in all_files if os.path.basename(path) == "results.edb"
     ]
     unique_edb = sorted(set(edb_paths))
     if not unique_edb:
@@ -88,10 +123,9 @@ def find_edb_and_rnk(directory: str) -> tuple[str | None, str | None]:
     edb_file = unique_edb[0]
     edb_dir = os.path.dirname(edb_file)
     rnk_files = sorted(
-        os.path.join(edb_dir, name)
-        for name in os.listdir(edb_dir)
-        if name.lower().endswith(".rnk")
-        and os.path.isfile(os.path.join(edb_dir, name))
+        path
+        for path in all_files
+        if os.path.dirname(path) == edb_dir and path.lower().endswith(".rnk")
     )
     if not rnk_files:
         return edb_file, None
@@ -156,15 +190,16 @@ def parse_gmt_file(path: str) -> list[tuple[str, str, list[str]]]:
                     f"GMT line {lineno} must be tab-separated with a set name, "
                     "description, and at least one gene."
                 )
-            set_name, description = parts[0], parts[1]
+            raw_set_name, description = parts[0], parts[1]
             if (
-                not set_name.strip()
-                or _contains_unsafe_control(set_name)
+                not raw_set_name.strip()
+                or _contains_unsafe_control(raw_set_name)
                 or _contains_unsafe_control(description)
             ):
                 raise GmtParseError(
                     f"GMT line {lineno} contains an empty name or unsafe control character."
                 )
+            set_name = " ".join(raw_set_name.split())
             members: list[str] = []
             seen_members: set[str] = set()
             for gene in parts[2:]:
@@ -202,12 +237,14 @@ def parse_gmt_file(path: str) -> list[tuple[str, str, list[str]]]:
 
 
 def find_results_edb_zip_member(zip_path: str) -> str | None:
-    """Return the ZIP member name for ``results.edb``, preferring the shallowest path."""
-    with zipfile.ZipFile(zip_path, "r") as zf:
+    """Return the ZIP member name for the only recursive ``results.edb`` match."""
+    with enforce_zip_limits(zip_path) as zf:
         candidates = [
-            name
-            for name in zf.namelist()
-            if posixpath.basename(name) == "results.edb" and not name.endswith("/")
+            info.filename
+            for info in zf.infolist()
+            if posixpath.basename(info.filename) == "results.edb"
+            and not info.is_dir()
+            and not info.filename.endswith("/")
         ]
     if not candidates:
         return None
@@ -288,13 +325,19 @@ def _dataframe_from_edb_root(root: ET.Element) -> pd.DataFrame:
 
 def parse_edb_file(edb_path: str) -> pd.DataFrame:
     """Parse a ``results.edb`` file path into the standard GSEA results table."""
-    tree = parse_xml_tree(edb_path)
+    try:
+        tree = parse_xml_tree(edb_path)
+    except ET.ParseError as exc:
+        raise GseaPairingError(f"Malformed results.edb XML: {exc}") from exc
     return _dataframe_from_edb_root(tree.getroot())
 
 
 def parse_edb_stream(stream: BinaryIO) -> pd.DataFrame:
     """Parse ``results.edb`` XML from an open binary stream."""
-    tree = parse_xml_tree(stream)
+    try:
+        tree = parse_xml_tree(stream)
+    except ET.ParseError as exc:
+        raise GseaPairingError(f"Malformed results.edb XML: {exc}") from exc
     return _dataframe_from_edb_root(tree.getroot())
 
 
@@ -307,6 +350,7 @@ def _parse_rnk_stream(stream: BinaryIO, *, source: str) -> pd.DataFrame:
             header=None,
             dtype=str,
             keep_default_na=False,
+            nrows=RNK_MAX_ROWS + 1,
         )
     except pd.errors.EmptyDataError as exc:
         raise GseaPairingError(f"Ranked list is empty: {source}") from exc
@@ -340,6 +384,7 @@ def _parse_rnk_stream(stream: BinaryIO, *, source: str) -> pd.DataFrame:
 
 def read_ranked_list_file(path: str) -> pd.DataFrame:
     """Read a two-column ranked list with gene identifiers kept as text."""
+    enforce_file_size(path, RNK_MAX_BYTES, "Ranked list")
     with open(path, "rb") as handle:
         return _parse_rnk_stream(handle, source=path)
 

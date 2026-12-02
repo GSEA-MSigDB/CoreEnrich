@@ -86,6 +86,70 @@ def test_network_session_id_is_shared_for_one_launch(
     assert saved.read_text(encoding="utf-8") == "saved\n"
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"", "non-empty graph"),
+        (b"A\tB\tnan\n", "non-finite weight"),
+    ],
+)
+def test_humannet_refresh_validates_content_before_atomic_replace(
+    tmp_path, monkeypatch, payload, message
+):
+    from coreenrich import utils
+
+    saved = tmp_path / "HumanNet-FN.symbol.tsv"
+    saved.write_text("OLD\tCACHE\t1.0\n", encoding="utf-8")
+
+    def publish(_url, dest, max_bytes=None):
+        lea_paths.Path(dest).write_bytes(gzip.compress(payload))
+
+    monkeypatch.setattr(utils, "_download_file_with_ssl_fallback", publish)
+    with pytest.raises(OSError, match=message):
+        utils._refresh_humannet_file(saved)
+
+    assert saved.read_text(encoding="utf-8") == "OLD\tCACHE\t1.0\n"
+    assert not saved.with_name(saved.name + ".incoming").exists()
+    assert not saved.with_name(saved.name + ".gz").exists()
+
+
+def test_humannet_refresh_enforces_edge_ceiling_before_replace(
+    tmp_path, monkeypatch
+):
+    from coreenrich import utils
+
+    saved = tmp_path / "HumanNet-FN.symbol.tsv"
+    saved.write_text("OLD\tCACHE\t1.0\n", encoding="utf-8")
+
+    def publish(_url, dest, max_bytes=None):
+        lea_paths.Path(dest).write_bytes(
+            gzip.compress(b"A\tB\t1.0\nC\tD\t2.0\n")
+        )
+
+    monkeypatch.setattr(utils, "HUMANNET_MAX_EDGES", 1)
+    monkeypatch.setattr(utils, "_download_file_with_ssl_fallback", publish)
+    with pytest.raises(utils.ResourceLimitError, match="edge limit"):
+        utils._refresh_humannet_file(saved)
+
+    assert saved.read_text(encoding="utf-8") == "OLD\tCACHE\t1.0\n"
+
+
+def test_humannet_loader_rejects_malformed_cached_lines(tmp_path, monkeypatch):
+    from coreenrich import utils
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "HumanNet-FN.symbol.tsv").write_text(
+        "A\tB\tnot-a-weight\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(utils, "_HUMANNET_GRAPH", None)
+    monkeypatch.setattr(utils, "_HUMANNET_SESSION", None)
+
+    with pytest.raises(OSError, match="non-numeric weight"):
+        utils.load_humannet_graph(str(cache_dir))
+
+
 def test_humannet_keeps_the_previous_file_when_refresh_fails(
     isolated_writable_root, monkeypatch
 ):
@@ -261,3 +325,34 @@ def test_replace_file_retries_a_windows_sharing_violation(tmp_path):
 
     assert calls["n"] == 3
     assert dest.read_bytes() == b"new\n"
+
+
+def test_atomic_report_pair_rolls_back_both_files_on_second_replace_failure(
+    tmp_path, monkeypatch
+):
+    json_path = tmp_path / "report.json"
+    html_path = tmp_path / "report.html"
+    json_path.write_text("old-json\n", encoding="utf-8")
+    html_path.write_text("old-html\n", encoding="utf-8")
+    real_replace = lea_paths.replace_file
+
+    def fail_second_stage(src, dest, **kwargs):
+        source = lea_paths.Path(src)
+        destination = lea_paths.Path(dest)
+        if source.name.startswith(".stage_") and destination == html_path:
+            raise OSError("simulated HTML publish failure")
+        return real_replace(source, destination, **kwargs)
+
+    monkeypatch.setattr(lea_paths, "replace_file", fail_second_stage)
+    with pytest.raises(OSError, match="simulated HTML publish failure"):
+        lea_paths.atomic_publish_text_pair(
+            json_path,
+            "new-json\n",
+            html_path,
+            "new-html\n",
+        )
+
+    assert json_path.read_text(encoding="utf-8") == "old-json\n"
+    assert html_path.read_text(encoding="utf-8") == "old-html\n"
+    assert not list(tmp_path.glob(".stage_*"))
+    assert not list(tmp_path.glob(".backup_*"))

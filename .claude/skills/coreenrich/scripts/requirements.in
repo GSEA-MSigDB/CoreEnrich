@@ -1,0 +1,15 @@
+﻿# Top-level Claude skill scientific packages, pinned to CoreEnrich/uv.lock.
+# Regenerate the hash-locked install file with:
+#   uv pip compile requirements.in --universal --generate-hashes --python-version 3.11 --no-annotate -o requirements.txt
+numpy==1.26.4
+pandas==2.3.3
+scikit-learn==1.9.0
+matplotlib==3.11.1
+networkx==3.6.1
+python-igraph==1.0.0
+leidenalg==0.12.0
+requests==2.34.2
+certifi==2026.7.22
+jinja2==3.1.6
+markdown2==2.5.5
+pillow==12.3.0

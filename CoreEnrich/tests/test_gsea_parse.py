@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import zipfile
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from coreenrich.gsea_parse import (
     read_ranked_list_file,
     validate_hit_indices,
 )
+from coreenrich.resource_limits import ResourceLimitError
+from coreenrich.workflow import InputValidationError, preflight_method_inputs
 
 
 _EDB_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -196,6 +199,27 @@ def test_parse_gmt_splits_on_tabs_not_spaces(tmp_path: Path):
     assert rows == [("SET_A", "Description with spaces", ["TP53", "BAX"])]
 
 
+def test_parse_gmt_normalizes_set_name_and_preserves_description(tmp_path: Path):
+    gmt = tmp_path / "sets.gmt"
+    gmt.write_text(
+        "  SET   A  \tDescription  kept verbatim \tTP53\n",
+        encoding="utf-8",
+    )
+    assert parse_gmt_file(str(gmt)) == [
+        ("SET A", "Description  kept verbatim ", ["TP53"])
+    ]
+
+
+def test_parse_gmt_detects_duplicates_after_name_normalization(tmp_path: Path):
+    gmt = tmp_path / "duplicate-normalized.gmt"
+    gmt.write_text(
+        "SET  A\tdesc\tTP53\n SET A \tother\tBAX\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(GmtParseError, match="Duplicate gene-set name"):
+        parse_gmt_file(str(gmt))
+
+
 def test_parse_gmt_rejects_duplicates_and_whitespace_split_genes(tmp_path: Path):
     gmt = tmp_path / "bad.gmt"
     gmt.write_text(
@@ -332,6 +356,39 @@ def test_ranked_list_keeps_identifier_text(tmp_path: Path):
     assert ranked["Gene"].tolist() == ["NA", "7157", "0001"]
 
 
+def test_ranked_list_size_is_checked_before_pandas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "ranks.rnk"
+    path.write_text("TP53\t1\n", encoding="utf-8")
+    monkeypatch.setattr("coreenrich.gsea_parse.RNK_MAX_BYTES", 1)
+    monkeypatch.setattr(
+        "coreenrich.gsea_parse.pd.read_csv",
+        lambda *_args, **_kwargs: pytest.fail("pandas must not read an oversized RNK"),
+    )
+    with pytest.raises(ResourceLimitError, match="Ranked list"):
+        read_ranked_list_file(str(path))
+
+
+def test_ranked_list_pandas_read_is_row_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "ranks.rnk"
+    path.write_text("TP53\t2\nBAX\t1\n", encoding="utf-8")
+    observed: dict[str, int] = {}
+    real_read_csv = pd.read_csv
+
+    def capture_read_csv(*args, **kwargs):
+        observed["nrows"] = kwargs["nrows"]
+        return real_read_csv(*args, **kwargs)
+
+    monkeypatch.setattr("coreenrich.gsea_parse.RNK_MAX_ROWS", 1)
+    monkeypatch.setattr("coreenrich.gsea_parse.pd.read_csv", capture_read_csv)
+    with pytest.raises(ResourceLimitError, match="rows"):
+        read_ranked_list_file(str(path))
+    assert observed["nrows"] == 2
+
+
 def test_gmt_strips_surrounding_space_from_gene_ids(tmp_path: Path):
     path = tmp_path / "sets.gmt"
     path.write_text("SET\tdesc\t TP53 \tBAX\n", encoding="utf-8")
@@ -346,3 +403,53 @@ def test_multiple_results_edb_files_are_rejected(tmp_path: Path):
         (edb_dir / "results.edb").write_text("<EDB></EDB>", encoding="utf-8")
     with pytest.raises(GseaPairingError, match="Multiple results.edb"):
         load_gsea_results_table(str(tmp_path))
+
+
+def test_directory_preview_enforces_file_count_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "results.edb").write_text("<EDB/>", encoding="utf-8")
+    (tmp_path / "other.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr("coreenrich.gsea_parse.GSEA_DISCOVERY_MAX_FILES", 1)
+    with pytest.raises(ResourceLimitError, match="more than 1 files"):
+        load_gsea_results_table(str(tmp_path))
+
+
+def test_directory_preview_depth_limit_is_layout_agnostic_resource_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    nested = tmp_path / "arbitrary" / "layout"
+    nested.mkdir(parents=True)
+    (nested / "results.edb").write_text("<EDB/>", encoding="utf-8")
+    monkeypatch.setattr("coreenrich.gsea_parse.GSEA_DISCOVERY_MAX_DEPTH", 1)
+    with pytest.raises(ResourceLimitError, match="depth"):
+        load_gsea_results_table(str(tmp_path))
+
+
+def test_zip_preview_reuses_archive_depth_limit(tmp_path: Path):
+    archive = tmp_path / "deep.zip"
+    member = "/".join(["level"] * 65 + ["results.edb"])
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr(member, "<EDB/>")
+    with pytest.raises(ResourceLimitError, match="depth"):
+        find_results_edb_zip_member(str(archive))
+
+
+def test_malformed_edb_xml_uses_typed_input_boundary(tmp_path: Path):
+    arbitrary = tmp_path / "arbitrary" / "nested"
+    arbitrary.mkdir(parents=True)
+    (arbitrary / "results.edb").write_text(
+        "<EDB><DTG></EDB>", encoding="utf-8"
+    )
+    (arbitrary / "ranked-any-name.rnk").write_text("TP53\t1\n", encoding="utf-8")
+    params = argparse.Namespace(
+        method="lea",
+        zip=str(tmp_path),
+        pval=1.0,
+        fdr=1.0,
+        nes_mode="value",
+        nes=0.0,
+        nes_percentile=100.0,
+    )
+    with pytest.raises(InputValidationError, match="Malformed results.edb XML"):
+        preflight_method_inputs(params)

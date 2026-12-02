@@ -71,6 +71,7 @@ def test_begin_run_workspace_creates_params_and_run_log(tmp_path, monkeypatch):
     finally:
         lea_io.clear_run_log()
         clear_run_budget()
+        runtime.release_run_directory_lease()
 
 
 def test_resolve_runtime_secrets_from_env(monkeypatch):

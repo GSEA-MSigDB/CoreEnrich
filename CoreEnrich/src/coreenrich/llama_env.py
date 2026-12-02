@@ -16,6 +16,9 @@ import sys
 
 from coreenrich.lea_io import diag
 
+_DLL_DIRECTORY_HANDLES: list[object] = []
+_DLL_DIRECTORY_KEYS: set[str] = set()
+
 
 def _strip_quote(s: str) -> str:
     s = (s or "").strip()
@@ -24,12 +27,24 @@ def _strip_quote(s: str) -> str:
     return s
 
 
+def _retain_windows_dll_directory(path: str) -> None:
+    add = getattr(os, "add_dll_directory", None)
+    key = os.path.normcase(os.path.abspath(path))
+    if not callable(add) or key in _DLL_DIRECTORY_KEYS:
+        return
+    try:
+        handle = add(path)
+    except (OSError, FileNotFoundError, ValueError):
+        return
+    _DLL_DIRECTORY_KEYS.add(key)
+    _DLL_DIRECTORY_HANDLES.append(handle)
+
+
 def _add_windows_dll_search_paths() -> None:
     """Register DLL directories (3.8+). Required for frozen apps so CUDA/Vulkan deps resolve when loading GGML backends."""
     if sys.platform != "win32":
         return
-    add = getattr(os, "add_dll_directory", None)
-    if not callable(add):
+    if not callable(getattr(os, "add_dll_directory", None)):
         return
     seen_dirs: set[str] = set()
     vk_root = _resolve_vulkan_sdk_root_windows()
@@ -40,20 +55,14 @@ def _add_windows_dll_search_paths() -> None:
                 key = vb.casefold()
                 if key not in seen_dirs:
                     seen_dirs.add(key)
-                    try:
-                        add(vb)
-                    except (OSError, FileNotFoundError, ValueError):
-                        pass
+                    _retain_windows_dll_directory(vb)
                 break
     lib = _llama_cpp_lib_dir_on_syspath()
     if lib:
         lib = os.path.normpath(lib)
         key = lib.casefold()
         if key not in seen_dirs and os.path.isdir(lib):
-            try:
-                add(lib)
-            except (OSError, FileNotFoundError, ValueError):
-                pass
+            _retain_windows_dll_directory(lib)
 
 
 def _prepend_llama_cpp_lib_dir_windows() -> None:

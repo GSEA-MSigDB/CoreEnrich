@@ -29,6 +29,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    {% if data.generation_id %}
+    <meta name="coreenrich-generation-id" content="{{ data.generation_id }}">
+    {% endif %}
     <title>Analysis Results</title>
     <style>
         body {
@@ -346,7 +349,10 @@ def format_text(text):
     """Formats Markdown and handles the special \\boxed{} case."""
     if not text:
         return ""
-    if markdown2 is None or Markup is None:
+    if markdown2 is None:
+        escaped = _plain_format_text(text)
+        return Markup(escaped) if Markup is not None else escaped
+    if Markup is None:
         return _plain_format_text(text)
 
     text = str(text)

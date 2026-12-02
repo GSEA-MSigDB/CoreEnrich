@@ -1,24 +1,23 @@
 # Installing CoreEnrich
 
-See [THIRD-PARTY.md](THIRD-PARTY.md) for notices covering bundled
-dependencies.
+See [THIRD-PARTY.md](THIRD-PARTY.md) for bundled dependency notices.
 
 ## Application (recommended)
 
-GitHub releases provide:
+Published GitHub Releases include:
 
 - `CoreEnrich-windows-signed.zip` for Windows x86-64
 - `CoreEnrich-macos-signed.tar.gz` for macOS 13+ (Intel and Apple silicon)
 
-Download the archive for your platform, extract it, and run:
+Draft releases are staging only. Use published releases.
+Download the archive, verify its `.sha256`, extract, and run:
 
 - Windows: `CoreEnrich\CoreEnrich.exe`
 - macOS: `CoreEnrich.app`
 
 ## Source checkout
 
-Use this only to run or develop from the git tree. It is not how the
-application is packaged. CPython 3.11 is required.
+Use this only for development from source. CPython 3.11 is required.
 
 `llama-cpp-python` builds from source, so a C/C++ toolchain is required:
 Visual Studio 2026 Build Tools with the Desktop C++ workload on Windows,
@@ -30,7 +29,7 @@ On Windows, install the toolchain first:
 winget install --id Microsoft.VisualStudio.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-Then:
+Create a venv:
 
 ```console
 cd CoreEnrich
@@ -55,13 +54,14 @@ python -m pip install .
 python -m coreenrich.lea_gui
 ```
 
-Dependencies are listed in `pyproject.toml`.
+Dependencies are in `pyproject.toml`.
+Installed entry points: `coreenrich`, `coreenrich-runtime`, `coreenrich-self-assess`,
+`coreenrich-skill`, `coreenrich-gui`.
 
 ## Runtime storage
 
-User data lives under `~/.coreenrich` (model cache, network cache, run
-outputs, and small settings files). Local models can take several gigabytes.
-Run folders can contain scientific inputs, prompts, and reports.
+User data lives under `~/.coreenrich` (model cache, network cache, run outputs, settings).
+Local models can take several gigabytes.
 
-When credential remembrance is enabled, Windows uses DPAPI and macOS uses
-Keychain. Other platforms do not store credentials on disk.
+If credential remembrance is enabled: Windows uses DPAPI, macOS uses Keychain.
+Other platforms do not store credentials on disk.

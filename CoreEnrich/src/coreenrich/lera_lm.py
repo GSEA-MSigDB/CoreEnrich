@@ -25,6 +25,7 @@ from coreenrich.resource_limits import (
     GCT_MAX_ROWS,
     LERA_MIN_GCT_COVERAGE,
     ResourceLimitError,
+    checked_product,
     enforce_file_size,
 )
 from coreenrich.lea_io import diag
@@ -54,12 +55,14 @@ def parse_gct(file_path):
     """
     enforce_file_size(file_path, GCT_MAX_BYTES, "GCT file")
     with open(file_path, "r", encoding="utf-8") as handle:
-        lines = handle.readlines()
-    if len(lines) < 3:
+        version_line = handle.readline()
+        dimensions_line = handle.readline()
+        header_line = handle.readline()
+    if not version_line or not dimensions_line or not header_line:
         raise ValueError("GCT file is too short to contain a header and data.")
 
-    version = lines[0].strip()
-    dimensions = lines[1].strip()
+    version = version_line.strip()
+    dimensions = dimensions_line.strip()
     version_key = version.lstrip("#").strip()
     if version_key not in _SUPPORTED_GCT_VERSIONS:
         raise ValueError(
@@ -92,14 +95,12 @@ def parse_gct(file_path):
             "GCT 1.3 files with extra row/column identifiers are not supported."
         )
 
-    df = pd.read_csv(
-        file_path, sep="\t", skiprows=2, dtype=str, keep_default_na=False
-    )
-    header = lines[2].rstrip("\n\r").split("\t")
-    if len(header) == len(df.columns):
-        df.columns = header
-    if df.shape[1] < 2:
-        raise ValueError("GCT file must include identifier and description columns.")
+    checked_product(num_rows, num_columns, label="GCT expression matrix")
+    header = header_line.rstrip("\n\r").split("\t")
+    if len(header) != num_columns + 2:
+        raise ValueError(
+            "The GCT header column count does not match the specified dimensions."
+        )
     if (
         len(header) < 2
         or header[0].strip().lower() != "name"
@@ -108,6 +109,24 @@ def parse_gct(file_path):
         raise ValueError(
             "GCT header must begin with Name and Description columns."
         )
+    sample_cols = [str(name).strip() for name in header[2:]]
+    if any(not name for name in sample_cols):
+        raise ValueError("GCT sample column names must not be blank.")
+    if len(set(sample_cols)) != len(sample_cols):
+        raise ValueError("GCT sample column names must be unique.")
+
+    df = pd.read_csv(
+        file_path,
+        sep="\t",
+        skiprows=2,
+        dtype=str,
+        keep_default_na=False,
+        nrows=num_rows + 1,
+    )
+    if len(header) == len(df.columns):
+        df.columns = header
+    if df.shape[1] < 2:
+        raise ValueError("GCT file must include identifier and description columns.")
     columns = list(df.columns)
     columns[0] = "NAME"
     columns[1] = "Description"
@@ -118,11 +137,6 @@ def parse_gct(file_path):
             "The data dimensions do not match the specified dimensions in the GCT file."
         )
 
-    sample_cols = [str(name).strip() for name in df.columns[2:]]
-    if any(not str(name).strip() for name in sample_cols):
-        raise ValueError("GCT sample column names must not be blank.")
-    if len(set(sample_cols)) != len(sample_cols):
-        raise ValueError("GCT sample column names must be unique.")
     df.columns = ["NAME", "Description", *sample_cols]
 
     raw_names = df["NAME"]

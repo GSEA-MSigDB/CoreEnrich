@@ -11,12 +11,23 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 from pathlib import Path
+
+from coreenrich.model_identity import (
+    normalize_immutable_revision,
+    normalize_sha256,
+    validate_hf_model_repo_id,
+)
 
 
 class ModelCacheIntegrityError(RuntimeError):
     """Raised when a cached model no longer matches its recorded identity."""
+
+
+class ModelIdentityPersistenceError(RuntimeError):
+    """Verified model bytes could not be recorded durably."""
 
 
 def configure_huggingface_hub_env() -> None:
@@ -211,7 +222,68 @@ def _path_is_regular_file(path: str) -> bool:
 
 
 def _hf_hub_repo_cache_dir(cache_root: Path, repo_id: str) -> Path:
-    return cache_root / f"models--{repo_id.replace('/', '--')}"
+    repo_id = validate_hf_model_repo_id(repo_id)
+    root = _abspath(Path(cache_root))
+    if root is None:
+        raise ModelCacheIntegrityError(
+            f"Could not normalize the configured model cache: {cache_root}"
+        )
+    candidate = root / f"models--{repo_id.replace('/', '--')}"
+    if candidate.parent != root:
+        raise ModelCacheIntegrityError(
+            f"Derived model repository cache escaped the configured cache: {candidate}"
+        )
+    return candidate
+
+
+def _path_is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        attributes = int(getattr(os.lstat(path), "st_file_attributes", 0) or 0)
+        return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def prove_repo_cache_path(cache_root: Path, candidate: Path) -> Path | None:
+    """Prove a repo cache path is one real, direct, non-link cache child."""
+    root = _abspath(Path(cache_root))
+    if root is None:
+        return None
+    named = _abspath(Path(candidate))
+    if (
+        named is None
+        or named.parent != root
+        or not named.name.startswith("models--")
+        or _path_is_link_or_junction(named)
+    ):
+        return None
+    try:
+        root_real = Path(os.path.realpath(root))
+        candidate_real = Path(os.path.realpath(named))
+    except (OSError, ValueError):
+        return None
+    if candidate_real.parent != root_real or candidate_real.name != named.name:
+        return None
+    try:
+        if named.exists() and not named.is_dir():
+            return None
+    except OSError:
+        return None
+    return named
+
+
+def prove_repo_cache_delete_target(cache_root: Path, repo_id: str) -> Path | None:
+    """Prove the derived repo cache before any recursive deletion."""
+    derived = _hf_hub_repo_cache_dir(cache_root, repo_id)
+    proved = prove_repo_cache_path(cache_root, derived)
+    return proved if proved == derived else None
 
 
 def _under(path: Path, root: Path) -> bool:
@@ -243,6 +315,11 @@ def _path_is_inside(path: Path, root: Path) -> bool:
     repo = _abspath(root)
     if named is None or repo is None or not _under(named, repo):
         return False
+    current = named.parent
+    while current != repo:
+        if not _under(current, repo) or _path_is_link_or_junction(current):
+            return False
+        current = current.parent
     if not os.path.islink(path):
         return True
     try:
@@ -337,11 +414,21 @@ def _hf_blob_sha256(path: Path) -> str | None:
     return name.lower() if _SHA256_RE.fullmatch(name) else None
 
 
-def _artifact_metadata(path: Path, repo_cache: Path) -> dict:
+def _artifact_metadata(
+    path: Path,
+    repo_cache: Path,
+    *,
+    verified_sha256: str | None = None,
+    verified_size: int | None = None,
+) -> dict:
     stat_result = path.stat()
+    if verified_size is not None and int(verified_size) != int(stat_result.st_size):
+        raise ModelCacheIntegrityError(
+            f"Verified model size changed before identity persistence: {path}"
+        )
     # The stored digest is the file contents. A blob symlink's name is the
     # LFS id, and that name is not written down until the bytes are read.
-    digest = _file_sha256(path)
+    digest = normalize_sha256(verified_sha256) or _file_sha256(path)
     return {
         "path": _normalize_gguf_path(str(path)),
         "filename": _snapshot_filename(path, repo_cache) or path.name,
@@ -365,8 +452,8 @@ def _record_matches_artifact(
     expected_revision = str(record.get("revision") or "")
     expected_digest = str(record.get("sha256") or "").lower()
     if (
-        not expected_revision
-        or not _SHA256_RE.fullmatch(expected_digest)
+        normalize_immutable_revision(expected_revision) is None
+        or normalize_sha256(expected_digest) is None
         or str(record.get("filename") or "").lower() != filename.lower()
         or _snapshot_revision(path, repo_cache) != expected_revision
         or (current_revision and expected_revision != current_revision)
@@ -394,15 +481,28 @@ def _record_matches_artifact(
     return True
 
 
-def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> None:
+def _persist_artifact_identity(
+    repo_id: str,
+    path: Path,
+    repo_cache: Path,
+    *,
+    verified_sha256: str | None = None,
+    verified_size: int | None = None,
+) -> dict:
     from coreenrich.model_catalog import (
         get_downloaded_model_record,
         save_downloaded_model_path,
     )
 
-    metadata = _artifact_metadata(path, repo_cache)
+    repo_id = validate_hf_model_repo_id(repo_id)
+    metadata = _artifact_metadata(
+        path,
+        repo_cache,
+        verified_sha256=verified_sha256,
+        verified_size=verified_size,
+    )
     revision = str(metadata.get("revision") or "")
-    if not revision or revision.lower() in {"main", "master", "head"}:
+    if normalize_immutable_revision(revision) is None:
         raise ModelCacheIntegrityError(
             f"Cached model is not under an immutable snapshot revision: {path}"
         )
@@ -419,15 +519,25 @@ def _persist_artifact_identity(repo_id: str, path: Path, repo_cache: Path) -> No
     )
     if previous and old_identity != new_identity:
         try:
-            from coreenrich.llama_fit import clear_cached_fit_for_model
+            from coreenrich.llama_fit import (
+                clear_cached_fit_for_model,
+                fit_cache_key_for_artifact,
+            )
 
-            clear_cached_fit_for_model(repo_id)
+            old_key = fit_cache_key_for_artifact(
+                repo_id,
+                str(previous.get("filename") or metadata["filename"]),
+                str(previous.get("revision") or ""),
+                str(previous.get("sha256") or ""),
+            )
+            clear_cached_fit_for_model(old_key)
         except Exception:
             pass
     if not save_downloaded_model_path(repo_id, **metadata):
-        raise ModelCacheIntegrityError(
+        raise ModelIdentityPersistenceError(
             f"Could not persist model identity metadata for {path}."
         )
+    return metadata
 
 
 def _blob_has_incomplete_sibling(path: Path) -> bool:
@@ -468,6 +578,19 @@ def _catalog_pinned_revision(
         return None
 
 
+def _catalog_expected_sha256(
+    repo_id: str, filename: str | None = None
+) -> str | None:
+    try:
+        from coreenrich.model_catalog import expected_sha256_for_repo
+    except Exception:
+        return None
+    try:
+        return expected_sha256_for_repo(repo_id, filename)
+    except Exception:
+        raise
+
+
 def _unverified_download_blocks_use(
     cache_root: Path, repo_id: str, filename: str
 ) -> bool:
@@ -489,117 +612,75 @@ def find_cached_gguf_for_repo(
     *,
     verify_digest: bool = True,
 ) -> str | None:
-    """Return a GGUF path that belongs to ``repo_id`` only.
+    """Return a previously verified GGUF path that belongs to ``repo_id``.
 
-    Filename matches in other repositories are ignored. A persisted path map
-    entry is used only when it still points inside that repository cache.
-
-    ``verify_digest`` reads the file and compares it with the saved SHA-256.
-    Load and download leave it on. A model-list status check turns it off so
-    opening that list does not read every cached model.
+    A file without persisted verification identity is deliberately not
+    adopted here. The download lifecycle must first resolve an immutable Hub
+    revision and verify authoritative metadata.
     """
+    repo_id = validate_hf_model_repo_id(repo_id)
     safe_filename = safe_relative_gguf_path(filename)
-    if not repo_id or safe_filename is None:
+    if safe_filename is None:
         return None
     filename = safe_filename
     cache_root = Path(cache_dir or _model_cache_dir())
     repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
+    if prove_repo_cache_path(cache_root, repo_cache) is None:
+        raise ModelCacheIntegrityError(
+            "Refusing model cache access because the repository directory "
+            f"failed containment proof: {repo_cache}"
+        )
     if _unverified_download_blocks_use(cache_root, repo_id, filename):
         return None
 
-    pinned = str(
+    requested_revision = str(
         revision or _catalog_pinned_revision(repo_id, filename) or ""
-    ).strip()
+    ).strip().lower()
+    if requested_revision and normalize_immutable_revision(requested_revision) is None:
+        raise ModelCacheIntegrityError(
+            f"Model revision {requested_revision!r} is not an immutable commit SHA."
+        )
     try:
         from coreenrich.model_catalog import get_downloaded_model_record
 
         mapped_record = get_downloaded_model_record(repo_id, filename)
     except Exception:
         mapped_record = None
-    recorded_revision = ""
-    if isinstance(mapped_record, dict):
-        recorded_revision = str(mapped_record.get("revision") or "").strip()
-    ref_revision = "" if pinned else (_read_hf_ref_revision(repo_cache) or "")
-
-    def _snapshot_file(rev: str) -> Path | None:
-        if not rev:
-            return None
-        candidate = repo_cache / "snapshots" / rev / filename
-        if (
-            _is_usable_gguf_artifact(candidate)
-            and _path_is_inside(candidate, repo_cache)
-            and _matches_snapshot_filename(candidate, repo_cache, filename)
-            and not _blob_has_incomplete_sibling(candidate)
-        ):
-            return candidate
+    if not isinstance(mapped_record, dict):
         return None
-
-    # A catalog pin always wins. refs/main wins only when that snapshot is
-    # present; a moved ref with no file must not hide a verified record.
-    if pinned:
-        current_revision = pinned
-    elif _snapshot_file(ref_revision) is not None:
-        current_revision = ref_revision
-    elif recorded_revision:
-        current_revision = recorded_revision
-    else:
-        current_revision = ref_revision
-    mapped = mapped_record.get("path") if isinstance(mapped_record, dict) else None
-    if mapped and _is_usable_gguf_artifact(Path(str(mapped))):
-        mapped_path = Path(str(mapped))
-        if (
-            _path_is_inside(mapped_path, repo_cache)
-            and _matches_snapshot_filename(mapped_path, repo_cache, filename)
-            and not _blob_has_incomplete_sibling(mapped_path)
-            and _record_matches_artifact(
-                mapped_record,
-                mapped_path,
-                repo_cache,
-                filename,
-                current_revision or None,
-                verify_digest=verify_digest,
-            )
-        ):
-            return _normalize_gguf_path(str(mapped_path))
-
-    if not repo_cache.is_dir():
+    recorded_revision = str(mapped_record.get("revision") or "").strip().lower()
+    if normalize_immutable_revision(recorded_revision) is None:
         return None
-    if current_revision:
-        current = repo_cache / "snapshots" / current_revision / filename
-        if (
-            _is_usable_gguf_artifact(current)
-            and _path_is_inside(current, repo_cache)
-            and _matches_snapshot_filename(current, repo_cache, filename)
-            and not _blob_has_incomplete_sibling(current)
-        ):
-            if verify_digest:
-                _persist_artifact_identity(repo_id, current, repo_cache)
-            return _normalize_gguf_path(str(current))
+    expected_digest = _catalog_expected_sha256(repo_id, filename)
+    recorded_digest = normalize_sha256(mapped_record.get("sha256"))
+    if expected_digest and recorded_digest != expected_digest:
+        raise ModelCacheIntegrityError(
+            f"Cached model digest identity conflicts with the catalog pin for "
+            f"{repo_id}/{filename}."
+        )
+    current_revision = requested_revision or recorded_revision
+    mapped = mapped_record.get("path")
+    if not mapped:
         return None
-
-    snapshots = repo_cache / "snapshots"
-    if not snapshots.is_dir():
+    mapped_path = Path(str(mapped))
+    if not _is_usable_gguf_artifact(mapped_path):
         return None
-    matches: list[Path] = []
-    for path in snapshots.rglob("*"):
-        try:
-            if (
-                _is_usable_gguf_artifact(path)
-                and _matches_snapshot_filename(path, repo_cache, filename)
-                and _path_is_inside(path, repo_cache)
-                and not _blob_has_incomplete_sibling(path)
-            ):
-                matches.append(path)
-        except OSError:
-            continue
-    if not matches:
+    if not (
+        _path_is_inside(mapped_path, repo_cache)
+        and _matches_snapshot_filename(mapped_path, repo_cache, filename)
+        and not _blob_has_incomplete_sibling(mapped_path)
+    ):
         return None
-    if len(matches) != 1:
+    if not _record_matches_artifact(
+        mapped_record,
+        mapped_path,
+        repo_cache,
+        filename,
+        current_revision,
+        verify_digest=verify_digest,
+    ):
         return None
-    selected = matches[0]
-    if verify_digest:
-        _persist_artifact_identity(repo_id, selected, repo_cache)
-    return _normalize_gguf_path(str(selected))
+    return _normalize_gguf_path(str(mapped_path))
 
 
 def _remove_path_entry(path: Path, errors: list[str]) -> bool:
@@ -614,7 +695,10 @@ def _remove_path_entry(path: Path, errors: list[str]) -> bool:
 
 
 def _shared_blob_store(cache_root: Path) -> Path | None:
-    return _abspath(cache_root / "blobs")
+    store = _abspath(cache_root / "blobs")
+    if store is None or _path_is_link_or_junction(store):
+        return None
+    return store
 
 
 def _resolved_shared_blob(path: Path, cache_root: Path) -> Path | None:
@@ -643,6 +727,30 @@ def _resolved_shared_blob(path: Path, cache_root: Path) -> Path | None:
     return real
 
 
+def _resolved_repo_local_blob(path: Path, repo_cache: Path) -> Path | None:
+    """Return the first repo-local blob named by a snapshot symlink."""
+    blob_dir = _abspath(repo_cache / "blobs")
+    if blob_dir is None or _path_is_link_or_junction(blob_dir):
+        return None
+    try:
+        if not path.is_symlink():
+            return None
+        target = Path(os.readlink(path))
+        if not target.is_absolute():
+            target = path.parent / target
+    except OSError:
+        return None
+    named = _abspath(target)
+    if named is None or not _under(named, blob_dir):
+        return None
+    try:
+        if not (named.is_symlink() or named.is_file()):
+            return None
+    except OSError:
+        return None
+    return named
+
+
 def collect_shared_blob_files(repo_cache: Path, cache_root: Path) -> list[Path]:
     """Shared-store files referenced by symlinks inside one repo cache."""
     if not repo_cache.is_dir() or _shared_blob_store(cache_root) is None:
@@ -667,7 +775,7 @@ def _repo_still_links_shared_blob(cache_root: Path, target: Path) -> bool:
     except OSError:
         return False
     for repo in cache_root.glob("models--*"):
-        if not repo.is_dir():
+        if not repo.is_dir() or _path_is_link_or_junction(repo):
             continue
         for path in repo.rglob("*"):
             try:
@@ -678,6 +786,50 @@ def _repo_still_links_shared_blob(cache_root: Path, target: Path) -> bool:
             except OSError:
                 continue
     return False
+
+
+def _repo_snapshot_links_blob(repo_cache: Path, blob: Path) -> bool:
+    snapshots = repo_cache / "snapshots"
+    if not snapshots.is_dir():
+        return False
+    wanted = os.path.normcase(str(_abspath(blob)))
+    for path in snapshots.rglob("*"):
+        linked = _resolved_repo_local_blob(path, repo_cache)
+        if linked is not None and os.path.normcase(str(linked)) == wanted:
+            return True
+    return False
+
+
+def delete_unreferenced_repo_blobs(
+    repo_cache: Path, targets: list[Path]
+) -> tuple[int, list[str]]:
+    """Delete repo-local blobs no remaining snapshot directly references."""
+    removed = 0
+    errors: list[str] = []
+    blob_dir = _abspath(repo_cache / "blobs")
+    if blob_dir is None or _path_is_link_or_junction(blob_dir):
+        return removed, errors
+    seen: set[str] = set()
+    for target in targets:
+        named = _abspath(target)
+        if named is None or not _under(named, blob_dir):
+            continue
+        key = os.path.normcase(str(named))
+        if key in seen:
+            continue
+        seen.add(key)
+        if _repo_snapshot_links_blob(repo_cache, named):
+            continue
+        for candidate in (named, Path(str(named) + ".incomplete")):
+            if not lexical_path_inside(candidate, blob_dir):
+                continue
+            try:
+                if candidate.is_symlink() or candidate.is_file():
+                    candidate.unlink()
+                    removed += 1
+            except OSError as exc:
+                errors.append(f"{candidate}: {exc}")
+    return removed, errors
 
 
 def _prune_empty_shared_dirs(start: Path, store: Path) -> None:
@@ -755,7 +907,9 @@ def _snapshot_files_for_filename(repo_cache: Path, filename: str) -> list[Path]:
         try:
             if not (path.is_symlink() or path.is_file()):
                 continue
-            if _matches_snapshot_filename(path, repo_cache, filename):
+            if _matches_snapshot_filename(
+                path, repo_cache, filename
+            ) and _path_is_inside(path, repo_cache):
                 found.append(path)
         except OSError:
             continue
@@ -770,7 +924,9 @@ def _repo_has_other_gguf(repo_cache: Path, removing: list[Path]) -> bool:
         if os.path.normcase(str(path)) in skip:
             continue
         try:
-            if path.is_symlink() or path.is_file():
+            if (path.is_symlink() or path.is_file()) and _path_is_inside(
+                path, repo_cache
+            ):
                 return True
         except OSError:
             continue
@@ -789,9 +945,13 @@ def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
     files plus one per removed cache directory tree.
     """
     try:
-        from coreenrich.llama_fit import clear_cached_fit_for_model
+        from coreenrich.llama_fit import (
+            clear_cached_fit_for_model,
+            fit_cache_key_for_artifact,
+        )
         from coreenrich.model_catalog import (
             LLAMACPP_MODELS,
+            get_downloaded_model_record,
             get_downloaded_model_path,
             remove_downloaded_model_path,
             resolve_model_name as _resolve_model_name,
@@ -808,6 +968,12 @@ def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
         def get_downloaded_model_path(_repo_id: str, filename: str | None = None):
             return None
 
+        def get_downloaded_model_record(_repo_id: str, filename: str | None = None):
+            return None
+
+        def fit_cache_key_for_artifact(*_args) -> str:
+            raise ValueError("Artifact identity is unavailable.")
+
         def remove_downloaded_model_path(
             _repo_id: str, filename: str | None = None
         ) -> None:
@@ -817,63 +983,84 @@ def remove_cached_model_artifacts(model: str) -> tuple[int, list[str]]:
     cfg = LLAMACPP_MODELS.get(canonical) or {}
     repo_id = str(cfg.get("repo_id") or "").strip()
     filename = str(cfg.get("filename") or "")
-    if not filename:
+    safe_filename = safe_relative_gguf_path(filename)
+    if not repo_id or safe_filename is None:
         return 0, []
+    repo_id = validate_hf_model_repo_id(repo_id)
+    filename = safe_filename
+    record = get_downloaded_model_record(repo_id, filename)
+    fit_key = repo_id
+    if isinstance(record, dict):
+        try:
+            fit_key = fit_cache_key_for_artifact(
+                repo_id,
+                filename,
+                record.get("revision"),
+                record.get("sha256"),
+            )
+        except ValueError:
+            fit_key = repo_id
     cache_root = Path(_model_cache_dir())
     if not cache_root.is_dir():
-        if repo_id:
-            remove_downloaded_model_path(repo_id, filename)
-            clear_cached_fit_for_model(repo_id)
+        remove_downloaded_model_path(repo_id, filename)
+        clear_cached_fit_for_model(fit_key)
         return 0, []
 
     removed = 0
     errors: list[str] = []
-    repo_cache_dir = _hf_hub_repo_cache_dir(cache_root, repo_id) if repo_id else None
-    targets = (
-        _snapshot_files_for_filename(repo_cache_dir, filename)
-        if repo_cache_dir is not None
-        else []
-    )
-    mapped = get_downloaded_model_path(repo_id, filename) if repo_id else None
+    derived_repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
+    repo_cache_dir = prove_repo_cache_delete_target(cache_root, repo_id)
+    if repo_cache_dir is None:
+        errors.append(
+            "Refused to delete model cache because the repository directory "
+            f"failed containment proof: {derived_repo_cache}"
+        )
+        return 0, errors
+
+    targets = _snapshot_files_for_filename(repo_cache_dir, filename)
+    mapped = get_downloaded_model_path(repo_id, filename)
     if mapped:
         mapped_path = Path(mapped)
-        if repo_cache_dir is not None and _path_is_inside(mapped_path, repo_cache_dir):
+        if _path_is_inside(mapped_path, repo_cache_dir):
             if mapped_path not in targets:
                 targets.append(mapped_path)
 
     other_gguf = (
-        repo_cache_dir is not None
-        and repo_cache_dir.is_dir()
+        repo_cache_dir.is_dir()
         and _repo_has_other_gguf(repo_cache_dir, targets)
     )
     if other_gguf:
         shared_blobs: list[Path] = []
+        repo_blobs: list[Path] = []
         for path in targets:
             real = _resolved_shared_blob(path, cache_root)
             if real is not None:
                 shared_blobs.append(real)
+            local_blob = _resolved_repo_local_blob(path, repo_cache_dir)
+            if local_blob is not None:
+                repo_blobs.append(local_blob)
             if _remove_path_entry(path, errors):
                 removed += 1
-    else:
-        shared_blobs = (
-            collect_shared_blob_files(repo_cache_dir, cache_root)
-            if repo_cache_dir is not None
-            else []
+        local_removed, local_errors = delete_unreferenced_repo_blobs(
+            repo_cache_dir, repo_blobs
         )
-        if repo_cache_dir is not None and repo_cache_dir.is_dir():
+        removed += local_removed
+        errors.extend(local_errors)
+    else:
+        shared_blobs = collect_shared_blob_files(repo_cache_dir, cache_root)
+        if repo_cache_dir.is_dir():
             try:
                 shutil.rmtree(repo_cache_dir)
                 removed += 1
             except OSError as exc:
                 errors.append(f"{repo_cache_dir}: {exc}")
-    if repo_id:
-        shared_removed, shared_errors = delete_unreferenced_shared_blobs(
-            cache_root, shared_blobs
-        )
-        removed += shared_removed
-        errors.extend(shared_errors)
-        remove_downloaded_model_path(repo_id, filename)
-        clear_cached_fit_for_model(repo_id)
+    shared_removed, shared_errors = delete_unreferenced_shared_blobs(
+        cache_root, shared_blobs
+    )
+    removed += shared_removed
+    errors.extend(shared_errors)
+    remove_downloaded_model_path(repo_id, filename)
+    clear_cached_fit_for_model(fit_key)
 
     return removed, errors
 

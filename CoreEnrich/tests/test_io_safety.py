@@ -52,6 +52,29 @@ def test_prepare_gsea_results_workdir_uses_writable_root(
     assert Path(extracted).name.startswith("gsea_results_")
 
 
+def test_prepare_gsea_results_workdir_cleans_staging_on_any_ordinary_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from coreenrich import utils
+
+    monkeypatch.setattr("coreenrich.lea_paths.app_writable_root", lambda: tmp_path)
+    archive = tmp_path / "study.zip"
+    archive.write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        utils,
+        "safe_extract_zip",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("unexpected extraction failure")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unexpected extraction failure"):
+        prepare_gsea_results_workdir(str(archive))
+
+    assert list(tmp_path.glob("gsea_results_*")) == []
+    assert utils.GSEA_STAGING_REMOVAL_PATH is None
+
+
 def test_get_gene_summaries_uses_https_timeout_and_species(
     monkeypatch: pytest.MonkeyPatch,
 ):

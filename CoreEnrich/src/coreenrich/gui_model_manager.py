@@ -575,9 +575,11 @@ class ModelManagerMixin:
         name = QLineEdit(import_dlg)
         repo = QLineEdit(import_dlg)
         filename = QLineEdit(import_dlg)
+        expected_sha256 = QLineEdit(import_dlg)
         form.addRow("Model key:", name)
         form.addRow("HF repo_id:", repo)
         form.addRow("GGUF filename:", filename)
+        form.addRow("Expected SHA-256 (optional):", expected_sha256)
         row = QHBoxLayout()
         detect_btn = QPushButton("Detect File", import_dlg)
         save_btn = QPushButton("Save", import_dlg)
@@ -630,7 +632,11 @@ class ModelManagerMixin:
                 )
 
         def _detect():
-            repo_id, _hint, _revision = _parse_hf_input(repo.text().strip())
+            try:
+                repo_id, _hint, _revision = _parse_hf_input(repo.text().strip())
+            except ValueError as exc:
+                QMessageBox.warning(import_dlg, "Detect File", str(exc))
+                return
             if not repo_id:
                 QMessageBox.warning(
                     import_dlg, "Detect File", "Enter HF repo (owner/repo or HF URL)."
@@ -686,6 +692,7 @@ class ModelManagerMixin:
                     filename=fname,
                     default_temperature=0.01,
                     revision=revision,
+                    expected_sha256=expected_sha256.text().strip() or None,
                 )
                 import_dlg.accept()
                 # Refresh UI after model is registered

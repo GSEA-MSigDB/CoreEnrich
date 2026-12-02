@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -46,10 +47,10 @@ from coreenrich.resource_limits import (
     CLUSTER_MAX_HARD,
     HUMANNET_MAX_BYTES,
     HUMANNET_MAX_EDGES,
-    MATRIX_MAX_CELLS,
     SENTENCE_SIM_MAX,
     ResourceLimitError,
     check_run_budget,
+    checked_product,
     decompress_gzip_limited,
     extract_zip_limited,
 )
@@ -182,12 +183,13 @@ def prepare_gsea_results_workdir(zip_or_dir: str) -> tuple[str, bool]:
     if os.path.isfile(p):
         from coreenrich.lea_paths import app_writable_root
 
+        GSEA_STAGING_REMOVAL_PATH = None
         extract_dir = tempfile.mkdtemp(
             prefix="gsea_results_", dir=str(app_writable_root())
         )
         try:
             safe_extract_zip(p, extract_dir)
-        except (OSError, ResourceLimitError):
+        except Exception:
             shutil.rmtree(extract_dir, ignore_errors=True)
             GSEA_STAGING_REMOVAL_PATH = None
             raise
@@ -273,8 +275,11 @@ def find_optimal_jaccard_clusters(scores, clusters_range, threshold_multiplier=1
     global_max_index = scores.index(max(scores))
     global_max_score = scores[global_max_index]
 
-    # Step 3: Check if the maximum score satisfies the threshold condition
-    if global_max_score >= max_score * threshold_multiplier:
+    # Step 3: Require a true relative improvement, including for negative scores.
+    required_improvement = abs(max_score) * max(
+        0.0, float(threshold_multiplier) - 1.0
+    )
+    if global_max_score >= max_score + required_improvement:
         return clusters_range[global_max_index]
 
     # Step 4: Return the tentative optimal cluster
@@ -298,7 +303,7 @@ def jaccard_clustering(
     # Step 1: Prepare the data
     leading_edge_array = leading_edge_df.to_numpy().T
     n_samples = leading_edge_array.shape[0]
-    max_clusters = min(max_clusters, n_samples - 1)
+    requested_max = min(max(1, int(max_clusters)), CLUSTER_MAX_HARD)
 
     # Step 2: Edge case for single sample
     if n_samples <= 1:
@@ -307,6 +312,9 @@ def jaccard_clustering(
     # Two gene sets cannot produce a silhouette score. Split only when they are
     # disjoint; otherwise keep them in one cluster.
     if n_samples == 2:
+        if requested_max < 2:
+            return np.array([1, 1], dtype=int), 1
+        checked_product(2, 2, label="Jaccard distance matrix")
         two_set_distances = pairwise_distances(
             leading_edge_array.astype(bool), metric="jaccard"
         )
@@ -317,6 +325,12 @@ def jaccard_clustering(
     # Step 3: Compute Jaccard distance matrix
     from coreenrich.run_progress import open_phase, progress_tick
 
+    max_clusters = min(requested_max, n_samples - 1)
+    checked_product(
+        n_samples,
+        n_samples,
+        label="Jaccard distance matrix",
+    )
     similarity_phase = open_phase("Similarity calculations", "pairwise Jaccard distances")
     try:
         jaccard_distances = pairwise_distances(
@@ -476,14 +490,16 @@ def _refresh_humannet_file(tsv: Path) -> None:
     gz_path = tsv.with_name(tsv.name + ".gz")
     incoming = tsv.with_name(tsv.name + ".incoming")
     try:
+        incoming.unlink(missing_ok=True)
         diag(f"Downloading HumanNet network from {_HUMANNET_URL}...")
         _download_file_with_ssl_fallback(
             _HUMANNET_URL, str(gz_path), max_bytes=HUMANNET_MAX_BYTES
         )
         diag(f"Decompressing {gz_path}...")
         decompress_gzip_limited(gz_path, incoming, max_bytes=HUMANNET_MAX_BYTES)
-        if not _usable_saved_network(incoming):
-            raise OSError("HumanNet download was empty.")
+        if incoming.is_symlink() or not incoming.is_file():
+            raise OSError("HumanNet download did not produce a regular file.")
+        _validate_humannet_tsv(incoming)
         replace_file(incoming, tsv)
     finally:
         incoming.unlink(missing_ok=True)
@@ -566,6 +582,69 @@ def download_humannet(cache_dir: str | None = None) -> str:
     return str(tsv)
 
 
+def _iter_validated_humannet_edges(path: str | Path):
+    """Yield HumanNet edges while rejecting malformed or oversized graphs."""
+    edge_count = 0
+    genes: set[str] = set()
+    with open(path, "r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if line_number % 10_000 == 0:
+                check_run_budget()
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split("\t")
+            if len(parts) < 3:
+                raise OSError(
+                    f"HumanNet line {line_number} does not contain two genes "
+                    "and a weight."
+                )
+            gene1, gene2, score = (
+                parts[0].strip(),
+                parts[1].strip(),
+                parts[2].strip(),
+            )
+            if not gene1 or not gene2:
+                raise OSError(
+                    f"HumanNet line {line_number} contains a blank gene identifier."
+                )
+            try:
+                weight = float(score)
+            except ValueError as exc:
+                raise OSError(
+                    f"HumanNet line {line_number} has a non-numeric weight."
+                ) from exc
+            if not math.isfinite(weight):
+                raise OSError(
+                    f"HumanNet line {line_number} has a non-finite weight."
+                )
+
+            edge_count += 1
+            if edge_count > HUMANNET_MAX_EDGES:
+                raise ResourceLimitError(
+                    f"HumanNet exceeds the {HUMANNET_MAX_EDGES} edge limit."
+                )
+            genes.add(gene1)
+            genes.add(gene2)
+            yield gene1, gene2, weight
+
+    if edge_count == 0 or len(genes) < 2:
+        raise OSError(
+            "HumanNet does not contain a non-empty graph with at least two genes."
+        )
+
+
+def _validate_humannet_tsv(path: str | Path) -> tuple[int, int]:
+    """Fully validate a HumanNet candidate and return edge/gene counts."""
+    edge_count = 0
+    genes: set[str] = set()
+    for gene1, gene2, _weight in _iter_validated_humannet_edges(path):
+        edge_count += 1
+        genes.add(gene1)
+        genes.add(gene2)
+    return edge_count, len(genes)
+
+
 def load_humannet_graph(cache_dir: str | None = None) -> "ig.Graph":
     """
     Load HumanNet network into an igraph graph with caching.
@@ -599,25 +678,11 @@ def load_humannet_graph(cache_dir: str | None = None) -> "ig.Graph":
     weights = []
     genes = set()
 
-    with open(tsv_path, "r", encoding="utf-8") as f:
-        for line_number, line in enumerate(f, 1):
-            if line_number % 10_000 == 0:
-                check_run_budget()
-            parts = line.strip().split("\t")
-            if len(parts) >= 3:
-                gene1, gene2, score = parts[0], parts[1], parts[2]
-                try:
-                    weight = float(score)
-                    genes.add(gene1)
-                    genes.add(gene2)
-                    edges.append((gene1, gene2))
-                    weights.append(weight)
-                except ValueError:
-                    continue
-            if len(edges) > HUMANNET_MAX_EDGES:
-                raise ResourceLimitError(
-                    f"HumanNet exceeds the {HUMANNET_MAX_EDGES} edge limit."
-                )
+    for gene1, gene2, weight in _iter_validated_humannet_edges(tsv_path):
+        genes.add(gene1)
+        genes.add(gene2)
+        edges.append((gene1, gene2))
+        weights.append(weight)
 
     G = ig.Graph()
     gene_list = sorted(genes)
@@ -710,16 +775,17 @@ def visualize_subclusters(
             )
         )
 
-    if genes_not_in_network:
+    remainder_in_graph = set(genes_not_in_network) & set(gene_names)
+    if remainder_in_graph:
         legend_elements.append(
             plt.Line2D(
                 [0],
                 [0],
                 marker="o",
                 color="w",
-                markerfacecolor="red",
+                markerfacecolor="lightgray",
                 markersize=10,
-                label=f"Not in network ({len(genes_not_in_network)} genes)",
+                label=f"Remainder ({len(remainder_in_graph)} genes)",
             )
         )
 
@@ -849,6 +915,7 @@ def subcluster_genes_semantic(
             }
         }
 
+    checked_product(n, n, label="Semantic distance matrix")
     dist = pairwise_distances(X, metric="cosine", n_jobs=1)
     np.fill_diagonal(dist, 0.0)
 
@@ -1252,11 +1319,7 @@ def kmeans_clustering_with_elbow(data, cluster_max=10, seed=42):
 
     n_samples = len(data.index)
     n_features = int(getattr(data, "shape", (n_samples, 0))[1] or 0)
-    if n_samples * max(n_features, 1) > MATRIX_MAX_CELLS:
-        raise ResourceLimitError(
-            f"K-means input has {n_samples * n_features} cells, exceeding "
-            f"the {MATRIX_MAX_CELLS} cell limit."
-        )
+    checked_product(n_samples, max(n_features, 1), label="K-means input")
     max_k = max(1, min(int(cluster_max), n_samples, CLUSTER_MAX_HARD))
     X = data.to_numpy() if hasattr(data, "to_numpy") else np.asarray(data)
     X = np.asarray(X, dtype=float)
@@ -1378,15 +1441,24 @@ def clean_gene_summaries(summaries, threshold=0.8):
     if not all_sentences:
         return cleaned_summaries, 0, 0, 0, 0, 0, 0
 
-    redundant_sentences = set()
+    redundant_sentence_indices: dict[str, set[int]] = {}
     if len(all_sentences) <= SENTENCE_SIM_MAX:
-        vectorizer = TfidfVectorizer()
-        tfidf_matrix = vectorizer.fit_transform(all_sentences)
-        similarity_matrix = cosine_similarity(tfidf_matrix)
-        for i, row in enumerate(similarity_matrix):
-            for j in range(i + 1, len(row)):
-                if row[j] > threshold:
-                    redundant_sentences.add(all_sentences[j])
+        for gene, sentences in gene_to_sentences.items():
+            if len(sentences) < 2:
+                continue
+            checked_product(
+                len(sentences),
+                len(sentences),
+                label=f"Sentence similarity matrix for {gene}",
+            )
+            vectorizer = TfidfVectorizer()
+            tfidf_matrix = vectorizer.fit_transform(sentences)
+            similarity_matrix = cosine_similarity(tfidf_matrix)
+            redundant = redundant_sentence_indices.setdefault(gene, set())
+            for i, row in enumerate(similarity_matrix):
+                for j in range(i + 1, len(row)):
+                    if row[j] > threshold:
+                        redundant.add(j)
     else:
         diag(
             f"Skipping pairwise sentence similarity for {len(all_sentences)} "
@@ -1394,10 +1466,12 @@ def clean_gene_summaries(summaries, threshold=0.8):
         )
 
     for gene, sentences in gene_to_sentences.items():
-        kept = [sentences[0]] if sentences else []
-        kept.extend(
-            sentence for sentence in sentences[1:] if sentence not in redundant_sentences
-        )
+        redundant = redundant_sentence_indices.get(gene, set())
+        kept = [
+            sentence
+            for index, sentence in enumerate(sentences)
+            if index == 0 or index not in redundant
+        ]
         cleaned_summary = " ".join(kept).strip()
         filtered_sentence_count += len(kept)
 

@@ -93,22 +93,44 @@ if _missing_pure:
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
+_ASSETS_DIR = _PROJECT_ROOT / "assets"
+_ICO = _ASSETS_DIR / "coreenrich.ico"
+_ICNS = _ASSETS_DIR / "coreenrich.icns"
+_VERSION_INFO = _SPEC_DIR / "file_version_info.txt"
+_BUNDLE_ID = "org.gsea-msigdb.coreenrich"
+_APP_VERSION = "0.1"
+if not _DARWIN and not _ICO.is_file():
+    raise RuntimeError(f"Missing Windows icon asset: {_ICO}")
+if _DARWIN and not _ICNS.is_file():
+    raise RuntimeError(f"Missing macOS icon asset: {_ICNS}")
+if not _DARWIN and not _VERSION_INFO.is_file():
+    raise RuntimeError(f"Missing Windows version resource: {_VERSION_INFO}")
+
+_exe_kwargs = {
+    "exclude_binaries": True,
+    "name": "CoreEnrich",
+    "debug": False,
+    "bootloader_ignore_signals": False,
+    "strip": False,
+    "upx": False,
+    "console": False,
+    "disable_windowed_traceback": False,
+    "argv_emulation": False,
+    "target_arch": "universal2" if _DARWIN else None,
+    "codesign_identity": None,
+    "entitlements_file": None,
+}
+if _DARWIN:
+    _exe_kwargs["icon"] = str(_ICNS)
+else:
+    _exe_kwargs["icon"] = str(_ICO)
+    _exe_kwargs["version"] = str(_VERSION_INFO)
+
 gui_exe = EXE(
     pyz,
     a.scripts,
     [],
-    exclude_binaries=True,
-    name="CoreEnrich",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch="universal2" if _DARWIN else None,
-    codesign_identity=None,
-    entitlements_file=None,
+    **_exe_kwargs,
 )
 
 coll = COLLECT(
@@ -126,6 +148,19 @@ if _DARWIN:
     app = BUNDLE(
         coll,
         name="CoreEnrich.app",
-        icon=None,
-        bundle_identifier="com.coreenrich.app",
+        icon=str(_ICNS),
+        bundle_identifier=_BUNDLE_ID,
+        info_plist={
+            "CFBundleName": "CoreEnrich",
+            "CFBundleDisplayName": "CoreEnrich",
+            "CFBundleIdentifier": _BUNDLE_ID,
+            "CFBundleShortVersionString": _APP_VERSION,
+            "CFBundleVersion": _APP_VERSION,
+            "CFBundlePackageType": "APPL",
+            "LSMinimumSystemVersion": "13.0",
+            "NSHumanReadableCopyright": (
+                "Copyright (c) 2026 Sanford Burnham Prebys / GSEA-MSigDB"
+            ),
+            "NSHighResolutionCapable": True,
+        },
     )

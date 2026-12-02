@@ -2,6 +2,7 @@ import argparse
 
 import pytest
 
+from coreenrich import reportFormat, runtime
 from coreenrich.llama_policy import get_bounded_temperature
 from coreenrich.option_specs import (
     ensure_organism,
@@ -130,6 +131,12 @@ def test_format_text_escapes_raw_html():
     assert "alert" in html
 
 
+def test_format_text_fallback_preserves_safe_line_breaks(monkeypatch):
+    monkeypatch.setattr(reportFormat, "markdown2", None)
+    html = str(reportFormat.format_text("<unsafe>\nnext"))
+    assert html == "&lt;unsafe&gt;<br>\nnext"
+
+
 def test_extract_finish_reason_and_length_truncation():
     streamed = {"choices": [{"message": {"content": "x"}, "finish_reason": "length"}]}
     assert extract_finish_reason(streamed) == "length"
@@ -169,6 +176,23 @@ def test_mark_completion_uses_text_when_finish_reason_is_missing():
         assert "incomplete" not in _marked(
             {"choices": [{"finish_reason": reason}]}, "ok"
         )
+
+
+@pytest.mark.parametrize("prefix", ["", "summary_", "integration_", "themes_"])
+def test_copy_response_metadata_propagates_refusal_with_stage_prefix(prefix):
+    target = {}
+    runtime._copy_response_metadata(
+        target,
+        {
+            "finish_reason": "stop",
+            "refusal": "Policy refusal",
+            "incomplete": True,
+        },
+        prefix=prefix,
+    )
+    assert target[f"{prefix}refusal"] == "Policy refusal"
+    assert target[f"{prefix}finish_reason"] == "stop"
+    assert target[f"{prefix}incomplete"] is True
 
 
 def test_partition_lera_theme_summaries_by_direction():

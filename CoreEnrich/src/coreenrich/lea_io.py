@@ -89,14 +89,19 @@ def _append_run_log(text: str) -> None:
     append_run_log_at(_run_log_path, text)
 
 
-def begin_run_log(output_dir: str | Path) -> Path:
-    """Create ``run.log`` and tee future output to it."""
+def begin_run_log(output_dir: str | Path, *, append: bool = False) -> Path:
+    """Create or resume ``run.log`` and tee future output to it."""
     global _run_log_path
     path = Path(output_dir) / RUN_LOG_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as log_file:
-        log_file.write("CoreEnrich run log\n")
-        log_file.write("================\n")
+    resuming = append and path.is_file()
+    with open(path, "a" if resuming else "w", encoding="utf-8") as log_file:
+        if resuming:
+            log_file.write("\nCoreEnrich resumed run log\n")
+            log_file.write("==========================\n")
+        else:
+            log_file.write("CoreEnrich run log\n")
+            log_file.write("================\n")
     _run_log_path = path
     return path
 

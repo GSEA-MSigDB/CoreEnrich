@@ -11,9 +11,18 @@ import pytest
 from coreenrich import lea_paths, model_catalog
 from coreenrich.gguf_utils import (
     ModelCacheIntegrityError,
+    _persist_artifact_identity,
     find_cached_gguf_for_repo,
 )
-from coreenrich.llama_fit import get_cached_fit_for_model, set_cached_fit_for_model
+from coreenrich.llama_fit import (
+    fit_cache_key_for_artifact,
+    get_cached_fit_for_model,
+    set_cached_fit_for_model,
+)
+
+
+REV_A = "a" * 40
+REV_B = "b" * 40
 
 
 @pytest.fixture()
@@ -48,26 +57,25 @@ def _set_main_ref(cache_root: Path, repo_id: str, revision: str) -> None:
     ref.write_text(revision, encoding="utf-8")
 
 
-def test_find_cached_prefers_refs_main_and_persists_identity(
+def _record_verified(cache_root: Path, repo_id: str, path: Path) -> dict:
+    repo_cache = cache_root / f"models--{repo_id.replace('/', '--')}"
+    return _persist_artifact_identity(repo_id, path, repo_cache)
+
+
+def test_find_cached_rejects_unverified_first_use(
     isolated_cache: Path,
 ):
     repo_id = "owner/model"
     filename = "shared.gguf"
-    _snapshot(isolated_cache, repo_id, "rev-a", filename, b"old")
-    current = _snapshot(isolated_cache, repo_id, "rev-b", filename, b"current")
-    _set_main_ref(isolated_cache, repo_id, "rev-b")
+    _snapshot(isolated_cache, repo_id, REV_A, filename, b"local-only")
+    _set_main_ref(isolated_cache, repo_id, REV_A)
 
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
 
-    assert found is not None
-    assert Path(found).resolve() == current.resolve()
-    record = model_catalog.get_downloaded_model_record(repo_id)
-    assert record is not None
-    assert record["filename"] == filename
-    assert record["revision"] == "rev-b"
-    assert record["sha256"] == hashlib.sha256(b"current").hexdigest()
+    assert found is None
+    assert model_catalog.get_downloaded_model_record(repo_id) is None
 
 
 def test_find_cached_rejects_ambiguous_snapshots_without_ref(
@@ -75,8 +83,8 @@ def test_find_cached_rejects_ambiguous_snapshots_without_ref(
 ):
     repo_id = "owner/model"
     filename = "shared.gguf"
-    _snapshot(isolated_cache, repo_id, "rev-a", filename, b"a")
-    _snapshot(isolated_cache, repo_id, "rev-b", filename, b"b")
+    _snapshot(isolated_cache, repo_id, REV_A, filename, b"a")
+    _snapshot(isolated_cache, repo_id, REV_B, filename, b"b")
 
     assert (
         find_cached_gguf_for_repo(
@@ -90,8 +98,9 @@ def test_find_cached_rejects_ambiguous_snapshots_without_ref(
 def test_find_cached_rejects_recorded_digest_mismatch(isolated_cache: Path):
     repo_id = "owner/model"
     filename = "shared.gguf"
-    current = _snapshot(isolated_cache, repo_id, "rev-a", filename, b"trusted")
-    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    current = _snapshot(isolated_cache, repo_id, REV_A, filename, b"trusted")
+    _set_main_ref(isolated_cache, repo_id, REV_A)
+    _record_verified(isolated_cache, repo_id, current)
     assert find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
@@ -109,8 +118,9 @@ def test_find_cached_hashes_when_size_and_mtime_are_unchanged(
 ):
     repo_id = "owner/model"
     filename = "shared.gguf"
-    current = _snapshot(isolated_cache, repo_id, "rev-a", filename, b"aaaa")
-    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    current = _snapshot(isolated_cache, repo_id, REV_A, filename, b"aaaa")
+    _set_main_ref(isolated_cache, repo_id, REV_A)
+    _record_verified(isolated_cache, repo_id, current)
     assert find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
@@ -134,8 +144,9 @@ def test_status_listing_does_not_reread_a_size_and_mtime_match(
 
     repo_id = "owner/model"
     filename = "shared.gguf"
-    current = _snapshot(isolated_cache, repo_id, "rev-a", filename, b"aaaa")
-    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    current = _snapshot(isolated_cache, repo_id, REV_A, filename, b"aaaa")
+    _set_main_ref(isolated_cache, repo_id, REV_A)
+    _record_verified(isolated_cache, repo_id, current)
     assert find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
@@ -158,6 +169,7 @@ def test_find_cached_accepts_a_nested_gguf_path(isolated_cache: Path):
     revision = "c" * 40
     _snapshot(isolated_cache, repo_id, revision, "other/model.gguf", b"other")
     current = _snapshot(isolated_cache, repo_id, revision, filename, b"nested")
+    _record_verified(isolated_cache, repo_id, current)
 
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache), revision=revision
@@ -174,23 +186,31 @@ def test_find_cached_accepts_a_nested_gguf_path(isolated_cache: Path):
 def test_new_revision_invalidates_repo_fit_cache(isolated_cache: Path):
     repo_id = "owner/model"
     filename = "shared.gguf"
-    _snapshot(isolated_cache, repo_id, "rev-a", filename, b"first")
-    _set_main_ref(isolated_cache, repo_id, "rev-a")
+    first = _snapshot(isolated_cache, repo_id, REV_A, filename, b"first")
+    _set_main_ref(isolated_cache, repo_id, REV_A)
+    first_identity = _record_verified(isolated_cache, repo_id, first)
     assert find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
-    set_cached_fit_for_model(repo_id, {"n_ctx": 4096})
-    assert get_cached_fit_for_model(repo_id) is not None
+    first_key = fit_cache_key_for_artifact(
+        repo_id,
+        filename,
+        first_identity["revision"],
+        first_identity["sha256"],
+    )
+    set_cached_fit_for_model(first_key, {"n_ctx": 4096})
+    assert get_cached_fit_for_model(first_key) is not None
 
-    current = _snapshot(isolated_cache, repo_id, "rev-b", filename, b"second")
-    _set_main_ref(isolated_cache, repo_id, "rev-b")
+    current = _snapshot(isolated_cache, repo_id, REV_B, filename, b"second")
+    _set_main_ref(isolated_cache, repo_id, REV_B)
+    _record_verified(isolated_cache, repo_id, current)
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache)
     )
 
     assert found is not None
     assert Path(found).resolve() == current.resolve()
-    assert get_cached_fit_for_model(repo_id) is None
+    assert get_cached_fit_for_model(first_key) is None
 
 
 def _blob_symlink(snapshot: Path, blob: Path) -> None:
@@ -220,6 +240,7 @@ def test_find_cached_keeps_commit_for_a_blob_symlink(
     blob.write_bytes(content)
     snapshot = repo / "snapshots" / revision / filename
     _blob_symlink(snapshot, blob)
+    _record_verified(isolated_cache, repo_id, snapshot)
 
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache), revision=revision
@@ -256,6 +277,7 @@ def test_find_cached_keeps_one_copy_through_an_xet_blob_chain(isolated_cache: Pa
         pytest.skip(f"symlinks are not available: {exc}")
     snapshot = repo / "snapshots" / revision / filename
     _blob_symlink(snapshot, etag)
+    _record_verified(isolated_cache, repo_id, snapshot)
 
     found = find_cached_gguf_for_repo(
         repo_id, filename, cache_dir=str(isolated_cache), revision=revision

@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -30,10 +31,13 @@ from typing import Callable
 
 from coreenrich.gguf_utils import (
     ModelCacheIntegrityError,
+    ModelIdentityPersistenceError,
+    _blob_has_incomplete_sibling,
     _hf_hub_repo_cache_dir,
     _is_usable_gguf_artifact,
     _normalize_gguf_path,
     _path_is_inside,
+    _path_is_link_or_junction,
     _persist_artifact_identity,
     _snapshot_revision,
     _resolved_shared_blob,
@@ -41,11 +45,13 @@ from coreenrich.gguf_utils import (
     delete_unreferenced_shared_blobs,
     find_cached_gguf_for_repo,
     lexical_path_inside,
+    prove_repo_cache_path,
     safe_blob_name,
     safe_relative_gguf_path,
 )
 from coreenrich.lea_io import diag
 from coreenrich.lea_paths import atomic_write_json
+from coreenrich.model_identity import normalize_sha256, validate_hf_model_repo_id
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -61,6 +67,11 @@ PROGRESS_LOG_INTERVAL_SECONDS = 15.0
 # An empty or corrupt lock younger than this may still be the publisher
 # writing it. Older than this, nothing can read a pid from it, so it is stale.
 STALE_UNPARSED_LOCK_SECONDS = 5.0
+# A model file larger than 128 GiB is outside the supported desktop runtime
+# envelope and is rejected before any transfer starts.
+MAX_MODEL_BYTES = 128 * 1024**3
+MIN_FREE_SPACE_MARGIN_BYTES = 2 * 1024**3
+FREE_SPACE_MARGIN_FRACTION = 0.10
 
 READY = "ready"
 NOT_DOWNLOADED = "not_downloaded"
@@ -103,6 +114,18 @@ class ModelVerificationError(ModelCacheIntegrityError):
     def __init__(self, message: str, *, check: str) -> None:
         super().__init__(message)
         self.check = check
+
+
+class ModelMetadataPersistenceError(RuntimeError):
+    """Valid model bytes could not be committed to trusted metadata."""
+
+
+class ModelDownloadPolicyError(RuntimeError):
+    """Hub metadata or local capacity violates download policy."""
+
+    def __init__(self, message: str, *, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass
@@ -250,6 +273,10 @@ def classify_download_error(exc: BaseException) -> str:
         return "stall"
     if isinstance(exc, DownloadBusy):
         return "conflict"
+    if isinstance(exc, (ModelMetadataPersistenceError, ModelIdentityPersistenceError)):
+        return "metadata"
+    if isinstance(exc, ModelDownloadPolicyError):
+        return exc.kind
     if isinstance(exc, ModelVerificationError):
         return "integrity"
     if isinstance(exc, ModelCacheIntegrityError):
@@ -299,6 +326,10 @@ def user_message_for_error(exc: BaseException) -> str:
         return str(exc) or "This model is already being downloaded in another session."
     if kind == "integrity":
         return str(exc)
+    if kind == "metadata":
+        return str(exc)
+    if kind == "policy":
+        return str(exc)
     if kind == "authentication":
         return (
             "Hugging Face denied access. Check the token and whether the "
@@ -328,8 +359,13 @@ def _http_status(exc: BaseException) -> int | None:
 
 
 def _status_path(cache_root: Path, repo_id: str, filename: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo_id}__{filename}")[:180]
-    return cache_root / "download_status" / f"{safe}.json"
+    repo = validate_hf_model_repo_id(repo_id)
+    safe_filename = safe_relative_gguf_path(filename)
+    if safe_filename is None:
+        raise ValueError("Download status filename must be a relative GGUF path.")
+    identity = f"{repo}\0{safe_filename}".encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()
+    return Path(cache_root) / "download_status" / f"{digest}.json"
 
 
 def _lock_path(cache_root: Path, repo_id: str, filename: str) -> Path:
@@ -522,6 +558,10 @@ def reconcile_partial_blobs(
     left in place.
     """
     blob_dir = repo_cache / "blobs"
+    if _path_is_link_or_junction(blob_dir):
+        raise ModelCacheIntegrityError(
+            f"Repository blob directory is a link or junction: {blob_dir}"
+        )
     if not blob_dir.is_dir():
         return "fresh"
     incompletes = [path for path in blob_dir.glob("*.incomplete") if path.is_file()]
@@ -551,7 +591,7 @@ def reconcile_partial_blobs(
 
 def incomplete_byte_count(repo_cache: Path, etag: str | None = None) -> int:
     blob_dir = repo_cache / "blobs"
-    if not blob_dir.is_dir():
+    if _path_is_link_or_junction(blob_dir) or not blob_dir.is_dir():
         return 0
     total = 0
     for path in blob_dir.glob("*.incomplete"):
@@ -575,11 +615,58 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def validate_model_metadata_size(metadata: dict) -> int:
+    """Return a trustworthy positive size within the supported hard ceiling."""
+    if not isinstance(metadata, dict):
+        raise ModelDownloadPolicyError(
+            "Hugging Face returned invalid model file metadata.",
+            kind="metadata",
+        )
+    size = metadata.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise ModelDownloadPolicyError(
+            "Hugging Face did not provide a valid positive model file size; "
+            "the download was not started.",
+            kind="metadata",
+        )
+    if size > MAX_MODEL_BYTES:
+        raise ModelDownloadPolicyError(
+            f"The model is {format_byte_size(size)}, above CoreEnrich's "
+            f"{format_byte_size(MAX_MODEL_BYTES)} hard download limit.",
+            kind="policy",
+        )
+    return size
+
+
+def ensure_download_free_space(cache_root: Path, expected_size: int) -> None:
+    """Require room for the model plus a fixed/proportional safety margin."""
+    margin = max(
+        MIN_FREE_SPACE_MARGIN_BYTES,
+        int(expected_size * FREE_SPACE_MARGIN_FRACTION),
+    )
+    try:
+        free = int(shutil.disk_usage(cache_root).free)
+    except OSError as exc:
+        raise ModelDownloadPolicyError(
+            f"Could not determine free space for the model cache: {exc}",
+            kind="storage",
+        ) from exc
+    required = expected_size + margin
+    if free < required:
+        raise ModelDownloadPolicyError(
+            f"Insufficient free space for this model. "
+            f"{format_byte_size(required)} is required (including safety margin); "
+            f"{format_byte_size(free)} is available.",
+            kind="storage",
+        )
+
+
 def verify_downloaded_file(
     path: Path,
     *,
     expected_size: int | None,
     etag: str | None,
+    expected_sha256: str | None = None,
 ) -> dict:
     """Check size and SHA-256 when Hub metadata authoritatively provides them.
 
@@ -601,9 +688,22 @@ def verify_downloaded_file(
             check="size",
         )
     normalized = normalize_etag(etag)
-    if normalized and SHA256_RE.fullmatch(normalized):
+    metadata_digest = normalized if normalized and SHA256_RE.fullmatch(normalized) else None
+    pinned_digest = normalize_sha256(expected_sha256)
+    if expected_sha256 and pinned_digest is None:
+        raise ModelVerificationError(
+            "The catalog expected SHA-256 is invalid.",
+            check="metadata",
+        )
+    if metadata_digest and pinned_digest and metadata_digest != pinned_digest:
+        raise ModelVerificationError(
+            "The catalog SHA-256 does not match authoritative Hugging Face metadata.",
+            check="metadata",
+        )
+    authoritative_digest = pinned_digest or metadata_digest
+    if authoritative_digest:
         digest = file_sha256(path)
-        if digest != normalized:
+        if digest != authoritative_digest:
             raise ModelVerificationError(
                 f"SHA-256 mismatch for {path.name}. The download is invalid. "
                 "Re-download it.",
@@ -613,7 +713,7 @@ def verify_downloaded_file(
             "verification": "sha256",
             "sha256": digest,
             "size": size,
-            "note": "SHA-256 matched the Hugging Face etag.",
+            "note": "SHA-256 matched authoritative Hub/catalog metadata.",
         }
     if expected_size is not None and int(expected_size) > 0:
         return {
@@ -667,6 +767,16 @@ def resolve_snapshot_file(
     )
 
 
+def _validate_repo_cache_layout(repo_cache: Path) -> None:
+    """Reject link/junction cache subdirectories before Hub writes or cleanup."""
+    for name in ("blobs", "snapshots", "refs"):
+        child = repo_cache / name
+        if _path_is_link_or_junction(child):
+            raise ModelCacheIntegrityError(
+                f"Repository cache {name} directory is a link or junction: {child}"
+            )
+
+
 def fetch_hub_metadata(
     repo_id: str,
     filename: str,
@@ -674,6 +784,7 @@ def fetch_hub_metadata(
     token: str | None,
 ) -> dict:
     """Read Hub file size, etag, and commit hash for ``revision``."""
+    repo_id = validate_hf_model_repo_id(repo_id)
     configure_huggingface_hub_env()
     from huggingface_hub import get_hf_file_metadata, hf_hub_url
 
@@ -710,6 +821,7 @@ def resolve_immutable_revision(
     """
     from coreenrich.model_catalog import pinned_revision_for_repo
 
+    repo_id = validate_hf_model_repo_id(repo_id)
     if not pinned:
         pinned = pinned_revision_for_repo(repo_id, filename)
     if pinned:
@@ -800,20 +912,26 @@ def _remove_bad_snapshot(
 ) -> None:
     """Delete a failed snapshot only when both names stay inside the cache."""
     cache_root = repo_cache.parent
+    if prove_repo_cache_path(cache_root, repo_cache) is None:
+        return
     shared: list[Path] = []
     safe_revision = str(revision or "").strip().lower()
     safe_name = safe_relative_gguf_path(filename)
     if is_immutable_revision(safe_revision) and safe_name:
         revision_dir = repo_cache / "snapshots" / safe_revision
         snapshot = revision_dir / safe_name
-        if lexical_path_inside(snapshot, revision_dir):
+        if lexical_path_inside(snapshot, revision_dir) and _path_is_inside(
+            snapshot, repo_cache
+        ):
             _unlink_noted_shared_blob(snapshot, cache_root, shared)
     blob_name = safe_blob_name(etag)
     if blob_name:
         blob_dir = repo_cache / "blobs"
         for suffix in ("", ".incomplete"):
             blob = blob_dir / f"{blob_name}{suffix}"
-            if not lexical_path_inside(blob, blob_dir):
+            if not lexical_path_inside(blob, blob_dir) or not _path_is_inside(
+                blob, repo_cache
+            ):
                 continue
             if suffix == "" and _another_snapshot_uses_blob(repo_cache, blob):
                 continue
@@ -834,6 +952,11 @@ def remove_partial_download(
     from coreenrich.gguf_utils import _model_cache_dir
     from coreenrich.model_catalog import remove_downloaded_model_path
 
+    repo_id = validate_hf_model_repo_id(repo_id)
+    safe_filename = safe_relative_gguf_path(filename)
+    if safe_filename is None:
+        raise ValueError("filename must be a relative .gguf path.")
+    filename = safe_filename
     root = Path(cache_dir or _model_cache_dir())
     lock = _lock_path(root, repo_id, filename)
     if lock.is_file() and _lock_is_live(lock):
@@ -845,6 +968,12 @@ def remove_partial_download(
     if status.get("state") == READY:
         return False
     repo_cache = _hf_hub_repo_cache_dir(root, repo_id)
+    if prove_repo_cache_path(root, repo_cache) is None:
+        raise ModelCacheIntegrityError(
+            "Refusing cache cleanup because the repository directory failed "
+            f"containment proof: {repo_cache}"
+        )
+    _validate_repo_cache_layout(repo_cache)
     etag = normalize_etag(status.get("etag"))
     _remove_bad_snapshot(
         repo_cache,
@@ -856,7 +985,9 @@ def remove_partial_download(
     shared: list[Path] = []
     if etag and blob_dir.is_dir():
         for path in blob_dir.glob("*.incomplete"):
-            if _partial_belongs_to_etag(path.name, etag):
+            if _partial_belongs_to_etag(
+                path.name, etag
+            ) and _path_is_inside(path, repo_cache):
                 _unlink_noted_shared_blob(path, root, shared)
     delete_unreferenced_shared_blobs(root, shared)
     try:
@@ -882,6 +1013,11 @@ def inspect_model_status(
     """Derive model status from files and download metadata, not name alone."""
     from coreenrich.gguf_utils import _model_cache_dir
 
+    repo_id = validate_hf_model_repo_id(repo_id)
+    safe_filename = safe_relative_gguf_path(filename)
+    if safe_filename is None:
+        raise ValueError("filename must be a relative .gguf path.")
+    filename = safe_filename
     root = Path(cache_dir or _model_cache_dir())
     repo_cache = _hf_hub_repo_cache_dir(root, repo_id)
     try:
@@ -1050,6 +1186,15 @@ class _TransferSession:
                     self.on_stall(message)
 
 
+def _stop_transfer_watchdog(
+    session: _TransferSession, watcher: threading.Thread
+) -> None:
+    """Stop and join the stall watcher before publishing later states."""
+    session.stop_watch.set()
+    if watcher is not threading.current_thread() and watcher.is_alive():
+        watcher.join()
+
+
 def _displayed_bytes(bar) -> int:
     """Bytes the UI should show for one Hugging Face progress bar.
 
@@ -1158,18 +1303,29 @@ def download_model(
     sleeper: Callable[[float], None] = time.sleep,
 ) -> str:
     """Download ``filename`` from ``repo_id`` and return the verified snapshot path."""
+    repo_id = validate_hf_model_repo_id(repo_id)
     safe_filename = safe_relative_gguf_path(filename)
-    if not repo_id or safe_filename is None:
+    if safe_filename is None:
         raise ValueError(
             "repo_id and a relative .gguf filename are required to download a model."
         )
     filename = safe_filename
     from coreenrich.gguf_utils import _model_cache_dir
-    from coreenrich.model_catalog import pinned_revision_for_repo
+    from coreenrich.model_catalog import (
+        expected_sha256_for_repo,
+        get_downloaded_model_record,
+        is_custom_model_artifact,
+        pin_custom_model_revision,
+        pinned_revision_for_repo,
+    )
 
-    cache_root = Path(cache_dir or _model_cache_dir()).expanduser()
+    cache_root = Path(
+        os.path.abspath(Path(cache_dir or _model_cache_dir()).expanduser())
+    )
     cache_root.mkdir(parents=True, exist_ok=True)
     token = token or None
+    status_lock = threading.RLock()
+    status_terminal = False
 
     def emit(event: str, message: str) -> None:
         line = f"{utc_timestamp()} download {event}: {message}"
@@ -1180,6 +1336,7 @@ def download_model(
             diag(safe)
 
     def save_state(state: str, **fields) -> None:
+        nonlocal status_terminal
         payload = {
             "repo_id": repo_id,
             "filename": filename,
@@ -1193,7 +1350,50 @@ def download_model(
             "error_kind": fields.get("error_kind") or "",
             "verification": fields.get("verification") or "",
         }
-        write_download_status(cache_root, payload)
+        with status_lock:
+            if status_terminal:
+                return
+            write_download_status(cache_root, payload)
+            if state in {READY, INTERRUPTED, FAILED, INVALID}:
+                status_terminal = True
+
+    def persist_custom_revision(resolved_revision: str) -> None:
+        if not is_custom_model_artifact(repo_id, filename):
+            return
+        try:
+            pin_custom_model_revision(repo_id, resolved_revision, filename)
+            stored = pinned_revision_for_repo(repo_id, filename)
+        except Exception as exc:
+            raise ModelMetadataPersistenceError(
+                "Model bytes were verified, but the custom model revision "
+                f"could not be persisted: {exc}"
+            ) from exc
+        if stored != resolved_revision:
+            raise ModelMetadataPersistenceError(
+                "Model bytes were verified, but the custom model revision "
+                "was not persisted."
+            )
+
+    def persist_verified_artifact(
+        local_path: Path,
+        repo_cache: Path,
+        resolved_revision: str,
+        verified: dict,
+    ) -> None:
+        persist_custom_revision(resolved_revision)
+        try:
+            _persist_artifact_identity(
+                repo_id,
+                local_path,
+                repo_cache,
+                verified_sha256=str(verified.get("sha256") or ""),
+                verified_size=int(verified["size"]),
+            )
+        except ModelIdentityPersistenceError as exc:
+            raise ModelMetadataPersistenceError(
+                "Model bytes were verified, but their trusted identity "
+                f"could not be persisted: {exc}"
+            ) from exc
 
     cached = None
     try:
@@ -1208,14 +1408,36 @@ def download_model(
         save_state(INVALID, detail=str(exc), error_kind="integrity")
         raise
     if cached:
+        record = get_downloaded_model_record(repo_id, filename) or {}
+        cached_revision = str(record.get("revision") or "")
+        try:
+            persist_custom_revision(cached_revision)
+        except ModelMetadataPersistenceError as exc:
+            save_state(
+                FAILED,
+                detail=str(exc),
+                error_kind="metadata",
+                revision=cached_revision,
+                downloaded_bytes=Path(cached).stat().st_size,
+                expected_bytes=Path(cached).stat().st_size,
+                verification="record",
+            )
+            emit("failed", str(exc))
+            raise
         emit("completed", f"Using verified cache {cached}")
-        save_state(
-            READY,
-            detail="Cached and verified",
-            verification="record",
-            downloaded_bytes=Path(cached).stat().st_size,
-            expected_bytes=Path(cached).stat().st_size,
-        )
+        try:
+            save_state(
+                READY,
+                detail="Cached and verified",
+                verification="record",
+                revision=cached_revision,
+                downloaded_bytes=Path(cached).stat().st_size,
+                expected_bytes=Path(cached).stat().st_size,
+            )
+        except Exception as exc:
+            raise ModelMetadataPersistenceError(
+                f"Verified cache status could not be persisted: {exc}"
+            ) from exc
         return cached
 
     lock_path = _lock_path(cache_root, repo_id, filename)
@@ -1244,9 +1466,33 @@ def download_model(
             )
             raise DownloadFailed(message, kind=classify_download_error(exc)) from exc
 
+        repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
+        if prove_repo_cache_path(cache_root, repo_cache) is None:
+            message = (
+                "Refusing model cache access because the repository directory "
+                f"failed containment proof: {repo_cache}"
+            )
+            save_state(
+                INVALID,
+                detail=message,
+                error_kind="integrity",
+                revision=resolved_revision,
+            )
+            raise ModelCacheIntegrityError(message)
+        try:
+            _validate_repo_cache_layout(repo_cache)
+        except ModelCacheIntegrityError as exc:
+            save_state(
+                INVALID,
+                detail=str(exc),
+                error_kind="integrity",
+                revision=resolved_revision,
+            )
+            raise
+
         if str(previous.get("state") or "") == INVALID:
             _remove_bad_snapshot(
-                _hf_hub_repo_cache_dir(cache_root, repo_id),
+                repo_cache,
                 str(previous.get("revision") or resolved_revision),
                 filename,
                 normalize_etag(previous.get("etag")),
@@ -1273,38 +1519,138 @@ def download_model(
                 revision=resolved_revision,
             )
             raise DownloadFailed(message, kind=classify_download_error(exc)) from exc
-        etag = normalize_etag(metadata.get("etag"))
-        expected_size = metadata.get("size")
-        commit = str(metadata.get("commit_hash") or "").strip().lower()
-        if commit and commit != resolved_revision:
-            message = (
-                f"Pinned revision {resolved_revision} does not match the "
-                f"Hugging Face commit {commit} for {filename}."
-            )
+        try:
+            expected_size = validate_model_metadata_size(metadata)
+            etag = normalize_etag(metadata.get("etag"))
+            expected_sha256 = expected_sha256_for_repo(repo_id, filename)
+            commit = str(metadata.get("commit_hash") or "").strip().lower()
+            if not is_immutable_revision(commit):
+                raise ModelDownloadPolicyError(
+                    "Hugging Face metadata did not identify an immutable commit; "
+                    "the download was not started.",
+                    kind="metadata",
+                )
+            if commit != resolved_revision:
+                raise ModelDownloadPolicyError(
+                    f"Pinned revision {resolved_revision} does not match the "
+                    f"Hugging Face commit {commit} for {filename}.",
+                    kind="metadata",
+                )
+        except Exception as exc:
+            message = user_message_for_error(exc)
             emit("failed", message)
             save_state(
                 FAILED,
                 detail=message,
-                error_kind="missing",
+                error_kind=classify_download_error(exc),
+                revision=resolved_revision,
+            )
+            raise DownloadFailed(message, kind=classify_download_error(exc)) from exc
+
+        adoption_path = repo_cache / "snapshots" / resolved_revision / filename
+        if (
+            _is_usable_gguf_artifact(adoption_path)
+            and _path_is_inside(adoption_path, repo_cache)
+            and not _blob_has_incomplete_sibling(adoption_path)
+        ):
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled("Download cancelled.")
+                save_state(
+                    VERIFYING,
+                    revision=resolved_revision,
+                    expected_bytes=expected_size,
+                    etag=etag,
+                    downloaded_bytes=adoption_path.stat().st_size,
+                    detail="Verifying existing cache",
+                )
+                emit("verification_started", adoption_path.name)
+                verified = verify_downloaded_file(
+                    adoption_path,
+                    expected_size=expected_size,
+                    etag=etag,
+                    expected_sha256=expected_sha256,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled("Download cancelled.")
+                persist_verified_artifact(
+                    adoption_path,
+                    repo_cache,
+                    resolved_revision,
+                    verified,
+                )
+                try:
+                    save_state(
+                        READY,
+                        revision=resolved_revision,
+                        expected_bytes=verified["size"],
+                        downloaded_bytes=verified["size"],
+                        etag=etag,
+                        verification=verified["verification"],
+                        detail=verified.get("note") or "Verified",
+                    )
+                except Exception as exc:
+                    raise ModelMetadataPersistenceError(
+                        f"Verified cache status could not be persisted: {exc}"
+                    ) from exc
+                final_path = _normalize_gguf_path(str(adoption_path))
+                emit("verification_completed", verified.get("note") or "Verified")
+                emit("completed", final_path)
+                return final_path
+            except DownloadCancelled as exc:
+                save_state(
+                    INTERRUPTED,
+                    revision=resolved_revision,
+                    expected_bytes=expected_size,
+                    etag=etag,
+                    downloaded_bytes=adoption_path.stat().st_size,
+                    detail=user_message_for_error(exc),
+                    error_kind="cancelled",
+                )
+                emit("cancelled", user_message_for_error(exc))
+                raise
+            except ModelVerificationError as exc:
+                _remove_bad_snapshot(repo_cache, resolved_revision, filename, etag)
+                save_state(
+                    INVALID,
+                    revision=resolved_revision,
+                    expected_bytes=expected_size,
+                    etag=etag,
+                    detail=str(exc),
+                    error_kind="integrity",
+                    verification=exc.check,
+                )
+                emit("failed", f"{exc}\n{traceback.format_exc()}")
+                raise
+            except ModelMetadataPersistenceError as exc:
+                save_state(
+                    FAILED,
+                    revision=resolved_revision,
+                    expected_bytes=expected_size,
+                    etag=etag,
+                    downloaded_bytes=adoption_path.stat().st_size,
+                    detail=str(exc),
+                    error_kind="metadata",
+                    verification=verified.get("verification", ""),
+                )
+                emit("failed", str(exc))
+                raise
+
+        try:
+            ensure_download_free_space(cache_root, expected_size)
+        except ModelDownloadPolicyError as exc:
+            message = user_message_for_error(exc)
+            emit("failed", message)
+            save_state(
+                FAILED,
+                detail=message,
+                error_kind=classify_download_error(exc),
                 revision=resolved_revision,
                 etag=etag,
                 expected_bytes=expected_size,
             )
-            raise DownloadFailed(message, kind="missing")
-        if not is_immutable_revision(resolved_revision):
-            message = (
-                f"Pinned revision {resolved_revision!r} is not an immutable commit."
-            )
-            emit("failed", message)
-            save_state(
-                FAILED,
-                detail=message,
-                error_kind="missing",
-                revision=resolved_revision,
-            )
-            raise DownloadFailed(message, kind="missing")
+            raise DownloadFailed(message, kind=classify_download_error(exc)) from exc
 
-        repo_cache = _hf_hub_repo_cache_dir(cache_root, repo_id)
         partial_state = reconcile_partial_blobs(repo_cache, etag)
         if partial_state == "restart":
             emit(
@@ -1368,6 +1714,8 @@ def download_model(
             watcher = threading.Thread(target=session.watch, name="download-stall", daemon=True)
             watcher.start()
             bar_cls = _controlled_tqdm(tqdm_class or _HeadlessBar, session)
+            local_path: Path | None = None
+            verified: dict | None = None
             try:
                 session.raise_if_stopped()
                 returned = downloader(
@@ -1378,9 +1726,12 @@ def download_model(
                     token=token,
                     tqdm_class=bar_cls,
                 )
+                # Cancellation may arrive after the downloader's final callback.
+                session.raise_if_stopped()
                 # Hashing a multi-gigabyte file can take longer than the stall
                 # window. Stop the watcher before verification starts.
-                session.stop_watch.set()
+                _stop_transfer_watchdog(session, watcher)
+                session.raise_if_stopped()
                 local_path = resolve_snapshot_file(
                     Path(returned), repo_cache, resolved_revision, filename
                 )
@@ -1394,29 +1745,42 @@ def download_model(
                 )
                 emit("verification_started", local_path.name)
                 verified = verify_downloaded_file(
-                    local_path, expected_size=expected_size, etag=etag
+                    local_path,
+                    expected_size=expected_size,
+                    etag=etag,
+                    expected_sha256=expected_sha256,
                 )
+                # Do not commit identity or READY after a late cancellation.
+                session.raise_if_stopped()
                 emit(
                     "verification_completed",
                     verified.get("note") or verified["verification"],
                 )
-                _persist_artifact_identity(repo_id, local_path, repo_cache)
-                final_path = _normalize_gguf_path(str(local_path))
-                save_state(
-                    READY,
-                    revision=resolved_revision,
-                    expected_bytes=verified["size"],
-                    downloaded_bytes=verified["size"],
-                    etag=etag,
-                    verification=verified["verification"],
-                    detail=verified.get("note") or "Verified",
+                persist_verified_artifact(
+                    local_path,
+                    repo_cache,
+                    resolved_revision,
+                    verified,
                 )
+                final_path = _normalize_gguf_path(str(local_path))
+                try:
+                    save_state(
+                        READY,
+                        revision=resolved_revision,
+                        expected_bytes=verified["size"],
+                        downloaded_bytes=verified["size"],
+                        etag=etag,
+                        verification=verified["verification"],
+                        detail=verified.get("note") or "Verified",
+                    )
+                except Exception as exc:
+                    raise ModelMetadataPersistenceError(
+                        f"Verified cache status could not be persisted: {exc}"
+                    ) from exc
                 emit("completed", final_path)
-                from coreenrich.model_catalog import pin_custom_model_revision
-
-                pin_custom_model_revision(repo_id, resolved_revision, filename)
                 return final_path
             except DownloadCancelled as exc:
+                _stop_transfer_watchdog(session, watcher)
                 save_state(
                     INTERRUPTED,
                     revision=resolved_revision,
@@ -1428,7 +1792,30 @@ def download_model(
                 )
                 emit("cancelled", user_message_for_error(exc))
                 raise
+            except ModelMetadataPersistenceError as exc:
+                _stop_transfer_watchdog(session, watcher)
+                save_state(
+                    FAILED,
+                    revision=resolved_revision,
+                    expected_bytes=expected_size,
+                    etag=etag,
+                    downloaded_bytes=(
+                        local_path.stat().st_size
+                        if local_path is not None and local_path.is_file()
+                        else session.done
+                    ),
+                    detail=str(exc),
+                    error_kind="metadata",
+                    verification=(
+                        str(verified.get("verification") or "")
+                        if verified is not None
+                        else ""
+                    ),
+                )
+                emit("failed", str(exc))
+                raise
             except ModelVerificationError as exc:
+                _stop_transfer_watchdog(session, watcher)
                 _remove_bad_snapshot(repo_cache, resolved_revision, filename, etag)
                 save_state(
                     INVALID,
@@ -1442,6 +1829,7 @@ def download_model(
                 emit("failed", f"{exc}\n{traceback.format_exc()}")
                 raise
             except ModelCacheIntegrityError as exc:
+                _stop_transfer_watchdog(session, watcher)
                 save_state(
                     INVALID,
                     revision=resolved_revision,
@@ -1453,6 +1841,7 @@ def download_model(
                 emit("failed", f"{exc}\n{traceback.format_exc()}")
                 raise
             except Exception as exc:
+                _stop_transfer_watchdog(session, watcher)
                 kind = classify_download_error(exc)
                 message = user_message_for_error(exc)
                 diagnostic = redact_secret(traceback.format_exc(), token)
@@ -1505,6 +1894,6 @@ def download_model(
                 emit(event, f"{message}\n{diagnostic}")
                 raise DownloadFailed(message, kind=kind) from exc
             finally:
-                session.stop_watch.set()
+                _stop_transfer_watchdog(session, watcher)
     finally:
         release_download_lock(lock_path)

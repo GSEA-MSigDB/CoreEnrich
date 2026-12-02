@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from coreenrich import lea_lm, lera_lm
+from coreenrich.resource_limits import ResourceLimitError
 
 
 def _write_gsea_run(root: Path, edb_xml: str, ranks: list[tuple[str, float]]) -> Path:
@@ -21,6 +22,44 @@ def _write_gsea_run(root: Path, edb_xml: str, ranks: list[tuple[str, float]]) ->
         encoding="utf-8",
     )
     return root
+
+
+def test_lea_checks_rank_by_set_product_before_dense_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gsea_dir = _write_gsea_run(
+        tmp_path / "gsea",
+        """<EDB>
+  <DTG GENESET="C5#SET" NES="1.5" NP="0.01" FDR="0.1"
+       HIT_INDICES="0" RANK_AT_ES="0" RANK_SCORE_AT_ES="0.4"/>
+</EDB>
+""",
+        [("G0", 2.0), ("G1", 1.0)],
+    )
+    monkeypatch.setattr(
+        lea_lm,
+        "checked_product",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ResourceLimitError("LEA matrix blocked")
+        ),
+    )
+    params = argparse.Namespace(
+        zip=str(gsea_dir),
+        output_dir=str(tmp_path / "output"),
+        pval=1.0,
+        fdr=1.0,
+        nes_mode="value",
+        nes=0.0,
+        nes_percentile=100.0,
+        cluster_method="jaccard",
+        cluster_max=3,
+        seed=0,
+        geneinfo="none",
+        lea_core="union",
+        organism="human",
+    )
+    with pytest.raises(ResourceLimitError, match="LEA matrix blocked"):
+        lea_lm.main(params)
 
 
 def test_lea_negative_pipeline_uses_nes_and_excludes_pre_trough_hit(

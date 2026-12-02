@@ -40,7 +40,7 @@ from coreenrich.resource_limits import (
     attach_run_budget,
     clear_run_budget,
 )
-from coreenrich.run_provenance import file_sha256
+from coreenrich.run_provenance import build_run_provenance, file_sha256
 from coreenrich.workflow import (
     InputValidationError,
     ModelSetupError,
@@ -194,9 +194,10 @@ def rebuild_annotate_cluster_data_from_gmt(source_dir: Path) -> dict[str, dict]:
 
     rows = parse_gmt_file(str(gmt))
     rebuilt: dict[str, dict] = {}
-    for set_name, _description, members in rows:
+    for set_name, description, members in rows:
         rebuilt[set_name] = {
             "gene_sets": [set_name],
+            "description": description,
             "gene_count": len(members),
             "core_genes": {g: ANNOTATION_UNAVAILABLE for g in members},
         }
@@ -324,6 +325,7 @@ def apply_self_assessments(
     *,
     source_report: Path,
     source_method: str,
+    assessment_provenance: dict | None = None,
 ) -> dict:
     """Return a deep-copied payload with self_assessment fields filled in."""
     updated = copy.deepcopy(payload)
@@ -335,20 +337,30 @@ def apply_self_assessments(
         if isinstance(cluster, dict):
             cluster["self_assessment"] = assessment
 
-    provenance = updated.get("provenance")
-    if not isinstance(provenance, dict):
-        provenance = {}
-        updated["provenance"] = provenance
+    source_provenance = updated.get("provenance")
+    updated["source_provenance"] = (
+        copy.deepcopy(source_provenance)
+        if isinstance(source_provenance, dict)
+        else {}
+    )
+    provenance = (
+        copy.deepcopy(assessment_provenance)
+        if isinstance(assessment_provenance, dict)
+        else {"method": "self_assess"}
+    )
+    updated["provenance"] = provenance
     try:
         source_hash = file_sha256(source_report)
     except OSError:
         source_hash = ""
-    provenance["self_assess_source"] = {
+    source_record = {
         "path": str(source_report),
         "sha256": source_hash,
         "method": source_method,
         "tool": "self_assess",
     }
+    provenance["source_report"] = dict(source_record)
+    provenance["self_assess_source"] = dict(source_record)
     return updated
 
 
@@ -463,7 +475,11 @@ def _prepare_model_client(params: SimpleNamespace):
 
 def run_self_assessment(args: argparse.Namespace) -> int:
     """Assess clusters in a finished report; write a new output directory."""
-    from coreenrich.runtime import generate_self_assessment, save_analysis_results
+    from coreenrich.runtime import (
+        _refresh_final_model_identity,
+        generate_self_assessment,
+        save_analysis_results,
+    )
 
     report_json = resolve_report_json(args.results)
     source_dir = report_json.parent
@@ -546,11 +562,30 @@ def run_self_assessment(args: argparse.Namespace) -> int:
         if isinstance(cluster, dict) and has_usable_self_assessment(cluster):
             assessments[str(key)] = copy.deepcopy(cluster["self_assessment"])
 
+    identity = (
+        params.model_identity
+        if isinstance(params.model_identity, dict)
+        else {}
+    )
+    _refresh_final_model_identity(
+        params,
+        client=client,
+        is_llamacpp=is_llamacpp,
+        exact_model=exact_model,
+        repo_id=identity.get("repo_id"),
+        model_path=getattr(client, "model_path", None),
+    )
+    assessment_provenance = build_run_provenance(
+        params,
+        [],
+        analysis_payload={"analysis": assessments},
+    )
     updated = apply_self_assessments(
         payload,
         assessments,
         source_report=report_json,
         source_method=source_method,
+        assessment_provenance=assessment_provenance,
     )
     report_status = save_analysis_results(
         str(output_dir), SELF_ASSESS_OUTFILE, updated, params

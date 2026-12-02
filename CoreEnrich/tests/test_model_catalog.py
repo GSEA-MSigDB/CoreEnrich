@@ -3,7 +3,7 @@ import urllib.request
 
 import pytest
 
-from coreenrich import lea_paths
+from coreenrich import lea_paths, model_catalog
 from coreenrich.model_catalog import (
     LLAMACPP_MODELS,
     OFFERED_MODELS,
@@ -279,3 +279,35 @@ def test_custom_model_filename_must_stay_inside_the_repository(tmp_path, monkeyp
     finally:
         monkeypatch.undo()
         reload_model_catalog()
+
+
+def test_custom_model_persists_explicit_expected_sha256(tmp_path, monkeypatch):
+    custom = tmp_path / "custom_models.json"
+    custom.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(lea_paths, "get_custom_models_path", lambda: custom)
+    digest = "a" * 64
+    try:
+        register_custom_llamacpp_model(
+            "pinned-digest",
+            "owner/repo",
+            "model.gguf",
+            expected_sha256=digest,
+        )
+        stored = json.loads(custom.read_text(encoding="utf-8"))
+        assert stored["pinned-digest"]["sha256"] == digest
+        with pytest.raises(ValueError, match="SHA-256"):
+            register_custom_llamacpp_model(
+                "bad-digest",
+                "owner/repo",
+                "model.gguf",
+                expected_sha256="not-a-digest",
+            )
+    finally:
+        monkeypatch.undo()
+        reload_model_catalog()
+
+
+def test_builtin_catalog_sha256_pins_are_well_formed():
+    for config in model_catalog.DEFAULT_LLAMACPP_MODELS.values():
+        assert len(config["sha256"]) == 64
+        int(config["sha256"], 16)

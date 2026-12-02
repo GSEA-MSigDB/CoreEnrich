@@ -35,6 +35,43 @@ def test_parse_gct_reads_dimensions(tmp_path: Path):
     assert df.shape == (2, 3)
 
 
+def test_parse_gct_bounds_pandas_to_declared_rows_plus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gct = tmp_path / "bounded.gct"
+    gct.write_text(
+        "#1.2\n"
+        "1\t1\n"
+        "Name\tDescription\tSampleA\n"
+        "GENE1\tdesc1\t1.5\n",
+        encoding="utf-8",
+    )
+    observed: dict[str, int] = {}
+    real_read_csv = pd.read_csv
+
+    def capture_read_csv(*args, **kwargs):
+        observed["nrows"] = kwargs["nrows"]
+        return real_read_csv(*args, **kwargs)
+
+    monkeypatch.setattr("coreenrich.lera_lm.pd.read_csv", capture_read_csv)
+    parse_gct(str(gct))
+    assert observed["nrows"] == 2
+
+
+def test_parse_gct_detects_rows_beyond_declared_shape(tmp_path: Path):
+    gct = tmp_path / "extra-row.gct"
+    gct.write_text(
+        "#1.2\n"
+        "1\t1\n"
+        "Name\tDescription\tSampleA\n"
+        "GENE1\tdesc1\t1.5\n"
+        "GENE2\tdesc2\t2.5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="data dimensions"):
+        parse_gct(str(gct))
+
+
 def test_parse_gct_canonicalizes_name_and_fills_residuals(tmp_path: Path):
     gct = tmp_path / "std.gct"
     gct.write_text(

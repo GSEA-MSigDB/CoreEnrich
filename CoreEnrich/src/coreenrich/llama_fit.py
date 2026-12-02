@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -16,6 +18,11 @@ from gguf.constants import GGML_QUANT_SIZES
 from sklearn.cluster import KMeans
 from coreenrich.lea_io import diag
 from coreenrich.lea_paths import get_model_fit_cache_path
+from coreenrich.model_identity import (
+    normalize_immutable_revision,
+    normalize_sha256,
+    validate_hf_model_repo_id,
+)
 
 _DEVICE_HEAP_CACHE: dict[str, list[dict]] = {}
 
@@ -27,7 +34,8 @@ DEFAULT_FIXED_OVERHEAD = 100 * 1024 * 1024
 DEFAULT_KV_DTYPE_BYTES = 2
 GPU_RUNTIME_RESERVE_FRAC = 0.10
 GPU_MIN_RUNTIME_RESERVE = 1024 * 1024 * 1024
-FIT_POLICY_VERSION = 1
+FIT_POLICY_VERSION = 2
+FIT_CACHE_KEY_PREFIX = "artifact:v2:"
 MAX_GPU_LOAD_PLANS = 8
 CPU_OS_RESERVE_FRAC = 0.15
 CPU_MIN_OS_RESERVE = 1536 * 1024 * 1024
@@ -66,7 +74,35 @@ def hardware_fit_fingerprint() -> str:
         machine = platform.machine() or ""
     except Exception:
         machine = ""
-    return f"{FIT_POLICY_VERSION}:{sys.platform}:{machine}:{mem_bucket}"
+    backend = "metal" if sys.platform == "darwin" else "vulkan"
+    try:
+        devices = (
+            _get_metal_device_heaps()
+            if backend == "metal"
+            else _get_vulkan_device_heaps()
+        )
+    except Exception:
+        devices = []
+    normalized_devices = [
+        {
+            "index": int(device.get("index") or 0),
+            "name": str(device.get("name") or ""),
+            "size": int(device.get("size") or 0),
+            "unified": bool(device.get("unified")),
+        }
+        for device in devices
+        if isinstance(device, dict)
+    ]
+    device_json = json.dumps(
+        normalized_devices, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    device_digest = hashlib.sha256(device_json.encode("utf-8")).hexdigest()[:24]
+    sizes = [int(device["size"]) for device in normalized_devices]
+    library = os.path.basename(os.environ.get("LLAMA_CPP_LIB", "")).lower() or "auto"
+    return (
+        f"{FIT_POLICY_VERSION}:{sys.platform}:{machine}:{mem_bucket}:{backend}:"
+        f"{library}:{len(sizes)}:{sum(sizes)}:{max(sizes, default=0)}:{device_digest}"
+    )
 
 
 def _fit_fingerprint_matches(entry: dict[str, Any]) -> bool:
@@ -99,6 +135,66 @@ def default_user_fit_cache_path() -> Path:
     return get_model_fit_cache_path()
 
 
+def _artifact_identity(
+    repo_id: str,
+    filename: object,
+    revision: object,
+    sha256: object,
+) -> dict[str, str]:
+    repo = validate_hf_model_repo_id(repo_id)
+    relative = str(filename or "")
+    parts = relative.split("/")
+    if (
+        not relative
+        or "\\" in relative
+        or relative.startswith("/")
+        or any(part in {"", ".", ".."} for part in parts)
+        or not relative.lower().endswith(".gguf")
+    ):
+        raise ValueError("Fit cache filename must be a relative GGUF path.")
+    commit = normalize_immutable_revision(revision)
+    digest = normalize_sha256(sha256)
+    if commit is None or digest is None:
+        raise ValueError("Fit cache requires an immutable revision and SHA-256.")
+    return {
+        "repo_id": repo,
+        "filename": relative,
+        "revision": commit,
+        "sha256": digest,
+    }
+
+
+def fit_cache_key_for_artifact(
+    repo_id: str,
+    filename: object,
+    revision: object,
+    sha256: object,
+) -> str:
+    """Return a collision-free key for one exact verified GGUF artifact."""
+    identity = _artifact_identity(repo_id, filename, revision, sha256)
+    return FIT_CACHE_KEY_PREFIX + json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+
+
+def _identity_from_fit_cache_key(key: str) -> dict[str, str] | None:
+    text = str(key or "")
+    if not text.startswith(FIT_CACHE_KEY_PREFIX):
+        return None
+    try:
+        payload = json.loads(text[len(FIT_CACHE_KEY_PREFIX) :])
+        if not isinstance(payload, dict):
+            return None
+        return _artifact_identity(
+            payload.get("repo_id"),
+            payload.get("filename"),
+            payload.get("revision"),
+            payload.get("sha256"),
+        )
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
 def load_model_fit() -> dict[str, Any]:
     p = default_user_fit_cache_path()
     if not p.exists():
@@ -122,22 +218,37 @@ def save_model_fit(cache: dict[str, Any]) -> None:
 
 
 def get_cached_fit_for_model(key: str) -> dict[str, Any] | None:
+    identity = _identity_from_fit_cache_key(key)
+    if identity is None:
+        # Repo-only entries from older releases are ambiguous and unsafe to reuse.
+        return None
     hit = _SESSION_FIT_CACHE.get(key)
-    if isinstance(hit, dict):
+    if isinstance(hit, dict) and hit.get("artifact_identity") == identity:
         # Session-local entries were computed in this process; do not
         # re-check the fingerprint. Available RAM (and thus a fingerprint
         # that used it) changes after the model is loaded.
         return hit
     disk = load_model_fit()
     entry = disk.get(key)
-    if not isinstance(entry, dict) or not _fit_fingerprint_matches(entry):
+    if (
+        not isinstance(entry, dict)
+        or entry.get("artifact_identity") != identity
+        or not _fit_fingerprint_matches(entry)
+    ):
         return None
     _SESSION_FIT_CACHE[key] = entry
     return entry
 
 
 def set_cached_fit_for_model(key: str, params: dict[str, Any]) -> None:
-    payload = {**params, "hardware_fingerprint": hardware_fit_fingerprint()}
+    identity = _identity_from_fit_cache_key(key)
+    if identity is None:
+        raise ValueError("Fit cache keys must identify an exact verified artifact.")
+    payload = {
+        **params,
+        "artifact_identity": identity,
+        "hardware_fingerprint": hardware_fit_fingerprint(),
+    }
     _SESSION_FIT_CACHE[key] = payload
     cache = load_model_fit()
     cache[key] = {**payload}
@@ -145,7 +256,7 @@ def set_cached_fit_for_model(key: str, params: dict[str, Any]) -> None:
 
 
 def clear_cached_fit_for_model(key: str) -> None:
-    """Remove a model's persisted and in-session VRAM fit profile."""
+    """Remove one exact artifact profile, or one legacy ambiguous key."""
     _SESSION_FIT_CACHE.pop(key, None)
     cache = load_model_fit()
     if key not in cache:

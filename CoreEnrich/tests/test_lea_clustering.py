@@ -2,21 +2,26 @@ import argparse
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from coreenrich.lea_lm import (
     build_kmeans_lea_cluster_data,
     flatten_clusters,
     leading_edge_hit_indices,
 )
+from coreenrich.resource_limits import ResourceLimitError
 from coreenrich.utils import (
     cap_network_communities,
     clean_and_prepare_data_jaccard,
+    find_optimal_jaccard_clusters,
     generate_jaccard_cluster_data,
     jaccard_clustering,
     jaccard_core_gene_symbols,
     kmeans_clustering_with_elbow,
     prepare_lea_kmeans_features,
     subcluster_genes,
+    subcluster_genes_semantic,
+    visualize_subclusters,
 )
 
 
@@ -163,6 +168,124 @@ def test_jaccard_two_disjoint_sets_are_not_forced_together(tmp_path):
     cores = {tuple(sorted(info["core_genes"])) for info in flat.values()}
     assert ("G1", "G2") in cores
     assert ("G3",) in cores
+
+
+def test_jaccard_two_sets_respect_cluster_max_one(tmp_path):
+    df = pd.DataFrame(
+        {"SET_A": [1, 0], "SET_B": [0, 1]},
+        index=["G1", "G2"],
+    )
+    labels, n_clusters = jaccard_clustering(
+        df, max_clusters=1, output_dir=str(tmp_path)
+    )
+    assert n_clusters == 1
+    assert list(labels) == [1, 1]
+
+
+def test_jaccard_negative_silhouette_requires_real_relative_improvement():
+    assert (
+        find_optimal_jaccard_clusters(
+            [-0.2, -0.3, -0.19],
+            [2, 3, 4],
+            threshold_multiplier=1.1,
+        )
+        == 2
+    )
+    assert (
+        find_optimal_jaccard_clusters(
+            [-0.2, -0.3, -0.17],
+            [2, 3, 4],
+            threshold_multiplier=1.1,
+        )
+        == 4
+    )
+
+
+def test_jaccard_checks_quadratic_allocation_before_distance_matrix(
+    tmp_path, monkeypatch
+):
+    from coreenrich import utils
+
+    df = pd.DataFrame(
+        {
+            "SET_A": [1, 0, 0],
+            "SET_B": [0, 1, 0],
+            "SET_C": [0, 0, 1],
+        },
+        index=["G1", "G2", "G3"],
+    )
+    monkeypatch.setattr(
+        utils,
+        "checked_product",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ResourceLimitError("Jaccard allocation blocked")
+        ),
+    )
+    monkeypatch.setattr(
+        utils,
+        "pairwise_distances",
+        lambda *_args, **_kwargs: pytest.fail("distance matrix must not be built"),
+    )
+    with pytest.raises(ResourceLimitError, match="allocation blocked"):
+        jaccard_clustering(df, max_clusters=3, output_dir=str(tmp_path))
+
+
+def test_semantic_checks_quadratic_allocation_before_distance_matrix(monkeypatch):
+    from coreenrich import utils
+
+    monkeypatch.setattr(
+        utils,
+        "checked_product",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ResourceLimitError("Semantic allocation blocked")
+        ),
+    )
+    monkeypatch.setattr(
+        utils,
+        "pairwise_distances",
+        lambda *_args, **_kwargs: pytest.fail("distance matrix must not be built"),
+    )
+    with pytest.raises(ResourceLimitError, match="Semantic allocation blocked"):
+        subcluster_genes_semantic(
+            "C",
+            {
+                "A": "alpha signaling pathway",
+                "B": "beta metabolic pathway",
+                "C": "gamma repair pathway",
+            },
+        )
+
+
+def test_subcluster_legend_matches_remainder_nodes(tmp_path, monkeypatch):
+    import igraph as ig
+    import networkx  # noqa: F401
+    from coreenrich import utils
+
+    graph = ig.Graph.TupleList(
+        [("A", "B"), ("B", "C")],
+        vertex_name_attr="name",
+    )
+    graph.es["weight"] = [1.0, 1.0]
+    entries: list[dict] = []
+    real_line = utils.plt.Line2D
+
+    def capture_line(*args, **kwargs):
+        entries.append(kwargs)
+        return real_line(*args, **kwargs)
+
+    monkeypatch.setattr(utils.plt, "Line2D", capture_line)
+    visualize_subclusters(
+        "Cluster",
+        graph,
+        [{"A", "B"}],
+        {"C", "NOT_IN_GRAPH"},
+        output_dir=str(tmp_path),
+    )
+
+    remainder = [entry for entry in entries if entry.get("label", "").startswith("Remainder")]
+    assert len(remainder) == 1
+    assert remainder[0]["label"] == "Remainder (1 genes)"
+    assert remainder[0]["markerfacecolor"] == "lightgray"
 
 
 def test_cap_network_communities_counts_remainder_against_max():

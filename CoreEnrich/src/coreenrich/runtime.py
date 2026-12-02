@@ -7,6 +7,7 @@ import re
 import shutil
 import time
 import traceback
+import uuid
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
@@ -46,6 +47,7 @@ from coreenrich.llama_fit import (
     apply_manual_fit_overrides,
     clear_cached_fit_for_model,
     compute_and_log_fit_for_model,
+    fit_cache_key_for_artifact,
     get_cached_fit_for_model,
     iter_load_candidates,
     select_fallback_candidate,
@@ -97,10 +99,18 @@ from coreenrich.resource_limits import (
     clear_run_budget,
     consume_llm_call,
     ensure_llm_token_capacity,
+    ensure_stage_call_capacity,
     record_llm_usage,
 )
 from coreenrich.run_provenance import build_run_provenance, file_sha256
-from coreenrich.lea_paths import atomic_write_json, atomic_write_text
+from coreenrich.lea_paths import atomic_publish_text_pair, atomic_write_json
+from coreenrich.staged_inference import (
+    InferenceCheckpoint,
+    claim_run_directory_lease,
+    release_run_directory_lease,
+    verified_complete_response,
+    write_run_status,
+)
 from coreenrich.workflow import (
     ExternalServiceError,
     InputValidationError,
@@ -335,12 +345,14 @@ def initialize_client(
             current_fit: dict | None = None,
             chat_template_kwargs: dict | None = None,
             fit_candidates: list | None = None,
+            fit_cache_key: str | None = None,
         ):
             self._llm = llm
             self.model_path = model_path
             self.repo_id = repo_id
             self._current_fit = current_fit or {}
             self.chat_template_kwargs = dict(chat_template_kwargs or {})
+            self.fit_cache_key = fit_cache_key
             self._fit_candidates = [
                 c for c in (fit_candidates or []) if isinstance(c, dict)
             ]
@@ -411,41 +423,57 @@ def initialize_client(
             and n_gpu_layers_override is None
             and (model_compute or "automatic").strip().lower() == "automatic"
         )
-        model_path = None
-        if pre_downloaded_model_path and _path_is_regular_file(pre_downloaded_model_path):
-            model_path = _normalize_gguf_path(pre_downloaded_model_path)
-            diag(f"Found model in cache: {model_path}")
-        else:
-            model_path = find_cached_gguf_for_repo(
-                repo_id, filename, cache_dir=_model_cache_dir()
-            ) if repo_id and filename else None
-            if model_path:
-                diag(f"Using cached GGUF: {model_path}")
-            else:
-                raise FileNotFoundError(
-                    f"GGUF missing for {repo_id}/{filename}. Callers must download the model first."
+        model_path = (
+            find_cached_gguf_for_repo(repo_id, filename, cache_dir=_model_cache_dir())
+            if repo_id and filename
+            else None
+        )
+        if pre_downloaded_model_path and model_path:
+            supplied = _normalize_gguf_path(pre_downloaded_model_path)
+            if supplied != _normalize_gguf_path(model_path):
+                raise ModelSetupError(
+                    "The prepared model path does not match the verified artifact record."
                 )
+        if model_path:
+            diag(f"Using verified cached GGUF: {model_path}")
+        else:
+            raise FileNotFoundError(
+                f"GGUF missing for {repo_id}/{filename}. Callers must download the model first."
+            )
 
         if not _path_is_regular_file(model_path):
             raise FileNotFoundError(f"GGUF missing after download: {model_path}")
 
-        if fit_params is None and repo_id:
+        fit_cache_key = None
+        if repo_id and filename:
+            record = get_downloaded_model_record(repo_id, filename) or {}
             try:
-                cached = get_cached_fit_for_model(repo_id)
+                fit_cache_key = fit_cache_key_for_artifact(
+                    repo_id,
+                    filename,
+                    record.get("revision"),
+                    record.get("sha256"),
+                )
+            except ValueError:
+                fit_cache_key = None
+
+        if fit_params is None and fit_cache_key:
+            try:
+                cached = get_cached_fit_for_model(fit_cache_key)
                 if cached is not None:
                     fit_params = cached
-                    diag(f"Using cached fit for {repo_id}: {fit_params}")
+                    diag(f"Using cached fit for {repo_id}/{filename}: {fit_params}")
                 else:
-                    diag(f"Computing fit for {repo_id}...")
+                    diag(f"Computing fit for {repo_id}/{filename}...")
                     try:
-                        parsed = compute_and_log_fit_for_model(repo_id, model_path)
+                        parsed = compute_and_log_fit_for_model(fit_cache_key, model_path)
                         if parsed:
                             fit_params = parsed
-                            diag(f"Computed fit for {repo_id}")
+                            diag(f"Computed fit for {repo_id}/{filename}")
                     except Exception as _e:
-                        diag(f"Failed to compute fit for {repo_id}: {_e}")
+                        diag(f"Failed to compute fit for {repo_id}/{filename}: {_e}")
             except Exception as _e:
-                diag(f"Error loading/creating fit for {repo_id}: {_e}")
+                diag(f"Error loading/creating fit for {repo_id}/{filename}: {_e}")
 
         fit_params = apply_manual_fit_overrides(
             fit_params,
@@ -461,13 +489,13 @@ def initialize_client(
         except TemporaryNctxError as exc:
             raise ModelSetupError(str(exc)) from exc
         except Exception:
-            if persist_validated_fit and repo_id:
+            if persist_validated_fit and fit_cache_key:
                 try:
-                    clear_cached_fit_for_model(repo_id)
+                    clear_cached_fit_for_model(fit_cache_key)
                 except Exception as cache_exc:
                     diag(f"Failed to clear rejected llama.cpp fit: {cache_exc}")
             raise
-        if persist_validated_fit and repo_id and fit_params and plan.get("n_ctx"):
+        if persist_validated_fit and fit_cache_key and fit_params and plan.get("n_ctx"):
             loaded_layers = int(plan.get("n_gpu_layers") or 0)
             loaded_nctx = int(plan.get("n_ctx") or 0)
             validated_fit = dict(fit_params)
@@ -475,7 +503,7 @@ def initialize_client(
                 {"n_gpu_layers": loaded_layers, "n_ctx": loaded_nctx}
             )
             try:
-                set_cached_fit_for_model(repo_id, validated_fit)
+                set_cached_fit_for_model(fit_cache_key, validated_fit)
                 fit_params = validated_fit
                 diag(
                     "Saved validated llama.cpp load plan: "
@@ -499,6 +527,7 @@ def initialize_client(
                 current_fit=current_fit,
                 chat_template_kwargs=chat_template_kwargs,
                 fit_candidates=list((fit_params or {}).get("candidates") or []),
+                fit_cache_key=fit_cache_key,
             )
             return proxy, True, model
         except Exception:
@@ -508,6 +537,10 @@ def initialize_client(
                 pass
             try:
                 setattr(llm, "chat_template_kwargs", chat_template_kwargs)
+            except Exception:
+                pass
+            try:
+                setattr(llm, "fit_cache_key", fit_cache_key)
             except Exception:
                 pass
             return llm, True, model
@@ -704,6 +737,23 @@ def generate_chat_response(
     )
 
     def _finalize_response(response):
+        if is_llamacpp:
+            generation_fit = (
+                response.get("_coreenrich_generation_fit")
+                if isinstance(response, dict)
+                else None
+            )
+            if not isinstance(generation_fit, dict):
+                generation_fit = dict(
+                    getattr(client, "_current_fit", None) or {}
+                )
+                live_nctx = current_nctx(client)
+                if live_nctx:
+                    generation_fit["n_ctx"] = int(live_nctx)
+            try:
+                setattr(client, "_last_generation_fit", dict(generation_fit))
+            except Exception:
+                pass
         usage = extract_usage(response)
         if not usage:
             raw_text = extract_response_text(response, is_llamacpp)
@@ -864,7 +914,12 @@ def _attempt_stepdown_and_retry_llama(
             diag(f"No fit candidates for {repo_id}")
             return None
 
-        cached = get_cached_fit_for_model(repo_id) or {}
+        fit_cache_key = getattr(client, "fit_cache_key", None)
+        cached = (
+            get_cached_fit_for_model(fit_cache_key) or {}
+            if fit_cache_key
+            else {}
+        )
         cur_layers = None
         if hasattr(client, "_current_fit") and client._current_fit:
             cur_layers = int(client._current_fit.get("n_gpu_layers", cached.get("n_gpu_layers", 0) or 0) or 0)
@@ -954,6 +1009,11 @@ def _attempt_stepdown_and_retry_llama(
                 diag(
                     f"Fallback succeeded: layers={cand_layers}, n_ctx={fallback_nctx}"
                 )
+                if isinstance(resp, dict):
+                    resp["_coreenrich_generation_fit"] = {
+                        "n_gpu_layers": cand_layers,
+                        "n_ctx": fallback_nctx,
+                    }
                 return resp
             except ResourceLimitError:
                 raise
@@ -1030,13 +1090,18 @@ def _copy_response_metadata(
     target: dict, processed: dict, *, prefix: str = ""
 ) -> None:
     finish_reason = processed.get("finish_reason")
+    refusal = processed.get("refusal")
     usage = processed.get("usage")
     if finish_reason:
         target[f"{prefix}finish_reason"] = finish_reason
+    if refusal:
+        target[f"{prefix}refusal"] = refusal
     if isinstance(usage, dict) and usage:
         target[f"{prefix}usage"] = dict(usage)
     if processed.get("incomplete"):
-        target["incomplete"] = True
+        target[f"{prefix}incomplete"] = True
+        if prefix:
+            target["incomplete"] = True
 
 
 def _prompt_to_text_and_meta(prompt_obj):
@@ -1115,7 +1180,12 @@ def _fit_candidates_for_client(client, repo_id) -> list[dict]:
     stashed = getattr(client, "_fit_candidates", None)
     if isinstance(stashed, list) and stashed:
         return normalize(stashed)
-    cached = get_cached_fit_for_model(repo_id) or {}
+    fit_cache_key = getattr(client, "fit_cache_key", None)
+    cached = (
+        get_cached_fit_for_model(fit_cache_key) or {}
+        if fit_cache_key
+        else {}
+    )
     cands = normalize(cached.get("candidates"))
     if cands:
         return cands
@@ -1170,7 +1240,12 @@ def _ensure_nctx_for_required(
     if cur_nctx and cur_nctx >= required_nctx:
         return False
 
-    cached = get_cached_fit_for_model(repo_id) or {}
+    fit_cache_key = getattr(client, "fit_cache_key", None)
+    cached = (
+        get_cached_fit_for_model(fit_cache_key) or {}
+        if fit_cache_key
+        else {}
+    )
     if cur_layers is None:
         try:
             if cached.get("n_gpu_layers") is not None:
@@ -1368,7 +1443,7 @@ def resolve_runtime_secrets(params) -> None:
 
 
 _EXCLUDED_RUN_PARAM_KEYS = frozenset(
-    {"key", "hf_token", "run_budget", "model_identity"}
+    {"key", "hf_token", "run_budget", "model_identity", "resume"}
 )
 
 
@@ -1399,14 +1474,32 @@ def _resolve_run_input_path(params) -> str | None:
     return None
 
 
-def begin_run_workspace(method: str, input_path: str, params) -> str:
-    """Create a fresh run workspace for this analysis."""
-    try:
-        output_dir = setup_output_directory(method, input_path)
-    except OSError as exc:
-        raise OutputWriteError(
-            f"Could not create the {method} run directory: {exc}"
-        ) from exc
+def begin_run_workspace(
+    method: str,
+    input_path: str,
+    params,
+    *,
+    resume_dir: str | Path | None = None,
+    lease_already_claimed: bool = False,
+) -> str:
+    """Create a fresh workspace or exclusively reuse one validated run directory."""
+    if resume_dir is None:
+        try:
+            output_dir = setup_output_directory(method, input_path)
+        except OSError as exc:
+            raise OutputWriteError(
+                f"Could not create the {method} run directory: {exc}"
+            ) from exc
+    else:
+        path = Path(resume_dir).expanduser().resolve()
+        if not path.is_dir():
+            raise InputValidationError(f"Resume directory does not exist: {path}")
+        output_dir = str(path)
+    if not lease_already_claimed:
+        claim_run_directory_lease(
+            output_dir,
+            resume=resume_dir is not None,
+        )
     params.output_dir = output_dir
     cancel_path = Path(output_dir) / CANCEL_REQUEST_FILENAME
     try:
@@ -1417,8 +1510,9 @@ def begin_run_workspace(method: str, input_path: str, params) -> str:
         ) from exc
     attach_run_budget(params, cancel_path=cancel_path)
     try:
-        begin_run_log(output_dir)
-        save_run_params(output_dir, params)
+        begin_run_log(output_dir, append=resume_dir is not None)
+        if resume_dir is None:
+            save_run_params(output_dir, params)
     except OSError as exc:
         raise OutputWriteError(
             f"Could not initialize run artifacts in {output_dir}: {exc}"
@@ -1426,6 +1520,41 @@ def begin_run_workspace(method: str, input_path: str, params) -> str:
     diag(workflow_control_marker("output_dir", path=str(Path(output_dir).resolve())))
     diag(f"{method} output directory: {output_dir}")
     return output_dir
+
+
+def restore_resume_params(params) -> Path | None:
+    """Load the original non-secret CLI parameters for ``--resume``."""
+    raw = getattr(params, "resume", None)
+    if not raw:
+        return None
+    run_dir = Path(raw).expanduser().resolve()
+    if not run_dir.is_dir():
+        raise InputValidationError(f"Resume directory does not exist: {run_dir}")
+    params_path = run_dir / "params.json"
+    try:
+        saved = json.loads(params_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise InputValidationError(
+            f"Resume requires the original params.json in {run_dir}."
+        ) from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise InputValidationError(
+            f"Could not read resume parameters {params_path}: {exc}"
+        ) from exc
+    if not isinstance(saved, dict):
+        raise InputValidationError(f"Malformed resume parameters: {params_path}")
+
+    key = getattr(params, "key", "") or ""
+    hf_token = getattr(params, "hf_token", "") or ""
+    for name, value in saved.items():
+        if name in {"key", "hf_token", "run_budget", "model_identity", "resume"}:
+            continue
+        setattr(params, name, value)
+    params.key = key
+    params.hf_token = hf_token
+    params.resume = str(run_dir)
+    params.output_dir = str(run_dir)
+    return run_dir
 
 
 def _installed_version(distribution: str) -> str | None:
@@ -1492,6 +1621,10 @@ def _build_model_identity(
                 "Local model content no longer matches its recorded SHA-256; "
                 "remove the cached model and download it again."
             )
+        active_fit = dict(getattr(client, "_current_fit", None) or {})
+        generation_fit = dict(
+            getattr(client, "_last_generation_fit", None) or active_fit
+        )
         identity.update(
             {
                 "repo_id": str(repo_id or ""),
@@ -1500,7 +1633,8 @@ def _build_model_identity(
                 "sha256": actual_digest,
                 "size": record.get("size"),
                 "llama_cpp_python": _installed_version("llama-cpp-python"),
-                "fit": dict(getattr(client, "_current_fit", None) or {}),
+                "fit": generation_fit,
+                "active_fit": active_fit,
             }
         )
     else:
@@ -1543,11 +1677,15 @@ def save_analysis_results(
                 ],
                 analysis_payload=payload,
             )
-        # Render before publishing either file, so rendering/serialization
-        # failures cannot leave a newly written JSON report beside stale HTML.
+        payload["generation_id"] = uuid.uuid4().hex
+        json_content = json.dumps(payload, indent=2) + "\n"
         html_content = generate_report(payload)
-        atomic_write_json(Path(output_dir) / f"{outfile}.json", payload)
-        atomic_write_text(Path(output_dir) / f"{outfile}.html", html_content)
+        atomic_publish_text_pair(
+            Path(output_dir) / f"{outfile}.json",
+            json_content,
+            Path(output_dir) / f"{outfile}.html",
+            html_content,
+        )
     except Exception as exc:
         raise OutputWriteError(
             f"Could not write report {outfile!r} in {output_dir}: {exc}"
@@ -1692,10 +1830,35 @@ def generate_cluster_summary(
     Returns:
         tuple: (summary_text, summary_reasoning)
     """
+    result = generate_cluster_summary_result(
+        client,
+        model,
+        is_llamacpp,
+        exact_model,
+        cluster_key,
+        analysis_data,
+        params,
+    )
+    _copy_response_metadata(analysis_data, result, prefix="summary_")
+    return result["response"].strip(), result["reasoning"]
+
+
+def generate_cluster_summary_result(
+    client,
+    model: str,
+    is_llamacpp: bool,
+    exact_model: str,
+    cluster_key: str,
+    analysis_data: dict,
+    params,
+) -> dict:
+    """Return a normalized, checkpointable summary response."""
     summary_prompt_ind_obj = generate_individual_cluster_summary_prompt(
         cluster_key, analysis_data
     )
-    summary_prompt_text, _ = _prompt_to_text_and_meta(summary_prompt_ind_obj)
+    summary_prompt_text, prompt_meta = _prompt_to_text_and_meta(
+        summary_prompt_ind_obj
+    )
 
     processed_summary, _ = _query_and_process(
         client,
@@ -1708,8 +1871,17 @@ def generate_cluster_summary(
         params.temp,
     )
 
-    _copy_response_metadata(analysis_data, processed_summary, prefix="summary_")
-    return processed_summary["response"].strip(), processed_summary["reasoning"]
+    result = _normalized_processed_result(
+        processed_summary,
+        prompt=summary_prompt_text,
+    )
+    if prompt_meta:
+        normalized = _normalize_prompt_meta(prompt_meta)
+        result["prompt_tokens"] = normalized["prompt_tokens"]
+        result["system_prompt"] = prompt_meta.get("system_prompt")
+        result["system_tokens"] = normalized["system_tokens"]
+        result["total_tokens"] = normalized["total_tokens"]
+    return result
 
 
 def generate_overall_themes(
@@ -1761,10 +1933,14 @@ def generate_overall_themes(
         params.temp,
     )
 
-    result = {
+    result = _normalized_processed_result(
+        processed_overall_themes,
+        prompt=overall_prompt_text,
+    )
+    result.update({
         "themes_reasoning": processed_overall_themes.get("reasoning", ""),
         "themes": processed_overall_themes["response"],
-    }
+    })
     _copy_response_metadata(result, processed_overall_themes, prefix="themes_")
     return result
 
@@ -1778,6 +1954,255 @@ def prepare_lera_theme_request(analysis_dict, params) -> dict:
         "pos_phen": getattr(params, "pos_phen", "") or "",
         "neg_phen": getattr(params, "neg_phen", "") or "",
     }
+
+
+def _run_checkpointed_response(
+    checkpoint: InferenceCheckpoint,
+    params,
+    *,
+    stage: str,
+    item_key: str,
+    system_prompt_text: str,
+    user_prompt_text: str,
+    producer,
+) -> dict:
+    cached = checkpoint.completed_result(
+        stage,
+        item_key,
+        system_prompt=system_prompt_text,
+        user_prompt=user_prompt_text,
+    )
+    if cached is not None:
+        diag(f"Resuming completed {stage} item {item_key}.")
+        return cached
+    try:
+        result = producer()
+    except Exception as exc:
+        checkpoint.record_failure(
+            stage,
+            item_key,
+            exc,
+            budget=getattr(params, "run_budget", None),
+        )
+        raise
+    checkpoint.record_result(
+        stage,
+        item_key,
+        system_prompt=system_prompt_text,
+        user_prompt=user_prompt_text,
+        result=result,
+        budget=getattr(params, "run_budget", None),
+    )
+    return result
+
+
+def _pending_stage_jobs(
+    checkpoint: InferenceCheckpoint,
+    jobs: list[dict],
+) -> list[dict]:
+    pending: list[dict] = []
+    for job in jobs:
+        cached = checkpoint.completed_result(
+            job["stage"],
+            job["item_key"],
+            system_prompt=job["system_prompt"],
+            user_prompt=job["user_prompt"],
+        )
+        if cached is None:
+            pending.append(job)
+        else:
+            job["cached_result"] = cached
+    return pending
+
+
+def _gate_materialized_stage(stage: str, pending_jobs: list[dict]) -> None:
+    if pending_jobs:
+        ensure_stage_call_capacity(stage, len(pending_jobs))
+
+
+def _normalized_processed_result(processed: dict, *, prompt: str = "") -> dict:
+    result = {
+        "prompt": prompt,
+        "response": processed.get("response") or "",
+        "reasoning": processed.get("reasoning") or "",
+    }
+    _copy_response_metadata(result, processed)
+    return result
+
+
+def is_verified_annotate_integration(entry: object) -> bool:
+    """Require explicit complete integration metadata before assessment."""
+    if not isinstance(entry, dict):
+        return False
+    normalized = {
+        "response": entry.get("integration_response"),
+        "finish_reason": entry.get("integration_finish_reason"),
+        "refusal": entry.get("integration_refusal"),
+        "incomplete": (
+            entry.get("integration_incomplete") is True
+            or entry.get("incomplete") is True
+        ),
+    }
+    return verified_complete_response(normalized)
+
+
+def _refresh_final_model_identity(
+    params,
+    *,
+    client,
+    is_llamacpp: bool,
+    exact_model: str,
+    repo_id: str | None,
+    model_path: str | None,
+) -> None:
+    """Refresh final local fit after prompt-driven context recreation/fallback."""
+    prior = getattr(params, "model_identity", None)
+    if isinstance(prior, dict):
+        repo_id = repo_id or prior.get("repo_id")
+        model_path = model_path or getattr(client, "model_path", None)
+    params.model_identity = _build_model_identity(
+        params,
+        is_llamacpp=is_llamacpp,
+        exact_model=exact_model,
+        repo_id=repo_id,
+        model_path=model_path,
+        client=client,
+    )
+
+
+def _partial_directional_results(
+    analysis_dict: dict,
+    params,
+    *,
+    stage: str,
+    message: str,
+) -> dict:
+    return {
+        "themes_reasoning": "",
+        "themes": f"Analysis stopped during {stage}; resume this run to continue.",
+        "analysis": analysis_dict,
+        "pos_phen": params.pos_phen,
+        "neg_phen": params.neg_phen,
+        "incomplete": True,
+        "inference_status": {
+            "status": "partial",
+            "stage": stage,
+            "message": " ".join(str(message).splitlines()).strip(),
+        },
+    }
+
+
+def _publish_partial_directional(
+    output_dir: str,
+    outfile: str,
+    analysis_dict: dict,
+    params,
+    *,
+    stage: str,
+    pending_items: list[str],
+    message: str,
+) -> None:
+    save_analysis_results(
+        output_dir,
+        outfile,
+        _partial_directional_results(
+            analysis_dict,
+            params,
+            stage=stage,
+            message=message,
+        ),
+        params,
+    )
+    write_run_status(
+        output_dir,
+        method=params.method,
+        status="partial",
+        stage=stage,
+        pending_items=pending_items,
+        message=message,
+    )
+
+
+def _publish_annotate_reports(
+    output_dir: str,
+    clusters: dict,
+    analysis_by_set: dict,
+    output_stems: dict[str, str],
+    params,
+    *,
+    partial: bool,
+    stage: str,
+    pending_items: list[str] | None = None,
+    message: str = "",
+) -> list[dict]:
+    records: list[dict] = []
+    for set_name, cluster in clusters.items():
+        entry = analysis_by_set.get(set_name)
+        if not isinstance(entry, dict):
+            entry = {
+                "prompt": "",
+                "response": "",
+                "reasoning": "",
+                "summary": "Analysis has not completed.",
+                "summary_reasoning": "",
+                "subcluster_analyses": {},
+                "incomplete": True,
+            }
+        combined = {
+            "themes_reasoning": "",
+            "themes": entry.get("summary") or "Single gene set annotation.",
+            "analysis": {set_name: entry},
+            "set_name": set_name,
+            "set_description": cluster.get("description", ""),
+            "pos_phen": params.pos_phen,
+            "neg_phen": params.neg_phen,
+        }
+        if partial:
+            combined["incomplete"] = True
+            combined["inference_status"] = {
+                "status": "partial",
+                "stage": stage,
+                "message": " ".join(str(message).splitlines()).strip(),
+            }
+        outfile = f"{output_stems[set_name]}.annotate"
+        report_status = save_analysis_results(
+            output_dir,
+            outfile,
+            combined,
+            params,
+        )
+        records.append(
+            {
+                "set_name": set_name,
+                "description": cluster.get("description", ""),
+                "html": f"{outfile}.html",
+                "json": f"{outfile}.json",
+                "status": report_status,
+            }
+        )
+    manifest_status = (
+        "partial"
+        if partial or any(record["status"] == "partial" for record in records)
+        else "complete"
+    )
+    atomic_write_json(
+        Path(output_dir) / "annotate-reports.json",
+        {
+            "schema_version": 1,
+            "run_status": manifest_status,
+            "expected_reports": len(clusters),
+            "reports": records,
+        },
+    )
+    write_run_status(
+        output_dir,
+        method=params.method,
+        status=manifest_status,
+        stage=stage,
+        pending_items=pending_items,
+        message=message,
+    )
+    return records
 
 
 def build_argument_parser() -> WorkflowArgumentParser:
@@ -1965,6 +2390,15 @@ def build_argument_parser() -> WorkflowArgumentParser:
         default="",
         help=option_specs.NEG_PHEN_HELP,
     )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default="",
+        help=(
+            "Resume an existing run directory after validating its checkpoint, "
+            "inputs, and original scientific parameters."
+        ),
+    )
     return parser
 
 
@@ -1978,6 +2412,9 @@ def main() -> int:
 
     # Parse arguments
     params = parser.parse_args()
+    resume_dir = restore_resume_params(params)
+    if resume_dir is not None:
+        claim_run_directory_lease(resume_dir, resume=True)
     resolve_runtime_secrets(params)
     validation_phase = open_phase("Input validation", "checking files and settings")
     try:
@@ -2001,12 +2438,29 @@ def main() -> int:
     _LAST_RUN_DOWNLOADED_MODEL = False
 
     run_partial = False
+    checkpoint: InferenceCheckpoint | None = None
 
     init_phase = open_phase("Initialization", "configuration loaded")
     try:
         run_input_path = _resolve_run_input_path(params)
         if run_input_path:
-            begin_run_workspace(params.method, run_input_path, params)
+            if resume_dir is not None:
+                checkpoint = InferenceCheckpoint.resume(resume_dir, params)
+            begin_run_workspace(
+                params.method,
+                run_input_path,
+                params,
+                resume_dir=resume_dir,
+                lease_already_claimed=resume_dir is not None,
+            )
+            if checkpoint is None:
+                checkpoint = InferenceCheckpoint.create(
+                    params.output_dir,
+                    params,
+                    budget=params.run_budget,
+                )
+            else:
+                checkpoint.restore_budget(params.run_budget)
     except Exception:
         init_phase.fail()
         raise
@@ -2136,7 +2590,7 @@ def main() -> int:
         ensure_organism(params, all_members)
 
         lea_results = {}
-        for set_name, _description, members in gmt_rows:
+        for set_name, description, members in gmt_rows:
             if geneinfo_fetches_annotations(params.geneinfo):
                 raw = get_gene_summaries_for_params(members, params)
                 if (getattr(params, "geneinfo", "full") or "").strip().lower() == "short":
@@ -2153,6 +2607,7 @@ def main() -> int:
 
             lea_results[set_name] = {
                 "gene_sets": [set_name],
+                "description": description,
                 "gene_count": len(members),
                 "core_genes": core,
             }
@@ -2179,254 +2634,397 @@ def main() -> int:
             stem_owners[stem] = set_name
             output_stems[set_name] = stem
 
-        def _safe_filename(name: str) -> str:
-            return output_stems.get(name) or safe_output_stem(name)
+        if checkpoint is None:
+            raise WorkflowError("Inference checkpoint was not initialized.")
 
-        # Process each gene set (row) and write a separate report.
-        report_records: list[dict] = []
-        annotate_items = list(lea_results.items())
+        analysis_by_set: dict[str, dict] = {}
+        subcluster_jobs: list[dict] = []
+
+        def publish_annotate_partial(stage, pending, message):
+            checkpoint.mark_partial(
+                stage=stage,
+                pending_items=pending,
+                message=message,
+                budget=params.run_budget,
+            )
+            _refresh_final_model_identity(
+                params,
+                client=client,
+                is_llamacpp=is_llamacpp,
+                exact_model=exact_model,
+                repo_id=repo_id,
+                model_path=model_path,
+            )
+            _publish_annotate_reports(
+                output_dir,
+                lea_results,
+                analysis_by_set,
+                output_stems,
+                params,
+                partial=True,
+                stage=stage,
+                pending_items=pending,
+                message=message,
+            )
+
+        for set_name, cluster_data in lea_results.items():
+            cluster_key = str(set_name)
+            if cluster_data["gene_count"] == 0:
+                analysis_by_set[cluster_key] = handle_empty_cluster(
+                    cluster_key,
+                    is_annotation=True,
+                )
+                continue
+            diag(f"Performing subclustering for {cluster_key}...")
+            subclusters = subcluster_genes(
+                cluster_id=cluster_key,
+                core_genes=cluster_data["core_genes"],
+                humannet_graph=humannet_graph,
+                max_subclusters=getattr(params, "cluster_max", 3),
+                allow_semantic_fallback=(params.geneinfo == "full"),
+                seed=getattr(params, "seed", 42),
+                subcluster_graph_dir=output_dir,
+                subcluster_graph_prefix=f"{output_stems[cluster_key]}.annotate",
+            )
+            analysis_by_set[cluster_key] = {
+                "prompt": f"Cluster analyzed via {len(subclusters)} subclusters",
+                "subcluster_analyses": {},
+                "reasoning": "",
+                "response": "",
+            }
+            if not subclusters:
+                analysis_by_set[cluster_key]["summary"] = (
+                    "No subcluster analyses to summarize."
+                )
+                analysis_by_set[cluster_key]["summary_reasoning"] = ""
+                continue
+            for subcluster_id, subcluster_data in subclusters.items():
+                prompt_obj = generate_cluster_annotation_prompt(
+                    gene_sets=cluster_data["gene_sets"],
+                    gene_count=subcluster_data["gene_count"],
+                    core_genes=subcluster_data["genes"],
+                    direction=0,
+                )
+                prompt_text, prompt_meta = _prompt_to_text_and_meta(prompt_obj)
+                subcluster_jobs.append(
+                    {
+                        "stage": "subcluster",
+                        "item_key": json.dumps(
+                            [cluster_key, str(subcluster_id)],
+                            separators=(",", ":"),
+                        ),
+                        "system_prompt": annotation_subcluster_system_prompt,
+                        "user_prompt": prompt_text,
+                        "prompt_obj": prompt_obj,
+                        "prompt_meta": prompt_meta,
+                        "set_name": cluster_key,
+                        "subcluster_id": str(subcluster_id),
+                        "gene_count": int(subcluster_data["gene_count"]),
+                    }
+                )
+
+        def produce_subcluster(job):
+            processed, _ = _query_and_process(
+                client,
+                params.model,
+                is_llamacpp,
+                exact_model,
+                annotation_subcluster_system_prompt,
+                job["user_prompt"],
+                params.seed,
+                params.temp,
+            )
+            result = _normalized_processed_result(
+                processed,
+                prompt=job["user_prompt"],
+            )
+            result["gene_count"] = job["gene_count"]
+            if job["prompt_meta"]:
+                normalized = _normalize_prompt_meta(job["prompt_meta"])
+                result["prompt_tokens"] = normalized["prompt_tokens"]
+                result["system_prompt"] = job["prompt_meta"].get("system_prompt")
+                result["system_tokens"] = normalized["system_tokens"]
+                result["total_tokens"] = normalized["total_tokens"]
+            return result
+
+        pending_subclusters = _pending_stage_jobs(checkpoint, subcluster_jobs)
         annotation_phase = open_phase(
-            "Cluster annotation", f"{len(annotate_items)} gene sets"
+            "Cluster annotation", f"{len(subcluster_jobs)} subclusters"
         )
         try:
-            for annotate_index, (current_cluster_id, current_cluster_data) in enumerate(
-                annotate_items, start=1
-            ):
+            _gate_materialized_stage(
+                "Annotate subcluster analysis",
+                pending_subclusters,
+            )
+            if is_llamacpp and pending_subclusters:
+                _ensure_temporary_nctx_for_prompts(
+                    client,
+                    repo_id,
+                    [job["prompt_obj"] for job in pending_subclusters],
+                )
+            for index, job in enumerate(subcluster_jobs, start=1):
                 progress_tick(
-                    str(current_cluster_id),
-                    completed=annotate_index,
-                    total=len(annotate_items),
+                    f"{job['set_name']} / {job['subcluster_id']}",
+                    completed=index,
+                    total=len(subcluster_jobs),
                 )
-                cluster_key = str(current_cluster_id)
-                analysis_dict = {}
-
-                if current_cluster_data["gene_count"] == 0:
-                    diag(f"Skipping analysis for {cluster_key} as it has no genes.")
-                    analysis_dict[cluster_key] = handle_empty_cluster(
-                        cluster_key, is_annotation=True
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
+                        params,
+                        stage="subcluster",
+                        item_key=job["item_key"],
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda job=job: produce_subcluster(job),
                     )
-                else:
-                    # Step 1: Perform subclustering
-                    diag(f"Performing subclustering for {cluster_key}...")
-                    # Build a safe filename prefix that matches the annotation output naming
-                    safe_set_name = _safe_filename(cluster_key)
-                    subcluster_prefix = f"{safe_set_name}.annotate"
-                    subclusters = subcluster_genes(
-                        cluster_id=cluster_key,
-                        core_genes=current_cluster_data["core_genes"],
-                        humannet_graph=humannet_graph,
-                        max_subclusters=getattr(params, "cluster_max", 3),
-                        allow_semantic_fallback=(params.geneinfo == "full"),
-                        seed=getattr(params, "seed", 42),
-                        subcluster_graph_dir=output_dir,
-                        subcluster_graph_prefix=subcluster_prefix,
+                analysis_by_set[job["set_name"]]["subcluster_analyses"][
+                    job["subcluster_id"]
+                ] = result
+                if not verified_complete_response(result):
+                    annotation_phase.fail()
+                    publish_annotate_partial(
+                        "subcluster",
+                        [job["item_key"]],
+                        "A subcluster response was incomplete.",
                     )
-
-                    # Step 2: Process each subcluster
-                    # Step 2: Precompute prompts for each subcluster so we can determine
-                    # whether a temporary n_ctx adjustment is necessary to avoid OOMs.
-                    subcluster_analyses = {}
-                    prompts_map = {}
-                    for subcluster_id, subcluster_data in subclusters.items():
-                        prompts_map[subcluster_id] = generate_cluster_annotation_prompt(
-                            gene_sets=current_cluster_data["gene_sets"],
-                            gene_count=subcluster_data["gene_count"],
-                            core_genes=subcluster_data["genes"],
-                            direction=0,
-                        )
-
-                    # If using a local llama.cpp client, attempt a temporary recreation
-                    # based on the precomputed subcluster prompts. Changes are not
-                    # persisted to the fit cache; they are per-run safeguards only.
-                    if is_llamacpp:
-                        _ensure_temporary_nctx_for_prompts(client, repo_id, prompts_map)
-
-                    # Process each subcluster using the precomputed prompts
-                    for subcluster_id, subcluster_data in subclusters.items():
-                        transcript(
-                            f"Analyzing subcluster {subcluster_id} ({subcluster_data['gene_count']} genes)..."
-                        )
-
-                        subcluster_prompt_obj = prompts_map.get(subcluster_id)
-                        subcluster_prompt_text, subcluster_prompt_meta = _prompt_to_text_and_meta(subcluster_prompt_obj)
-
-                        processed_content, _ = _query_and_process(
-                            client,
-                            params.model,
-                            is_llamacpp,
-                            exact_model,
-                            annotation_subcluster_system_prompt,
-                            subcluster_prompt_text,
-                            params.seed,
-                            params.temp,
-                        )
-
-                        # Store subcluster analysis; preserve prompt string and include token metadata when available
-                        entry = {
-                            "prompt": subcluster_prompt_text,
-                            "reasoning": processed_content["reasoning"],
-                            "response": processed_content["response"],
-                            "gene_count": subcluster_data["gene_count"],
-                        }
-                        _copy_response_metadata(entry, processed_content)
-                        if subcluster_prompt_meta:
-                            try:
-                                entry["prompt_tokens"] = int(subcluster_prompt_meta.get("tokens") or 0)
-                                entry["system_prompt"] = subcluster_prompt_meta.get("system_prompt")
-                                entry["system_tokens"] = int(subcluster_prompt_meta.get("system_tokens") or 0)
-                                entry["total_tokens"] = int(subcluster_prompt_meta.get("total_tokens") or 0)
-                            except Exception:
-                                pass
-                        subcluster_analyses[subcluster_id] = entry
-
-                        transcript(f"Analysis for {subcluster_id}:")
-                        transcript(subcluster_analyses[subcluster_id]["response"])
-                        if subcluster_analyses[subcluster_id]["reasoning"]:
-                            transcript(
-                                f"Reasoning for {subcluster_id}:\n{subcluster_analyses[subcluster_id]['reasoning']}"
-                            )
-
-                    # Step 3: Store cluster-level data with subcluster analyses
-                    analysis_dict[cluster_key] = {
-                        "prompt": f"Cluster analyzed via {len(subclusters)} subclusters",
-                        "subcluster_analyses": subcluster_analyses,
-                        "reasoning": "",
-                        "response": "",
-                    }
-
-                    diag(f"Completed subcluster analysis for {cluster_key}")
-
-                # Generate individual cluster summary (integrating subcluster analyses)
-                for cluster_key_inner, data in analysis_dict.items():
-                    if (
-                        data.get("response")
-                        == "Analysis skipped: This cluster contained no shared genes."
-                    ):
-                        diag(
-                            f"Using predefined summary for empty cluster {cluster_key_inner}."
-                        )
-                        continue
-
-                    if data.get("summary"):
-                        continue
-
-                    if data.get("subcluster_analyses"):
-                        diag(
-                            f"Generating integrated summary for {cluster_key_inner} from {len(data['subcluster_analyses'])} subclusters..."
-                        )
-                        summary_prompt_obj = (
-                            generate_individual_cluster_summary_annotation_prompt(
-                                cluster_key_inner,
-                                data,
-                                params.pos_phen,
-                                params.neg_phen,
-                            )
-                        )
-                        summary_prompt_text, summary_prompt_meta = _prompt_to_text_and_meta(summary_prompt_obj)
-                        processed_summary, _ = _query_and_process(
-                            client,
-                            params.model,
-                            is_llamacpp,
-                            exact_model,
-                            annotation_integration_system_prompt,
-                            summary_prompt_text,
-                            params.seed,
-                            params.temp,
-                        )
-                        processed_summary_full_response = processed_summary["response"].strip()
-                        analysis_dict[cluster_key_inner]["summary_reasoning"] = (
-                            processed_summary["reasoning"]
-                        )
-
-                        # Store the full prompt and response for HTML generation (keep prompt string and token meta)
-                        analysis_dict[cluster_key_inner]["integration_prompt"] = summary_prompt_text
-                        analysis_dict[cluster_key_inner]["integration_response"] = processed_summary_full_response
-                        _copy_response_metadata(
-                            analysis_dict[cluster_key_inner],
-                            processed_summary,
-                            prefix="integration_",
-                        )
-                        if summary_prompt_meta:
-                            try:
-                                analysis_dict[cluster_key_inner]["integration_prompt_tokens"] = int(summary_prompt_meta.get("tokens") or 0)
-                                analysis_dict[cluster_key_inner]["integration_system_prompt"] = summary_prompt_meta.get("system_prompt")
-                                analysis_dict[cluster_key_inner]["integration_system_tokens"] = int(summary_prompt_meta.get("system_tokens") or 0)
-                                analysis_dict[cluster_key_inner]["integration_total_tokens"] = int(summary_prompt_meta.get("total_tokens") or 0)
-                            except Exception:
-                                pass
-
-                        # Parse summary and proposed name
-                        actual_summary_text, proposed_name_text = extract_proposed_name(
-                            processed_summary_full_response
-                        )
-                        actual_summary_text = extract_summary_from_response(
-                            actual_summary_text, cluster_key_inner
-                        )
-
-                        analysis_dict[cluster_key_inner]["summary"] = actual_summary_text
-                        if proposed_name_text:
-                            analysis_dict[cluster_key_inner][
-                                "proposed_name"
-                            ] = proposed_name_text
-
-                        transcript(
-                            f"Generated Summary for {cluster_key_inner}: {analysis_dict[cluster_key_inner]['summary']}"
-                        )
-                        if proposed_name_text:
-                            transcript(
-                                f"Proposed Name for {cluster_key_inner}: {proposed_name_text}"
-                            )
-                    else:
-                        analysis_dict[cluster_key_inner][
-                            "summary"
-                        ] = "No subcluster analyses to summarize."
-                        analysis_dict[cluster_key_inner]["summary_reasoning"] = ""
-
-                # Create a combined_results dictionary for this set only
-                single_summary = analysis_dict[cluster_key].get(
-                    "summary", "Single gene set annotation."
-                )
-                combined_results = {
-                    "themes_reasoning": "",
-                    "themes": single_summary,
-                    "analysis": analysis_dict,
-                    "pos_phen": params.pos_phen,
-                    "neg_phen": params.neg_phen,
-                }
-                safe_set_name = _safe_filename(cluster_key)
-                outfile = f"{safe_set_name}.annotate"
-                report_status = save_analysis_results(
-                    output_dir, outfile, combined_results, params
-                )
-                if report_status == "partial":
-                    run_partial = True
-                report_records.append(
-                    {
-                        "set_name": cluster_key,
-                        "html": f"{outfile}.html",
-                        "json": f"{outfile}.json",
-                        "status": report_status,
-                    }
-                )
-                atomic_write_json(
-                    Path(output_dir) / "annotate-reports.json",
-                    {
-                        "schema_version": 1,
-                        "run_status": (
-                            "partial"
-                            if run_partial or len(report_records) < len(lea_results)
-                            else "complete"
-                        ),
-                        "expected_reports": len(lea_results),
-                        "reports": report_records,
-                    },
-                )
-                diag(f"Saved annotation report for {cluster_key} -> {outfile}.json / .html")
-        except Exception:
+                    return PARTIAL_EXIT_CODE
+        except Exception as exc:
             annotation_phase.fail()
+            publish_annotate_partial(
+                "subcluster",
+                [job["item_key"] for job in pending_subclusters],
+                str(exc),
+            )
             raise
         else:
             annotation_phase.succeed()
+
+        integration_jobs: list[dict] = []
+        for cluster_key, entry in analysis_by_set.items():
+            if entry.get("analysis_status") == "not_applicable" or entry.get("summary"):
+                continue
+            if not entry.get("subcluster_analyses"):
+                entry["summary"] = "No subcluster analyses to summarize."
+                entry["summary_reasoning"] = ""
+                continue
+            prompt_obj = generate_individual_cluster_summary_annotation_prompt(
+                cluster_key,
+                entry,
+                params.pos_phen,
+                params.neg_phen,
+            )
+            prompt_text, prompt_meta = _prompt_to_text_and_meta(prompt_obj)
+            integration_jobs.append(
+                {
+                    "stage": "integration",
+                    "item_key": cluster_key,
+                    "system_prompt": annotation_integration_system_prompt,
+                    "user_prompt": prompt_text,
+                    "prompt_meta": prompt_meta,
+                }
+            )
+
+        def produce_integration(job):
+            processed, _ = _query_and_process(
+                client,
+                params.model,
+                is_llamacpp,
+                exact_model,
+                annotation_integration_system_prompt,
+                job["user_prompt"],
+                params.seed,
+                params.temp,
+            )
+            result = _normalized_processed_result(
+                processed,
+                prompt=job["user_prompt"],
+            )
+            if job["prompt_meta"]:
+                normalized = _normalize_prompt_meta(job["prompt_meta"])
+                result["prompt_tokens"] = normalized["prompt_tokens"]
+                result["system_prompt"] = job["prompt_meta"].get("system_prompt")
+                result["system_tokens"] = normalized["system_tokens"]
+                result["total_tokens"] = normalized["total_tokens"]
+            return result
+
+        pending_integrations = _pending_stage_jobs(checkpoint, integration_jobs)
+        integration_phase = open_phase(
+            "Set integration", f"{len(integration_jobs)} gene sets"
+        )
+        try:
+            _gate_materialized_stage(
+                "Annotate integration",
+                pending_integrations,
+            )
+            for index, job in enumerate(integration_jobs, start=1):
+                cluster_key = job["item_key"]
+                progress_tick(
+                    cluster_key,
+                    completed=index,
+                    total=len(integration_jobs),
+                )
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
+                        params,
+                        stage="integration",
+                        item_key=cluster_key,
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda job=job: produce_integration(job),
+                    )
+                entry = analysis_by_set[cluster_key]
+                entry["integration_prompt"] = job["user_prompt"]
+                entry["integration_response"] = result.get("response") or ""
+                entry["summary_reasoning"] = result.get("reasoning") or ""
+                _copy_response_metadata(entry, result, prefix="integration_")
+                if job["prompt_meta"]:
+                    entry["integration_prompt_tokens"] = result.get(
+                        "prompt_tokens", 0
+                    )
+                    entry["integration_system_prompt"] = result.get(
+                        "system_prompt", ""
+                    )
+                    entry["integration_system_tokens"] = result.get(
+                        "system_tokens", 0
+                    )
+                    entry["integration_total_tokens"] = result.get(
+                        "total_tokens", 0
+                    )
+                if not verified_complete_response(result):
+                    entry["summary"] = "Integration response is incomplete."
+                    integration_phase.fail()
+                    publish_annotate_partial(
+                        "integration",
+                        [cluster_key],
+                        f"Integration for {cluster_key} was incomplete.",
+                    )
+                    return PARTIAL_EXIT_CODE
+                summary_text, proposed_name = extract_proposed_name(
+                    result["response"].strip()
+                )
+                entry["summary"] = extract_summary_from_response(
+                    summary_text,
+                    cluster_key,
+                )
+                if proposed_name:
+                    entry["proposed_name"] = proposed_name
+        except Exception as exc:
+            integration_phase.fail()
+            publish_annotate_partial(
+                "integration",
+                [job["item_key"] for job in pending_integrations],
+                str(exc),
+            )
+            raise
+        else:
+            integration_phase.succeed()
+
+        assessment_jobs: list[dict] = []
+        if params.self_assess:
+            for cluster_key, entry in analysis_by_set.items():
+                if not is_verified_annotate_integration(entry):
+                    continue
+                integration_response = entry["integration_response"]
+                cluster_data = lea_results[cluster_key]
+                prompt_obj = generate_self_assessment_prompt(
+                    int(cluster_data["gene_count"]),
+                    cluster_data.get("core_genes") or {},
+                    integration_response,
+                )
+                prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+                assessment_jobs.append(
+                    {
+                        "stage": "assessment",
+                        "item_key": cluster_key,
+                        "system_prompt": self_assess_system_prompt,
+                        "user_prompt": prompt_text,
+                        "cluster_data": cluster_data,
+                    }
+                )
+
+        pending_assessments = _pending_stage_jobs(checkpoint, assessment_jobs)
+        if assessment_jobs:
+            assessment_phase = open_phase(
+                "Self-assessment", f"{len(assessment_jobs)} gene sets"
+            )
+            try:
+                _gate_materialized_stage(
+                    "Annotate assessment",
+                    pending_assessments,
+                )
+                for index, job in enumerate(assessment_jobs, start=1):
+                    cluster_key = job["item_key"]
+                    progress_tick(
+                        f"self-assessment {cluster_key}",
+                        completed=index,
+                        total=len(assessment_jobs),
+                    )
+                    result = job.get("cached_result")
+                    if result is None:
+                        result = _run_checkpointed_response(
+                            checkpoint,
+                            params,
+                            stage="assessment",
+                            item_key=cluster_key,
+                            system_prompt_text=job["system_prompt"],
+                            user_prompt_text=job["user_prompt"],
+                            producer=lambda job=job: generate_self_assessment(
+                                client,
+                                params.model,
+                                is_llamacpp,
+                                exact_model,
+                                job["item_key"],
+                                job["cluster_data"],
+                                analysis_by_set[job["item_key"]][
+                                    "integration_response"
+                                ],
+                                params,
+                            ),
+                        )
+                    analysis_by_set[cluster_key]["self_assessment"] = result
+                    if not verified_complete_response(result):
+                        assessment_phase.fail()
+                        publish_annotate_partial(
+                            "assessment",
+                            [cluster_key],
+                            f"Self-assessment for {cluster_key} was incomplete.",
+                        )
+                        return PARTIAL_EXIT_CODE
+            except Exception as exc:
+                assessment_phase.fail()
+                publish_annotate_partial(
+                    "assessment",
+                    [job["item_key"] for job in pending_assessments],
+                    str(exc),
+                )
+                raise
+            else:
+                assessment_phase.succeed()
+
+        _refresh_final_model_identity(
+            params,
+            client=client,
+            is_llamacpp=is_llamacpp,
+            exact_model=exact_model,
+            repo_id=repo_id,
+            model_path=model_path,
+        )
+        report_records = _publish_annotate_reports(
+            output_dir,
+            lea_results,
+            analysis_by_set,
+            output_stems,
+            params,
+            partial=False,
+            stage="complete",
+        )
+        checkpoint.finalize(params.run_budget)
+        if any(record["status"] == "partial" for record in report_records):
+            run_partial = True
 
         end_time = time.time()
         duration_seconds = end_time - start_time
@@ -2443,145 +3041,291 @@ def main() -> int:
         lea_results = require_nonempty_mapping(lea_lm.main(params), what="LEA")
         atomic_write_json(Path(output_dir) / "Cluster_Data.json", lea_results)
 
-        prompts = []
+        if checkpoint is None:
+            raise WorkflowError("Inference checkpoint was not initialized.")
         analysis_dict = {}
+        lea_context_by_key = {
+            str(cluster_id): cluster_data
+            for cluster_id, cluster_data in lea_results.items()
+        }
+        start_time = time.time()
 
-        # Generate prompts for each cluster
+        def publish_lea_partial(stage, pending, message):
+            checkpoint.mark_partial(
+                stage=stage,
+                pending_items=pending,
+                message=message,
+                budget=params.run_budget,
+            )
+            _refresh_final_model_identity(
+                params,
+                client=client,
+                is_llamacpp=is_llamacpp,
+                exact_model=exact_model,
+                repo_id=repo_id,
+                model_path=model_path,
+            )
+            _publish_partial_directional(
+                output_dir,
+                outfile,
+                analysis_dict,
+                params,
+                stage=stage,
+                pending_items=pending,
+                message=message,
+            )
+
+        analysis_jobs: list[dict] = []
         for cluster_id, cluster_data in lea_results.items():
-            cluster_prompt = generate_cluster_prompt(
+            cluster_key = str(cluster_id)
+            if cluster_data["gene_count"] == 0:
+                analysis_dict[cluster_key] = handle_empty_cluster(cluster_key)
+                continue
+            prompt_obj = generate_cluster_prompt(
                 gene_sets=cluster_data["gene_sets"],
                 gene_count=cluster_data["gene_count"],
                 core_genes=cluster_data["core_genes"],
                 direction=cluster_data["direction"],
             )
-            prompts.append(cluster_prompt)
+            prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+            analysis_jobs.append(
+                {
+                    "stage": "analysis",
+                    "item_key": cluster_key,
+                    "system_prompt": system_prompt,
+                    "user_prompt": prompt_text,
+                    "prompt_obj": prompt_obj,
+                    "cluster_data": cluster_data,
+                }
+            )
 
-        # If using a local llama.cpp client, attempt a temporary recreation
-        # based on the generated prompts. Changes are not persisted to the
-        # fit cache; they are per-run safeguards only.
-        if is_llamacpp:
-            _ensure_temporary_nctx_for_prompts(client, repo_id, prompts)
-
-        # Initialize client and determine model type (applied earlier)
-        start_time = time.time()
-
-        # Process each cluster
-        lea_items = list(lea_results.items())
+        pending_analysis = _pending_stage_jobs(checkpoint, analysis_jobs)
         annotation_phase = open_phase(
-            "Cluster annotation", f"{len(lea_items)} clusters"
+            "Cluster annotation", f"{len(analysis_jobs)} clusters"
         )
         try:
-            for idx, (current_cluster_id, current_cluster_data) in enumerate(lea_items):
-                cluster_key = str(current_cluster_id)
+            _gate_materialized_stage("LEA analysis", pending_analysis)
+            if is_llamacpp and pending_analysis:
+                _ensure_temporary_nctx_for_prompts(
+                    client,
+                    repo_id,
+                    [job["prompt_obj"] for job in pending_analysis],
+                )
+            for idx, job in enumerate(analysis_jobs, start=1):
+                cluster_key = job["item_key"]
                 progress_tick(
                     cluster_key,
-                    completed=idx + 1,
-                    total=len(lea_items),
+                    completed=idx,
+                    total=len(analysis_jobs),
                 )
-
-                if current_cluster_data["gene_count"] == 0:
-                    diag(f"Skipping analysis for {cluster_key} as it has no genes.")
-                    analysis_dict[cluster_key] = handle_empty_cluster(cluster_key)
-                    continue
-
-                # Generate analysis response
-                analysis_dict[cluster_key] = generate_cluster_analysis(
-                    client,
-                    params.model,
-                    is_llamacpp,
-                    exact_model,
-                    current_cluster_data,
-                    prompts[idx],
-                    params,
-                )
-
-                transcript(f"Analysis for {cluster_key}")
-                transcript(analysis_dict[cluster_key]["response"])
-                if analysis_dict[cluster_key]["reasoning"]:
-                    transcript(
-                        f"Reasoning for {cluster_key}:\n{analysis_dict[cluster_key]['reasoning']}"
-                    )
-
-                # Perform self-assessment if enabled
-                if params.self_assess and current_cluster_data["gene_count"] > 0:
-                    progress_tick(
-                        f"self-assessment {cluster_key}",
-                        completed=idx + 1,
-                        total=len(lea_items),
-                    )
-                    analysis_dict[cluster_key]["self_assessment"] = (
-                        generate_self_assessment(
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
+                        params,
+                        stage="analysis",
+                        item_key=cluster_key,
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda job=job: generate_cluster_analysis(
                             client,
                             params.model,
                             is_llamacpp,
                             exact_model,
-                            cluster_key,
-                            current_cluster_data,
-                            analysis_dict[cluster_key]["response"],
+                            job["cluster_data"],
+                            job["prompt_obj"],
                             params,
-                        )
+                        ),
                     )
-                    transcript(f"Self Assessment for {cluster_key}")
-                    transcript(analysis_dict[cluster_key]["self_assessment"]["response"])
-        except Exception:
+                analysis_dict[cluster_key] = result
+                if not verified_complete_response(result):
+                    annotation_phase.fail()
+                    publish_lea_partial(
+                        "analysis",
+                        [cluster_key],
+                        f"Model response for {cluster_key} was incomplete.",
+                    )
+                    return PARTIAL_EXIT_CODE
+
+                transcript(f"Analysis for {cluster_key}")
+                transcript(result["response"])
+                if result.get("reasoning"):
+                    transcript(
+                        f"Reasoning for {cluster_key}:\n{result['reasoning']}"
+                    )
+        except Exception as exc:
             annotation_phase.fail()
+            publish_lea_partial(
+                "analysis",
+                [job["item_key"] for job in pending_analysis],
+                str(exc),
+            )
             raise
         else:
             annotation_phase.succeed()
 
-        # Generate individual cluster summaries
-        summary_items = list(analysis_dict.items())
+        assessment_jobs: list[dict] = []
+        if params.self_assess:
+            for cluster_key, data in analysis_dict.items():
+                cluster_data = lea_context_by_key.get(cluster_key) or {}
+                if not cluster_data.get("gene_count") or data.get(
+                    "analysis_status"
+                ) == "not_applicable":
+                    continue
+                prompt_obj = generate_self_assessment_prompt(
+                    int(cluster_data["gene_count"]),
+                    cluster_data.get("core_genes") or {},
+                    data["response"],
+                )
+                prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+                assessment_jobs.append(
+                    {
+                        "stage": "assessment",
+                        "item_key": cluster_key,
+                        "system_prompt": self_assess_system_prompt,
+                        "user_prompt": prompt_text,
+                        "cluster_data": cluster_data,
+                    }
+                )
+
+        pending_assessments = _pending_stage_jobs(checkpoint, assessment_jobs)
+        if assessment_jobs:
+            assessment_phase = open_phase(
+                "Self-assessment", f"{len(assessment_jobs)} clusters"
+            )
+            try:
+                _gate_materialized_stage("LEA assessment", pending_assessments)
+                for index, job in enumerate(assessment_jobs, start=1):
+                    cluster_key = job["item_key"]
+                    progress_tick(
+                        f"self-assessment {cluster_key}",
+                        completed=index,
+                        total=len(assessment_jobs),
+                    )
+                    result = job.get("cached_result")
+                    if result is None:
+                        result = _run_checkpointed_response(
+                            checkpoint,
+                            params,
+                            stage="assessment",
+                            item_key=cluster_key,
+                            system_prompt_text=job["system_prompt"],
+                            user_prompt_text=job["user_prompt"],
+                            producer=lambda job=job: generate_self_assessment(
+                                client,
+                                params.model,
+                                is_llamacpp,
+                                exact_model,
+                                job["item_key"],
+                                job["cluster_data"],
+                                analysis_dict[job["item_key"]]["response"],
+                                params,
+                            ),
+                        )
+                    analysis_dict[cluster_key]["self_assessment"] = result
+                    if not verified_complete_response(result):
+                        assessment_phase.fail()
+                        publish_lea_partial(
+                            "assessment",
+                            [cluster_key],
+                            f"Self-assessment for {cluster_key} was incomplete.",
+                        )
+                        return PARTIAL_EXIT_CODE
+                    transcript(f"Self Assessment for {cluster_key}")
+                    transcript(result["response"])
+            except Exception as exc:
+                assessment_phase.fail()
+                publish_lea_partial(
+                    "assessment",
+                    [job["item_key"] for job in pending_assessments],
+                    str(exc),
+                )
+                raise
+            else:
+                assessment_phase.succeed()
+
+        summary_jobs: list[dict] = []
+        for cluster_key, data in analysis_dict.items():
+            if data.get("analysis_status") == "not_applicable" or data.get("summary"):
+                continue
+            prompt_obj = generate_individual_cluster_summary_prompt(cluster_key, data)
+            prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+            summary_jobs.append(
+                {
+                    "stage": "summary",
+                    "item_key": cluster_key,
+                    "system_prompt": summary_system_prompt,
+                    "user_prompt": prompt_text,
+                }
+            )
+        pending_summaries = _pending_stage_jobs(checkpoint, summary_jobs)
         summary_phase = open_phase(
-            "LLM summarization", f"{len(summary_items)} clusters"
+            "LLM summarization", f"{len(summary_jobs)} clusters"
         )
         try:
-            for summary_index, (cluster_key, data) in enumerate(summary_items, start=1):
+            _gate_materialized_stage("LEA summary", pending_summaries)
+            for summary_index, job in enumerate(summary_jobs, start=1):
+                cluster_key = job["item_key"]
                 progress_tick(
-                    str(cluster_key),
+                    cluster_key,
                     completed=summary_index,
-                    total=len(summary_items),
+                    total=len(summary_jobs),
                 )
-                if (
-                    data.get("response")
-                    == "Analysis skipped: This cluster contained no shared genes."
-                ):
-                    diag(f"Using predefined summary for empty cluster {cluster_key}.")
-                    continue
-
-                if data.get("summary"):
-                    continue
-                if data.get("response"):
-                    summary_text, summary_reasoning = generate_cluster_summary(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        cluster_key,
-                        data,
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
                         params,
+                        stage="summary",
+                        item_key=cluster_key,
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda cluster_key=cluster_key: (
+                            generate_cluster_summary_result(
+                                client,
+                                params.model,
+                                is_llamacpp,
+                                exact_model,
+                                cluster_key,
+                                analysis_dict[cluster_key],
+                                params,
+                            )
+                        ),
                     )
-                    analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
-                    analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
-                        summary_text, cluster_key
+                data = analysis_dict[cluster_key]
+                _copy_response_metadata(data, result, prefix="summary_")
+                data["summary_reasoning"] = result.get("reasoning") or ""
+                data["summary"] = extract_summary_from_response(
+                    result.get("response") or "",
+                    cluster_key,
+                )
+                if not verified_complete_response(result):
+                    summary_phase.fail()
+                    publish_lea_partial(
+                        "summary",
+                        [cluster_key],
+                        f"Summary for {cluster_key} was incomplete.",
                     )
-                    transcript(
-                        f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
-                    )
-                else:
-                    analysis_dict[cluster_key]["summary"] = "No response to summarize."
-                    analysis_dict[cluster_key]["summary_reasoning"] = ""
-        except Exception:
+                    return PARTIAL_EXIT_CODE
+                transcript(
+                    f"Generated Summary for {cluster_key}: {data['summary']}"
+                )
+        except Exception as exc:
             summary_phase.fail()
+            publish_lea_partial(
+                "summary",
+                [job["item_key"] for job in pending_summaries],
+                str(exc),
+            )
             raise
         else:
             summary_phase.succeed()
 
-        # Collate individual summaries into an overall themes prompt
         downregulated_summaries = {}
         summaries = {}
         undirected_summaries = {}
         for cluster_key, data in analysis_dict.items():
-            cluster_data = lea_results.get(cluster_key)
+            cluster_data = lea_context_by_key.get(cluster_key)
             direction = cluster_data.get("direction", 0) if cluster_data else 0
             summary = data.get("summary", "No summary available.")
             if direction == -1:
@@ -2591,27 +3335,63 @@ def main() -> int:
             else:
                 undirected_summaries[cluster_key] = summary
 
+        themes_prompt_obj = generate_overall_themes_prompt(
+            summaries,
+            downregulated_summaries,
+            params.pos_phen,
+            params.neg_phen,
+            undirected_summaries,
+        )
+        themes_prompt_text, _ = _prompt_to_text_and_meta(themes_prompt_obj)
+        themes_jobs = [
+            {
+                "stage": "themes",
+                "item_key": "overall",
+                "system_prompt": themes_system_prompt,
+                "user_prompt": themes_prompt_text,
+            }
+        ]
+        pending_themes = _pending_stage_jobs(checkpoint, themes_jobs)
         themes_phase = open_phase("High-level summary", "overall themes")
         try:
-            themes_result = generate_overall_themes(
-                client,
-                params.model,
-                is_llamacpp,
-                exact_model,
-                summaries,
-                downregulated_summaries,
-                params.pos_phen,
-                params.neg_phen,
-                params,
-                undirected_summaries,
-            )
-        except Exception:
+            _gate_materialized_stage("LEA themes", pending_themes)
+            themes_result = themes_jobs[0].get("cached_result")
+            if themes_result is None:
+                themes_result = _run_checkpointed_response(
+                    checkpoint,
+                    params,
+                    stage="themes",
+                    item_key="overall",
+                    system_prompt_text=themes_system_prompt,
+                    user_prompt_text=themes_prompt_text,
+                    producer=lambda: generate_overall_themes(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        summaries,
+                        downregulated_summaries,
+                        params.pos_phen,
+                        params.neg_phen,
+                        params,
+                        undirected_summaries,
+                    ),
+                )
+            if not verified_complete_response(themes_result):
+                themes_phase.fail()
+                publish_lea_partial(
+                    "themes",
+                    ["overall"],
+                    "Overall themes response was incomplete.",
+                )
+                return PARTIAL_EXIT_CODE
+        except Exception as exc:
             themes_phase.fail()
+            publish_lea_partial("themes", ["overall"], str(exc))
             raise
         else:
             themes_phase.succeed()
 
-        # Create a combined_results dictionary
         combined_results = {
             "themes_reasoning": themes_result["themes_reasoning"],
             "themes": themes_result["themes"],
@@ -2619,18 +3399,31 @@ def main() -> int:
             "pos_phen": params.pos_phen,
             "neg_phen": params.neg_phen,
         }
-        if themes_result.get("incomplete"):
-            combined_results["incomplete"] = True
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lea' method took {duration_minutes:.2f} minutes.")
 
+        _refresh_final_model_identity(
+            params,
+            client=client,
+            is_llamacpp=is_llamacpp,
+            exact_model=exact_model,
+            repo_id=repo_id,
+            model_path=model_path,
+        )
         output_phase = open_phase("Output generation", outfile)
         try:
             report_status = save_analysis_results(
                 output_dir, outfile, combined_results, params
             )
+            write_run_status(
+                output_dir,
+                method=params.method,
+                status=report_status,
+                stage="complete",
+            )
+            checkpoint.finalize(params.run_budget)
         except Exception:
             output_phase.fail()
             raise
@@ -2666,217 +3459,346 @@ def main() -> int:
             lera_neg_results,
         )
 
-        prompts_upregulated = []
-        prompts_downregulated = []
+        if checkpoint is None:
+            raise WorkflowError("Inference checkpoint was not initialized.")
         analysis_dict = {}
-
-        log_timestamp("Populating Prompts.")
-        for cluster_id, cluster_data in lera_pos_results.items():
-            cluster_prompt = generate_lera_cluster_prompt(
-                "upregulated", cluster_data.get("core_genes")
-            )
-            prompts_upregulated.append((cluster_id, cluster_prompt))
-
-        for cluster_id, cluster_data in lera_neg_results.items():
-            cluster_prompt = generate_lera_cluster_prompt(
-                "downregulated", cluster_data.get("core_genes")
-            )
-            prompts_downregulated.append((cluster_id, cluster_prompt))
-
-        # If using a local llama.cpp client, attempt a temporary recreation
-        # based on the generated LERA prompts. Changes are not persisted to
-        # the fit cache; they are per-run safeguards only.
-        if is_llamacpp:
-            # pass only prompt objects to the helper (strip ids)
-            all_prompts = [p for (_id, p) in (prompts_upregulated + prompts_downregulated)]
-            _ensure_temporary_nctx_for_prompts(client, repo_id, all_prompts)
-
-        # Initialize client and determine model type (applied earlier)
         start_time = time.time()
 
-        # Process upregulated clusters
-        log_timestamp("Starting analysis for upregulated clusters.")
-        lera_total = len(prompts_upregulated) + len(prompts_downregulated)
-        lera_phase = open_phase("Cluster annotation", f"{lera_total} clusters")
-        for lera_index, (cluster_id, prompt) in enumerate(prompts_upregulated, start=1):
-            analysis_key = f"Upregulated_Cluster_{cluster_id}"
-            progress_tick(analysis_key, completed=lera_index, total=lera_total)
-            current_lera_cluster_data = lera_pos_results.get(cluster_id)
-
-            if not current_lera_cluster_data or not current_lera_cluster_data.get(
-                "core_genes"
-            ):
-                diag(f"Skipping analysis for {analysis_key} as it has no genes.")
-                analysis_dict[analysis_key] = handle_empty_cluster(analysis_key)
-                log_timestamp(f"Skipped analysis for {analysis_key} (no genes).")
-                continue
-
-            analysis_dict[analysis_key] = generate_cluster_analysis(
-                client,
-                params.model,
-                is_llamacpp,
-                exact_model,
-                current_lera_cluster_data,
-                prompt,
-                params,
+        def publish_lera_partial(stage, pending, message):
+            checkpoint.mark_partial(
+                stage=stage,
+                pending_items=pending,
+                message=message,
+                budget=params.run_budget,
             )
-            log_timestamp(f"Completed analysis for Upregulated Cluster {cluster_id}.")
-            transcript(f"Analysis for {analysis_key}")
-            transcript(analysis_dict[analysis_key]["response"])
-            if analysis_dict[analysis_key]["reasoning"]:
-                transcript(
-                    f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
-                )
-            if params.self_assess and current_lera_cluster_data.get("core_genes"):
-                progress_tick(
-                    f"self-assessment {analysis_key}",
-                    completed=lera_index,
-                    total=lera_total,
-                )
-                analysis_dict[analysis_key]["self_assessment"] = (
-                    generate_self_assessment(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        analysis_key,
-                        current_lera_cluster_data,
-                        analysis_dict[analysis_key]["response"],
-                        params,
-                    )
-                )
-                transcript(f"Self Assessment for {analysis_key}")
-                transcript(analysis_dict[analysis_key]["self_assessment"]["response"])
+            _refresh_final_model_identity(
+                params,
+                client=client,
+                is_llamacpp=is_llamacpp,
+                exact_model=exact_model,
+                repo_id=repo_id,
+                model_path=model_path,
+            )
+            _publish_partial_directional(
+                output_dir,
+                outfile,
+                analysis_dict,
+                params,
+                stage=stage,
+                pending_items=pending,
+                message=message,
+            )
 
-        # Process downregulated clusters
-        log_timestamp("Starting analysis for downregulated clusters.")
-        for lera_index, (cluster_id, prompt) in enumerate(
-            prompts_downregulated, start=len(prompts_upregulated) + 1
+        analysis_jobs: list[dict] = []
+        for direction, prefix, results in (
+            ("upregulated", "Upregulated", lera_pos_results),
+            ("downregulated", "Downregulated", lera_neg_results),
         ):
-            analysis_key = f"Downregulated_Cluster_{cluster_id}"
-            progress_tick(analysis_key, completed=lera_index, total=lera_total)
-            current_lera_cluster_data = lera_neg_results.get(cluster_id)
-
-            if not current_lera_cluster_data or not current_lera_cluster_data.get(
-                "core_genes"
-            ):
-                diag(f"Skipping analysis for {analysis_key} as it has no genes.")
-                analysis_dict[analysis_key] = handle_empty_cluster(analysis_key)
-                log_timestamp(f"Skipped analysis for {analysis_key} (no genes).")
-                continue
-
-            analysis_dict[analysis_key] = generate_cluster_analysis(
-                client,
-                params.model,
-                is_llamacpp,
-                exact_model,
-                current_lera_cluster_data,
-                prompt,
-                params,
-            )
-            log_timestamp(f"Completed analysis for Downregulated Cluster {cluster_id}.")
-            transcript(f"Analysis for {analysis_key}")
-            transcript(analysis_dict[analysis_key]["response"])
-            if analysis_dict[analysis_key]["reasoning"]:
-                transcript(
-                    f"Reasoning for {analysis_key}:\n{analysis_dict[analysis_key]['reasoning']}"
+            for cluster_id, cluster_data in results.items():
+                analysis_key = f"{prefix}_Cluster_{cluster_id}"
+                if not cluster_data or not cluster_data.get("core_genes"):
+                    analysis_dict[analysis_key] = handle_empty_cluster(analysis_key)
+                    continue
+                prompt_obj = generate_lera_cluster_prompt(
+                    direction,
+                    cluster_data.get("core_genes"),
                 )
-            if params.self_assess and current_lera_cluster_data.get("core_genes"):
-                progress_tick(
-                    f"self-assessment {analysis_key}",
-                    completed=lera_index,
-                    total=lera_total,
+                prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+                analysis_jobs.append(
+                    {
+                        "stage": "analysis",
+                        "item_key": analysis_key,
+                        "system_prompt": system_prompt,
+                        "user_prompt": prompt_text,
+                        "prompt_obj": prompt_obj,
+                        "cluster_data": cluster_data,
+                    }
                 )
-                analysis_dict[analysis_key]["self_assessment"] = (
-                    generate_self_assessment(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        analysis_key,
-                        current_lera_cluster_data,
-                        analysis_dict[analysis_key]["response"],
-                        params,
-                    )
-                )
-                transcript(f"Self Assessment for {analysis_key}")
-                transcript(analysis_dict[analysis_key]["self_assessment"]["response"])
 
-        lera_phase.succeed()
-
-        # Generate individual summaries for LERA clusters
-        summary_items = list(analysis_dict.items())
-        summary_phase = open_phase(
-            "LLM summarization", f"{len(summary_items)} clusters"
+        pending_analysis = _pending_stage_jobs(checkpoint, analysis_jobs)
+        lera_phase = open_phase(
+            "Cluster annotation", f"{len(analysis_jobs)} clusters"
         )
         try:
-            for summary_index, (cluster_key, data) in enumerate(summary_items, start=1):
-                progress_tick(
-                    str(cluster_key),
-                    completed=summary_index,
-                    total=len(summary_items),
+            _gate_materialized_stage("LERA analysis", pending_analysis)
+            if is_llamacpp and pending_analysis:
+                _ensure_temporary_nctx_for_prompts(
+                    client,
+                    repo_id,
+                    [job["prompt_obj"] for job in pending_analysis],
                 )
-                if (
-                    data.get("response")
-                    == "Analysis skipped: This cluster contained no shared genes."
-                ):
-                    diag(
-                        f"Using predefined summary for empty LERA cluster {cluster_key}."
-                    )
-                    continue
-
-                if data.get("summary"):
-                    continue
-                if data.get("response"):
-                    summary_text, summary_reasoning = generate_cluster_summary(
-                        client,
-                        params.model,
-                        is_llamacpp,
-                        exact_model,
-                        cluster_key,
-                        data,
+            for index, job in enumerate(analysis_jobs, start=1):
+                analysis_key = job["item_key"]
+                progress_tick(
+                    analysis_key,
+                    completed=index,
+                    total=len(analysis_jobs),
+                )
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
                         params,
+                        stage="analysis",
+                        item_key=analysis_key,
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda job=job: generate_cluster_analysis(
+                            client,
+                            params.model,
+                            is_llamacpp,
+                            exact_model,
+                            job["cluster_data"],
+                            job["prompt_obj"],
+                            params,
+                        ),
                     )
-                    analysis_dict[cluster_key]["summary_reasoning"] = summary_reasoning
-                    analysis_dict[cluster_key]["summary"] = extract_summary_from_response(
-                        summary_text, cluster_key
+                analysis_dict[analysis_key] = result
+                if not verified_complete_response(result):
+                    lera_phase.fail()
+                    publish_lera_partial(
+                        "analysis",
+                        [analysis_key],
+                        f"Model response for {analysis_key} was incomplete.",
                     )
-                    transcript(
-                        f"Generated Summary for {cluster_key}: {analysis_dict[cluster_key]['summary']}"
+                    return PARTIAL_EXIT_CODE
+                transcript(f"Analysis for {analysis_key}")
+                transcript(result["response"])
+        except Exception as exc:
+            lera_phase.fail()
+            publish_lera_partial(
+                "analysis",
+                [job["item_key"] for job in pending_analysis],
+                str(exc),
+            )
+            raise
+        else:
+            lera_phase.succeed()
+
+        cluster_context = {
+            f"Upregulated_Cluster_{cluster_id}": data
+            for cluster_id, data in lera_pos_results.items()
+        }
+        cluster_context.update(
+            {
+                f"Downregulated_Cluster_{cluster_id}": data
+                for cluster_id, data in lera_neg_results.items()
+            }
+        )
+
+        assessment_jobs: list[dict] = []
+        if params.self_assess:
+            for cluster_key, data in analysis_dict.items():
+                context = cluster_context.get(cluster_key) or {}
+                if not context.get("core_genes") or data.get(
+                    "analysis_status"
+                ) == "not_applicable":
+                    continue
+                gene_count = context.get("gene_count")
+                if gene_count is None:
+                    gene_count = len(context.get("core_genes") or {})
+                prompt_obj = generate_self_assessment_prompt(
+                    int(gene_count),
+                    context.get("core_genes") or {},
+                    data["response"],
+                )
+                prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+                assessment_jobs.append(
+                    {
+                        "stage": "assessment",
+                        "item_key": cluster_key,
+                        "system_prompt": self_assess_system_prompt,
+                        "user_prompt": prompt_text,
+                        "cluster_data": context,
+                    }
+                )
+
+        pending_assessments = _pending_stage_jobs(checkpoint, assessment_jobs)
+        if assessment_jobs:
+            assessment_phase = open_phase(
+                "Self-assessment", f"{len(assessment_jobs)} clusters"
+            )
+            try:
+                _gate_materialized_stage("LERA assessment", pending_assessments)
+                for index, job in enumerate(assessment_jobs, start=1):
+                    cluster_key = job["item_key"]
+                    progress_tick(
+                        f"self-assessment {cluster_key}",
+                        completed=index,
+                        total=len(assessment_jobs),
                     )
-                else:
-                    analysis_dict[cluster_key]["summary"] = "No response to summarize."
-                    analysis_dict[cluster_key]["summary_reasoning"] = ""
-        except Exception:
+                    result = job.get("cached_result")
+                    if result is None:
+                        result = _run_checkpointed_response(
+                            checkpoint,
+                            params,
+                            stage="assessment",
+                            item_key=cluster_key,
+                            system_prompt_text=job["system_prompt"],
+                            user_prompt_text=job["user_prompt"],
+                            producer=lambda job=job: generate_self_assessment(
+                                client,
+                                params.model,
+                                is_llamacpp,
+                                exact_model,
+                                job["item_key"],
+                                job["cluster_data"],
+                                analysis_dict[job["item_key"]]["response"],
+                                params,
+                            ),
+                        )
+                    analysis_dict[cluster_key]["self_assessment"] = result
+                    if not verified_complete_response(result):
+                        assessment_phase.fail()
+                        publish_lera_partial(
+                            "assessment",
+                            [cluster_key],
+                            f"Self-assessment for {cluster_key} was incomplete.",
+                        )
+                        return PARTIAL_EXIT_CODE
+            except Exception as exc:
+                assessment_phase.fail()
+                publish_lera_partial(
+                    "assessment",
+                    [job["item_key"] for job in pending_assessments],
+                    str(exc),
+                )
+                raise
+            else:
+                assessment_phase.succeed()
+
+        summary_jobs: list[dict] = []
+        for cluster_key, data in analysis_dict.items():
+            if data.get("analysis_status") == "not_applicable" or data.get("summary"):
+                continue
+            prompt_obj = generate_individual_cluster_summary_prompt(cluster_key, data)
+            prompt_text, _ = _prompt_to_text_and_meta(prompt_obj)
+            summary_jobs.append(
+                {
+                    "stage": "summary",
+                    "item_key": cluster_key,
+                    "system_prompt": summary_system_prompt,
+                    "user_prompt": prompt_text,
+                }
+            )
+        pending_summaries = _pending_stage_jobs(checkpoint, summary_jobs)
+        summary_phase = open_phase(
+            "LLM summarization", f"{len(summary_jobs)} clusters"
+        )
+        try:
+            _gate_materialized_stage("LERA summary", pending_summaries)
+            for index, job in enumerate(summary_jobs, start=1):
+                cluster_key = job["item_key"]
+                progress_tick(
+                    cluster_key,
+                    completed=index,
+                    total=len(summary_jobs),
+                )
+                result = job.get("cached_result")
+                if result is None:
+                    result = _run_checkpointed_response(
+                        checkpoint,
+                        params,
+                        stage="summary",
+                        item_key=cluster_key,
+                        system_prompt_text=job["system_prompt"],
+                        user_prompt_text=job["user_prompt"],
+                        producer=lambda cluster_key=cluster_key: (
+                            generate_cluster_summary_result(
+                                client,
+                                params.model,
+                                is_llamacpp,
+                                exact_model,
+                                cluster_key,
+                                analysis_dict[cluster_key],
+                                params,
+                            )
+                        ),
+                    )
+                data = analysis_dict[cluster_key]
+                _copy_response_metadata(data, result, prefix="summary_")
+                data["summary_reasoning"] = result.get("reasoning") or ""
+                data["summary"] = extract_summary_from_response(
+                    result.get("response") or "",
+                    cluster_key,
+                )
+                if not verified_complete_response(result):
+                    summary_phase.fail()
+                    publish_lera_partial(
+                        "summary",
+                        [cluster_key],
+                        f"Summary for {cluster_key} was incomplete.",
+                    )
+                    return PARTIAL_EXIT_CODE
+        except Exception as exc:
             summary_phase.fail()
+            publish_lera_partial(
+                "summary",
+                [job["item_key"] for job in pending_summaries],
+                str(exc),
+            )
             raise
         else:
             summary_phase.succeed()
 
-        # Generate overall themes, preserving residual direction
         theme_request = prepare_lera_theme_request(analysis_dict, params)
         upregulated_summaries = theme_request["upregulated"]
         downregulated_summaries = theme_request["downregulated"]
+        themes_prompt_obj = generate_overall_themes_prompt(
+            upregulated_summaries,
+            downregulated_summaries,
+            theme_request["pos_phen"],
+            theme_request["neg_phen"],
+        )
+        themes_prompt_text, _ = _prompt_to_text_and_meta(themes_prompt_obj)
+        themes_jobs = [
+            {
+                "stage": "themes",
+                "item_key": "overall",
+                "system_prompt": themes_system_prompt,
+                "user_prompt": themes_prompt_text,
+            }
+        ]
+        pending_themes = _pending_stage_jobs(checkpoint, themes_jobs)
         lera_themes = open_phase("High-level summary", "overall themes")
         try:
-            themes_result = generate_overall_themes(
-                client,
-                params.model,
-                is_llamacpp,
-                exact_model,
-                upregulated_summaries,
-                downregulated_summaries,
-                theme_request["pos_phen"],
-                theme_request["neg_phen"],
-                params,
-            )
-        except Exception:
+            _gate_materialized_stage("LERA themes", pending_themes)
+            themes_result = themes_jobs[0].get("cached_result")
+            if themes_result is None:
+                themes_result = _run_checkpointed_response(
+                    checkpoint,
+                    params,
+                    stage="themes",
+                    item_key="overall",
+                    system_prompt_text=themes_system_prompt,
+                    user_prompt_text=themes_prompt_text,
+                    producer=lambda: generate_overall_themes(
+                        client,
+                        params.model,
+                        is_llamacpp,
+                        exact_model,
+                        upregulated_summaries,
+                        downregulated_summaries,
+                        theme_request["pos_phen"],
+                        theme_request["neg_phen"],
+                        params,
+                    ),
+                )
+            if not verified_complete_response(themes_result):
+                lera_themes.fail()
+                publish_lera_partial(
+                    "themes",
+                    ["overall"],
+                    "Overall themes response was incomplete.",
+                )
+                return PARTIAL_EXIT_CODE
+        except Exception as exc:
             lera_themes.fail()
+            publish_lera_partial("themes", ["overall"], str(exc))
             raise
         else:
             lera_themes.succeed()
 
-        # Structure for LERA JSON output
         lera_combined_results = {
             "themes_reasoning": themes_result["themes_reasoning"],
             "themes": themes_result["themes"],
@@ -2884,18 +3806,31 @@ def main() -> int:
             "pos_phen": params.pos_phen,
             "neg_phen": params.neg_phen,
         }
-        if themes_result.get("incomplete"):
-            lera_combined_results["incomplete"] = True
         end_time = time.time()
         duration_seconds = end_time - start_time
         duration_minutes = duration_seconds / 60
         diag(f"Main processing for 'lera' method took {duration_minutes:.2f} minutes.")
 
+        _refresh_final_model_identity(
+            params,
+            client=client,
+            is_llamacpp=is_llamacpp,
+            exact_model=exact_model,
+            repo_id=repo_id,
+            model_path=model_path,
+        )
         lera_output = open_phase("Output generation", outfile)
         try:
             report_status = save_analysis_results(
                 output_dir, outfile, lera_combined_results, params
             )
+            write_run_status(
+                output_dir,
+                method=params.method,
+                status=report_status,
+                stage="complete",
+            )
+            checkpoint.finalize(params.run_budget)
         except Exception:
             lera_output.fail()
             raise
@@ -2971,15 +3906,18 @@ def run_with_cleanup() -> None:
         fail_open_phases()
         raise SystemExit(wrapped.exit_code) from exc
     finally:
-        clear_run_budget()
-        from coreenrich.utils import (
-            GSEA_STAGING_REMOVAL_PATH as _GSEA_STAGING_REMOVAL_PATH,
-        )
+        try:
+            clear_run_budget()
+            from coreenrich.utils import (
+                GSEA_STAGING_REMOVAL_PATH as _GSEA_STAGING_REMOVAL_PATH,
+            )
 
-        staging = _GSEA_STAGING_REMOVAL_PATH
-        if staging and os.path.isdir(staging):
-            shutil.rmtree(staging, ignore_errors=True)
-        _discard_ephemeral_model_cache()
+            staging = _GSEA_STAGING_REMOVAL_PATH
+            if staging and os.path.isdir(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+            _discard_ephemeral_model_cache()
+        finally:
+            release_run_directory_lease()
 
 
 if __name__ == "__main__":

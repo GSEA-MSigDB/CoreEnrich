@@ -118,6 +118,43 @@ def test_model_identity_skips_rehash_when_size_and_mtime_match(
     assert identity["sha256"] == digest
 
 
+def test_model_identity_uses_final_generation_fit_after_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    model = tmp_path / "model.gguf"
+    payload = b"trusted-weights"
+    model.write_bytes(payload)
+    stat_result = model.stat()
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        runtime,
+        "get_downloaded_model_record",
+        lambda _repo, _filename=None: {
+            "revision": "revision-1",
+            "filename": model.name,
+            "sha256": digest,
+            "size": stat_result.st_size,
+            "mtime_ns": stat_result.st_mtime_ns,
+        },
+    )
+    client = argparse.Namespace(
+        _current_fit={"n_ctx": 2048, "n_gpu_layers": 16},
+        _last_generation_fit={"n_ctx": 4096, "n_gpu_layers": 8},
+    )
+
+    identity = runtime._build_model_identity(
+        argparse.Namespace(model="phi4", seed=1, temp=0.1),
+        is_llamacpp=True,
+        exact_model="phi4",
+        repo_id="owner/model",
+        model_path=str(model),
+        client=client,
+    )
+
+    assert identity["fit"] == {"n_ctx": 4096, "n_gpu_layers": 8}
+    assert identity["active_fit"] == {"n_ctx": 2048, "n_gpu_layers": 16}
+
+
 def test_saved_report_renders_provenance(tmp_path: Path):
     source = tmp_path / "study.zip"
     source.write_bytes(b"input")

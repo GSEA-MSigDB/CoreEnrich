@@ -9,6 +9,7 @@ import pytest
 from coreenrich.gui_run import run_completed_successfully
 from coreenrich.llama_fit import (
     apply_manual_fit_overrides,
+    fit_cache_key_for_artifact,
     get_cached_fit_for_model,
     set_cached_fit_for_model,
 )
@@ -264,6 +265,20 @@ def test_clean_gene_summaries_preserves_unavailable_sentinel():
     )
 
 
+def test_clean_gene_summaries_deduplicates_only_within_each_gene():
+    cleaned, *_ = clean_gene_summaries(
+        {
+            "GENE_A": "Unique function A. Shared biological evidence.",
+            "GENE_B": "Unique function B. Shared biological evidence.",
+            "GENE_C": "Repeated evidence. Repeated evidence.",
+        },
+        threshold=0.8,
+    )
+    assert "Shared biological evidence." in cleaned["GENE_A"]
+    assert "Shared biological evidence." in cleaned["GENE_B"]
+    assert cleaned["GENE_C"] == "Repeated evidence."
+
+
 def test_mygene_accepts_echoed_entrez_and_ensembl_queries(monkeypatch):
     captured: dict = {}
 
@@ -320,9 +335,12 @@ def test_session_fit_cache_survives_fingerprint_jitter(tmp_path, monkeypatch):
     llama_fit._SESSION_FIT_CACHE.clear()
     monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "test:fp:1")
     monkeypatch.setattr(llama_fit, "default_user_fit_cache_path", lambda: tmp_path / "model_fit.json")
-    set_cached_fit_for_model("owner/model", {"n_ctx": 2048, "n_gpu_layers": 12})
+    key = fit_cache_key_for_artifact(
+        "owner/model", "model.gguf", "a" * 40, "b" * 64
+    )
+    set_cached_fit_for_model(key, {"n_ctx": 2048, "n_gpu_layers": 12})
     monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "other-host")
-    hit = get_cached_fit_for_model("owner/model")
+    hit = get_cached_fit_for_model(key)
     assert hit is not None
     assert hit["n_ctx"] == 2048
 
@@ -333,14 +351,17 @@ def test_fit_cache_reloads_disk_with_matching_fingerprint(tmp_path, monkeypatch)
     llama_fit._SESSION_FIT_CACHE.clear()
     monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "test:fp:1")
     monkeypatch.setattr(llama_fit, "default_user_fit_cache_path", lambda: tmp_path / "model_fit.json")
-    set_cached_fit_for_model("owner/model", {"n_ctx": 2048, "n_gpu_layers": 12})
+    key = fit_cache_key_for_artifact(
+        "owner/model", "model.gguf", "a" * 40, "b" * 64
+    )
+    set_cached_fit_for_model(key, {"n_ctx": 2048, "n_gpu_layers": 12})
     llama_fit._SESSION_FIT_CACHE.clear()
-    hit = get_cached_fit_for_model("owner/model")
+    hit = get_cached_fit_for_model(key)
     assert hit is not None
     assert hit["n_ctx"] == 2048
     monkeypatch.setattr(llama_fit, "hardware_fit_fingerprint", lambda: "other-host")
     llama_fit._SESSION_FIT_CACHE.clear()
-    assert get_cached_fit_for_model("owner/model") is None
+    assert get_cached_fit_for_model(key) is None
 
 
 def test_apply_manual_fit_overrides_cpu_and_nctx():

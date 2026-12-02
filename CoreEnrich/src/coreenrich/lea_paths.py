@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 
@@ -224,6 +225,93 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
 
 def atomic_write_json(path: Path, payload: object) -> None:
     atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+def atomic_publish_text_pair(
+    first_path: Path,
+    first_text: str,
+    second_path: Path,
+    second_text: str,
+) -> None:
+    """Publish two sibling text files with rollback to the prior visible pair."""
+    first = Path(first_path)
+    second = Path(second_path)
+    if first == second or first.parent.resolve() != second.parent.resolve():
+        raise ValueError("Atomic text pairs must be distinct sibling files.")
+    parent = first.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    staged: list[Path] = []
+    for destination, text in ((first, first_text), (second, second_text)):
+        fd, raw_path = tempfile.mkstemp(
+            prefix=f".stage_{destination.stem}_",
+            suffix=destination.suffix or ".txt",
+            dir=str(parent),
+        )
+        stage = Path(raw_path)
+        staged.append(stage)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            stage.unlink(missing_ok=True)
+            for prior in staged:
+                prior.unlink(missing_ok=True)
+            raise
+
+    generation = uuid.uuid4().hex
+    backups = {
+        first: parent / f".backup_{generation}_{first.name}",
+        second: parent / f".backup_{generation}_{second.name}",
+    }
+    moved_backups: list[Path] = []
+    installed: list[Path] = []
+    cleanup_backups = True
+    try:
+        for destination in (first, second):
+            if os.path.lexists(destination):
+                replace_file(destination, backups[destination])
+                moved_backups.append(destination)
+        replace_file(staged[0], first)
+        installed.append(first)
+        replace_file(staged[1], second)
+        installed.append(second)
+    except Exception as publish_exc:
+        rollback_errors: list[str] = []
+        for destination in reversed(installed):
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError as exc:
+                rollback_errors.append(f"remove {destination.name}: {exc}")
+        for destination in reversed(moved_backups):
+            backup = backups[destination]
+            try:
+                if os.path.lexists(destination):
+                    destination.unlink()
+                replace_file(backup, destination)
+            except OSError as exc:
+                rollback_errors.append(f"restore {destination.name}: {exc}")
+        if rollback_errors:
+            cleanup_backups = False
+            details = "; ".join(rollback_errors)
+            raise OSError(
+                f"Report pair publish failed ({publish_exc}); rollback failed: {details}"
+            ) from publish_exc
+        raise
+    finally:
+        for path in staged:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if cleanup_backups:
+            for backup in backups.values():
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 NETWORK_SESSION_ENV = "COREENRICH_NETWORK_SESSION"

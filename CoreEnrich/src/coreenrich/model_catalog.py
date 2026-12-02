@@ -17,6 +17,11 @@ from typing import Any, Dict
 from urllib.parse import unquote, urlparse
 
 from coreenrich import lea_paths
+from coreenrich.model_identity import (
+    normalize_immutable_revision,
+    normalize_sha256,
+    validate_hf_model_repo_id,
+)
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _PATH_MAP_SEP = "\n"
@@ -26,8 +31,12 @@ class CatalogPinConflict(ValueError):
     """Two catalog rows name different commits for one repository file."""
 
 
+class CatalogDigestConflict(ValueError):
+    """Two catalog rows name different SHA-256 pins for one repository file."""
+
+
 def _model_file_key(repo_id: str, filename: str) -> str:
-    return f"{repo_id}{_PATH_MAP_SEP}{filename}"
+    return f"{validate_hf_model_repo_id(repo_id)}{_PATH_MAP_SEP}{filename}"
 
 
 def _record_matches_filename(record: dict, filename: str | None) -> bool:
@@ -45,6 +54,7 @@ def _record_matches_filename(record: dict, filename: str | None) -> bool:
 
 def _records_for_repo(cache: dict, repo_id: str) -> list[tuple[str, dict]]:
     """Legacy repo key plus every file key for that repository."""
+    repo_id = validate_hf_model_repo_id(repo_id)
     found: list[tuple[str, dict]] = []
     legacy = cache.get(repo_id)
     if isinstance(legacy, dict):
@@ -71,10 +81,17 @@ def parse_huggingface_model_reference(
     parsed = urlparse(raw)
     if parsed.scheme and parsed.netloc:
         host = parsed.netloc.lower()
-        if host.endswith("huggingface.co") or host.endswith("hf.co"):
-            parts = [part for part in parsed.path.split("/") if part]
+        if host in {"huggingface.co", "hf.co"} or host.endswith(
+            (".huggingface.co", ".hf.co")
+        ):
+            path_text = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+            if path_text.startswith("/"):
+                raise ValueError(
+                    "Hugging Face model repo_id must not contain empty path segments."
+                )
+            parts = path_text.split("/")
             if len(parts) >= 2:
-                repo_id = f"{parts[0]}/{parts[1]}"
+                repo_id = validate_hf_model_repo_id(f"{parts[0]}/{parts[1]}")
                 marker = next(
                     (name for name in ("resolve", "blob") if name in parts),
                     None,
@@ -90,57 +107,63 @@ def parse_huggingface_model_reference(
                 if len(parts) > 2:
                     return repo_id, unquote("/".join(parts[2:])), None
                 return repo_id, None, None
-    if "/" in raw and " " not in raw:
-        return raw, None, None
-    return raw, None, None
+    return validate_hf_model_repo_id(raw), None, None
 
 DEFAULT_LLAMACPP_MODELS = {
     "gemma4-e2b": {
         "repo_id": "google/gemma-4-E2B-it-qat-q4_0-gguf",
         "filename": "gemma-4-E2B_q4_0-it.gguf",
         "revision": "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
+        "sha256": "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
         "default_temperature": 0.01,
     },
     "gemma4-e4b": {
         "repo_id": "google/gemma-4-E4B-it-qat-q4_0-gguf",
         "filename": "gemma-4-E4B_q4_0-it.gguf",
         "revision": "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
+        "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
         "default_temperature": 0.01,
     },
     "gemma4-12b": {
         "repo_id": "google/gemma-4-12B-it-qat-q4_0-gguf",
         "filename": "gemma-4-12b-it-qat-q4_0.gguf",
         "revision": "29d097773436b69ff9feafd636ab4cf873786537",
+        "sha256": "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b",
         "default_temperature": 0.01,
     },
     "gemma4-26b-a4b": {
         "repo_id": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
         "filename": "gemma-4-26B_q4_0-it.gguf",
         "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
+        "sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
         "default_temperature": 0.01,
     },
     "gemma4-31b": {
         "repo_id": "google/gemma-4-31B-it-qat-q4_0-gguf",
         "filename": "gemma-4-31B_q4_0-it.gguf",
         "revision": "59dde24573e7e61570dba08b18a2e1fe246955ed",
+        "sha256": "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b",
         "default_temperature": 0.01,
     },
     "phi4": {
         "repo_id": "lmstudio-community/Phi-4-mini-reasoning-GGUF",
         "filename": "Phi-4-mini-reasoning-Q8_0.gguf",
         "revision": "70c2a48a2018ea49c7c4f8de77b2b073babf794d",
+        "sha256": "d709abf9ba3ab5cab68aefc52688e2cd373866afacea22bcde8883a5b760acb7",
         "default_temperature": 0.01,
     },
     "glm-4.7-flash": {
         "repo_id": "unsloth/GLM-4.7-Flash-GGUF",
         "filename": "GLM-4.7-Flash-UD-Q4_K_XL.gguf",
         "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+        "sha256": "b0d4fbc1211f891b4cfbf2a497160bfe06a49412420068904d426b7a13f4ba7f",
         "default_temperature": 0.01,
     },
     "qwen3.6-27b": {
         "repo_id": "unsloth/Qwen3.6-27B-GGUF",
         "filename": "Qwen3.6-27B-UD-Q4_K_XL.gguf",
         "revision": "82d411acf4a06cfb8d9b073a5211bf410bfc29bf",
+        "sha256": "ff6941ded525b34eb159496762c29dd0ec6e71dc31b74d57e75d871a03eec259",
         "default_temperature": 0.01,
         "chat_template_kwargs": {"preserve_thinking": True, "enable_thinking": True},
     },
@@ -212,10 +235,8 @@ def _safe_model_key(name: str) -> str:
 
 
 def _normalize_model_entry(raw: dict) -> dict:
-    repo_id = str(raw.get("repo_id", "")).strip()
+    repo_id = validate_hf_model_repo_id(raw.get("repo_id", ""))
     filename = str(raw.get("filename", "")).strip()
-    if not repo_id or "/" not in repo_id:
-        raise ValueError("repo_id must look like 'owner/repo'.")
     from coreenrich.gguf_utils import safe_relative_gguf_path
 
     safe_filename = safe_relative_gguf_path(filename)
@@ -237,12 +258,19 @@ def _normalize_model_entry(raw: dict) -> dict:
     }
     revision = str(raw.get("revision") or "").strip().lower()
     if revision:
-        if not _COMMIT_RE.fullmatch(revision):
+        if normalize_immutable_revision(revision) is None:
             raise ValueError(
                 "revision must be an immutable Hugging Face commit SHA, "
                 "not a branch name."
             )
         out["revision"] = revision
+    expected_sha256 = str(
+        raw.get("sha256") or raw.get("expected_sha256") or ""
+    ).strip().lower()
+    if expected_sha256:
+        if normalize_sha256(expected_sha256) is None:
+            raise ValueError("expected SHA-256 must be exactly 64 hexadecimal characters.")
+        out["sha256"] = expected_sha256
     m = str(raw.get("min_llama_cpp_python", "")).strip()
     if m:
         out["min_llama_cpp_python"] = m
@@ -335,8 +363,9 @@ def save_downloaded_model_path(
     repository-only record.
     """
     try:
-        if not repo_id or not path:
+        if not path:
             return False
+        repo_id = validate_hf_model_repo_id(repo_id)
         mp = _load_model_path_map(strict=True)
         record: dict[str, Any] = {"path": str(path)}
         for key, value in (
@@ -348,7 +377,7 @@ def save_downloaded_model_path(
         ):
             if value is not None and value != "":
                 record[key] = value
-        repo = str(repo_id)
+        repo = repo_id
         if filename:
             legacy = mp.get(repo)
             if isinstance(legacy, dict):
@@ -376,10 +405,9 @@ def get_downloaded_model_record(
 ) -> dict[str, Any] | None:
     """Return a copy of one file's artifact identity, or the sole repo record."""
     try:
-        if not repo_id:
-            return None
+        repo_id = validate_hf_model_repo_id(repo_id)
         mp = _load_model_path_map()
-        repo = str(repo_id)
+        repo = repo_id
         if filename:
             hit = mp.get(_model_file_key(repo, str(filename)))
             if isinstance(hit, dict):
@@ -418,10 +446,9 @@ def remove_downloaded_model_path(
     removes the legacy key and every file key for the repository.
     """
     try:
-        if not repo_id:
-            return
+        repo_id = validate_hf_model_repo_id(repo_id)
         mp = _load_model_path_map(strict=True)
-        repo = str(repo_id)
+        repo = repo_id
         if filename:
             mp.pop(_model_file_key(repo, str(filename)), None)
             legacy = mp.get(repo)
@@ -493,6 +520,7 @@ def register_custom_llamacpp_model(
     filename: str,
     default_temperature: float = 0.01,
     revision: str | None = None,
+    expected_sha256: str | None = None,
 ) -> str:
     # Register metadata for the Model Manager UI.
     # The runtime loader determines the actual effective context when the model is loaded
@@ -505,6 +533,8 @@ def register_custom_llamacpp_model(
     }
     if revision:
         raw_entry["revision"] = revision
+    if expected_sha256:
+        raw_entry["sha256"] = expected_sha256
     entry = _normalize_model_entry(raw_entry)
     document = _load_custom_model_document(strict=True)
     document[canonical] = entry
@@ -537,7 +567,11 @@ def pin_custom_model_revision(
     untouched.
     """
     sha = str(revision or "").strip().lower()
-    if not repo_id or not _COMMIT_RE.fullmatch(sha):
+    try:
+        repo_id = validate_hf_model_repo_id(repo_id)
+    except ValueError:
+        return False
+    if not _COMMIT_RE.fullmatch(sha):
         return False
     wanted = str(filename or "").strip().lower()
     document = _load_custom_model_document(strict=False)
@@ -565,6 +599,20 @@ def pin_custom_model_revision(
     return True
 
 
+def is_custom_model_artifact(repo_id: str, filename: str) -> bool:
+    """Return whether a custom catalog row names this exact repository file."""
+    try:
+        repo_id = validate_hf_model_repo_id(repo_id)
+    except ValueError:
+        return False
+    wanted = str(filename or "").strip().lower()
+    return any(
+        str(cfg.get("repo_id") or "") == repo_id
+        and str(cfg.get("filename") or "").strip().lower() == wanted
+        for cfg in load_custom_llamacpp_models().values()
+    )
+
+
 def pinned_revision_for_repo(
     repo_id: str, filename: str | None = None
 ) -> str | None:
@@ -575,8 +623,7 @@ def pinned_revision_for_repo(
     Disagreement for one file raises ``CatalogPinConflict`` instead of
     following a moving branch.
     """
-    if not repo_id:
-        return None
+    repo_id = validate_hf_model_repo_id(repo_id)
     wanted = str(filename or "").strip().lower()
     revisions: list[str] = []
     for cfg in LLAMACPP_MODELS.values():
@@ -598,6 +645,32 @@ def pinned_revision_for_repo(
     if len(unique) == 1:
         return unique[0]
     return None
+
+
+def expected_sha256_for_repo(
+    repo_id: str, filename: str | None = None
+) -> str | None:
+    """Return the authoritative catalog SHA-256 for one repository file."""
+    repo_id = validate_hf_model_repo_id(repo_id)
+    wanted = str(filename or "").strip().lower()
+    digests: list[str] = []
+    for cfg in LLAMACPP_MODELS.values():
+        if str(cfg.get("repo_id") or "") != repo_id:
+            continue
+        cfg_filename = str(cfg.get("filename") or "").strip().lower()
+        if wanted and cfg_filename != wanted:
+            continue
+        digest = normalize_sha256(cfg.get("sha256"))
+        if digest:
+            digests.append(digest)
+    unique = list(dict.fromkeys(digests))
+    if len(unique) > 1:
+        file_note = f" file {wanted}" if wanted else ""
+        raise CatalogDigestConflict(
+            f"Catalog entries for {repo_id}{file_note} name different SHA-256 "
+            f"digests ({', '.join(unique)})."
+        )
+    return unique[0] if unique else None
 
 
 def resolve_model_name(model: str) -> str:

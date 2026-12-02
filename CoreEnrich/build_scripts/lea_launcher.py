@@ -16,6 +16,23 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
+_DLL_DIRECTORY_HANDLES: list[object] = []
+_DLL_DIRECTORY_KEYS: set[str] = set()
+
+
+def _retain_dll_directory(directory: str) -> None:
+    """Keep Windows DLL-directory handles alive until process shutdown."""
+    add_dll_directory = getattr(os, "add_dll_directory", None)
+    key = os.path.normcase(os.path.abspath(directory))
+    if add_dll_directory is None or key in _DLL_DIRECTORY_KEYS:
+        return
+    try:
+        handle = add_dll_directory(directory)
+    except (OSError, ValueError):
+        return
+    _DLL_DIRECTORY_KEYS.add(key)
+    _DLL_DIRECTORY_HANDLES.append(handle)
+
 
 def _extend_path_for_llama_cpp():
     try:
@@ -45,15 +62,10 @@ def _prefer_bundled_native_libs() -> None:
         os.path.join(meipass, "shiboken6"),
         meipass,
     ]
-    add_dll_directory = getattr(os, "add_dll_directory", None)
     for directory in dirs:
         if not os.path.isdir(directory):
             continue
-        if add_dll_directory is not None:
-            try:
-                add_dll_directory(directory)
-            except OSError:
-                pass
+        _retain_dll_directory(directory)
     for directory in reversed(dirs):
         if not os.path.isdir(directory):
             continue
@@ -261,6 +273,13 @@ def main() -> None:
         _gui_smoke_main()
         return
     if argv and argv[0] == "--lea-download-model":
+        from coreenrich.lea_io import ensure_stdio_streams
+
+        ensure_stdio_streams()
+        if argv[1:] == ["--smoke-stdio"]:
+            from coreenrich.model_download_worker import protocol_smoke_main
+
+            raise SystemExit(protocol_smoke_main())
         from coreenrich.model_download_worker import main as download_main
 
         raise SystemExit(download_main())

@@ -40,6 +40,13 @@ class ResourceWorkflowError(WorkflowError):
     kind = "resource"
 
 
+class RunActiveError(WorkflowError):
+    """Another process still owns the selected run directory."""
+
+    exit_code = RESOURCE_ERROR_EXIT_CODE
+    kind = "run-active"
+
+
 class ModelSetupError(WorkflowError):
     """The requested model could not be resolved, downloaded, or loaded."""
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gc
+import io
 import os
 import subprocess
 import sys
 import tomllib
+import weakref
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,11 @@ import build_utils  # noqa: E402
 import lea_launcher  # noqa: E402
 import release_integrity  # noqa: E402
 import universal2_wheels  # noqa: E402
+
+DOWNLOAD_WORKER_STDOUT = (
+    '{"event":"smoke","protocol":1,"marker":"DOWNLOAD_WORKER_STDOUT_OK=1"}\n'
+)
+DOWNLOAD_WORKER_STDERR = "DOWNLOAD_WORKER_STDERR_OK=1\n"
 
 
 def test_release_manifest_roundtrip_and_tamper_detection(tmp_path: Path):
@@ -141,6 +149,10 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
                 ),
                 stderr="",
             )
+        if argument == "--lea-smoke-download-worker":
+            return subprocess.CompletedProcess(
+                [], 0, stdout=DOWNLOAD_WORKER_STDOUT, stderr=DOWNLOAD_WORKER_STDERR
+            )
         return subprocess.CompletedProcess(
             [],
             0,
@@ -153,9 +165,96 @@ def test_frozen_smoke_requires_llama_stdout_stderr_and_run_log(monkeypatch):
 
     monkeypatch.setattr(release_integrity, "_run_frozen_smoke", fake_run)
     output = release_integrity.smoke_frozen_worker(Path("CoreEnrich"))
-    assert calls == ["--lea-smoke-llama", "--lea-smoke-io"]
+    assert calls == [
+        "--lea-smoke-llama",
+        "--lea-smoke-io",
+        "--lea-smoke-download-worker",
+    ]
     assert "RUNTIME_IO_RUN_LOG_OK=1" in output
     assert "RUNTIME_MPL_PIL_OK=1" in output
+
+
+def test_download_worker_protocol_smoke_restores_windowed_stdio(monkeypatch):
+    from coreenrich import lea_io, model_download_worker
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    def restore_stdio():
+        sys.stdout = stdout
+        sys.stderr = stderr
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(lea_io, "ensure_stdio_streams", restore_stdio)
+
+    assert model_download_worker.protocol_smoke_main() == 0
+    assert '"event": "smoke"' in stdout.getvalue()
+    assert "DOWNLOAD_WORKER_STDOUT_OK=1" in stdout.getvalue()
+    assert stderr.getvalue() == DOWNLOAD_WORKER_STDERR
+
+
+def test_release_download_smoke_uses_real_worker_branch(monkeypatch):
+    commands: list[list[str]] = []
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(release_integrity.subprocess, "run", fake_run)
+    release_integrity._run_frozen_smoke(
+        Path("CoreEnrich.exe"), "--lea-smoke-download-worker"
+    )
+    assert commands == [
+        ["CoreEnrich.exe", "--lea-download-model", "--smoke-stdio"]
+    ]
+
+
+def test_frozen_download_branch_initializes_stdio_before_worker(monkeypatch):
+    from coreenrich import lea_io, model_download_worker
+
+    events: list[str] = []
+    monkeypatch.setattr(sys, "argv", ["CoreEnrich", "--lea-download-model"])
+    monkeypatch.setattr(
+        lea_io, "ensure_stdio_streams", lambda: events.append("stdio")
+    )
+
+    def worker_main():
+        assert events == ["stdio"]
+        events.append("worker")
+        return 0
+
+    monkeypatch.setattr(model_download_worker, "main", worker_main)
+    with pytest.raises(SystemExit) as exc_info:
+        lea_launcher.main()
+    assert exc_info.value.code == 0
+    assert events == ["stdio", "worker"]
+
+
+def test_dll_directory_handles_are_retained_process_wide(
+    tmp_path, monkeypatch
+):
+    from coreenrich import llama_env
+
+    class Handle:
+        pass
+
+    monkeypatch.setattr(
+        os, "add_dll_directory", lambda _path: Handle(), raising=False
+    )
+
+    launcher_dir = tmp_path / "launcher"
+    runtime_dir = tmp_path / "runtime"
+    launcher_dir.mkdir()
+    runtime_dir.mkdir()
+    lea_launcher._retain_dll_directory(str(launcher_dir))
+    llama_env._retain_windows_dll_directory(str(runtime_dir))
+
+    launcher_ref = weakref.ref(lea_launcher._DLL_DIRECTORY_HANDLES[-1])
+    runtime_ref = weakref.ref(llama_env._DLL_DIRECTORY_HANDLES[-1])
+    gc.collect()
+    assert launcher_ref() is not None
+    assert runtime_ref() is not None
 
 
 def test_frozen_smoke_requires_gpu_backend_not_live_device(monkeypatch):
@@ -382,6 +481,10 @@ def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
                 ),
                 stderr="",
             )
+        if argument == "--lea-smoke-download-worker":
+            return subprocess.CompletedProcess(
+                [], 0, stdout=DOWNLOAD_WORKER_STDOUT, stderr=DOWNLOAD_WORKER_STDERR
+            )
         return subprocess.CompletedProcess(
             [],
             0,
@@ -399,6 +502,7 @@ def test_frozen_smoke_runs_under_requested_architecture(monkeypatch):
     assert calls == [
         ("--lea-smoke-llama", "arm64"),
         ("--lea-smoke-io", "arm64"),
+        ("--lea-smoke-download-worker", "arm64"),
     ]
 
 
@@ -492,11 +596,15 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     publish_workflow = (
         REPOSITORY_ROOT / ".github" / "workflows" / "release-publish.yml"
     ).read_text(encoding="utf-8")
+    assert "workflow_call:" in test_workflow
+    assert "verify-versions" in test_workflow
     assert "runs-on: windows-latest" in build_workflow
     assert "runs-on: macos-15" in build_workflow
     assert "build_release_windows.ps1" in build_workflow
     assert "build_release_macos.sh" in build_workflow
     assert "verify-manifest" in build_workflow
+    assert "verify-archive" in build_workflow
+    assert "CoreEnrich/src/**" in build_workflow
     assert "attest-build-provenance@977bb373" in build_workflow
     assert "github.event.repository.visibility == 'public'" in build_workflow
     assert "github.event.repository.visibility == 'public'" in publish_workflow
@@ -516,15 +624,31 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     assert "smoke-frozen" in (
         BUILD_SCRIPTS / "build_release_macos.sh"
     ).read_text(encoding="utf-8")
+    assert "COREENRICH_REQUIRE_PINNED_VULKAN" in (
+        BUILD_SCRIPTS / "build_release_windows.ps1"
+    ).read_text(encoding="utf-8")
+    assert "write-source-metadata" in (
+        BUILD_SCRIPTS / "build_release_windows.ps1"
+    ).read_text(encoding="utf-8")
+    assert "write-source-metadata" in (
+        BUILD_SCRIPTS / "build_release_macos.sh"
+    ).read_text(encoding="utf-8")
     assert "WINDOWS_CERTIFICATE_PFX_BASE64" in publish_workflow
     assert "APPLE_CERTIFICATE_P12_BASE64" in publish_workflow
-    assert "needs: [windows, macos]" in publish_workflow
-    assert "stage draft release, and publish" in publish_workflow
-    assert "gh release edit" in publish_workflow
-    assert "--draft=false" in publish_workflow
+    assert "needs: [preflight, quality]" in publish_workflow
+    assert "needs: [preflight, windows, macos]" in publish_workflow
+    assert "uses: ./.github/workflows/pytest.yml" in publish_workflow
+    assert "must be annotated" in publish_workflow
+    assert "Refusing mutable branch build" in publish_workflow
+    assert "COREENRICH_REQUIRE_PINNED_VULKAN" in publish_workflow
+    assert "verify-archive" in publish_workflow
+    assert "Stage draft release only" in publish_workflow
+    assert "keep manual publication" in publish_workflow
+    assert "--draft=false" not in publish_workflow
     assert "already public; refusing" in publish_workflow
     assert "Draft release already contains assets" in publish_workflow
     assert "asset set is not exact" in publish_workflow
+    assert "publication must remain manual" in publish_workflow
     assert "persist-credentials: false" in publish_workflow
     assert "smoke-frozen-gui" in publish_workflow
     assert "verify-universal2" in publish_workflow
@@ -535,10 +659,41 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
 
 def test_pyinstaller_spec_builds_a_single_noconsole_gui():
     spec = (BUILD_SCRIPTS / "CoreEnrich.spec").read_text(encoding="utf-8")
-    assert 'name="CoreEnrich"' in spec
+    assert 'name="CoreEnrich"' in spec or '"name": "CoreEnrich"' in spec
     assert "CoreEnrichWorker" not in spec
-    assert "console=False" in spec
-    assert "console=True" not in spec
+    assert "console=False" in spec or '"console": False' in spec
+    assert "console=True" not in spec and '"console": True' not in spec
+    assert 'org.gsea-msigdb.coreenrich' in spec
+    assert "file_version_info.txt" in spec
+    assert "coreenrich.ico" in spec
+    assert "coreenrich.icns" in spec
+    assert "CFBundleShortVersionString" in spec
+    assert "LSMinimumSystemVersion" in spec
+    assert (BUILD_SCRIPTS / "file_version_info.txt").is_file()
+    assert "GSEA-MSigDB" in (BUILD_SCRIPTS / "file_version_info.txt").read_text(
+        encoding="utf-8"
+    )
+    assets = BUILD_SCRIPTS.parent / "assets"
+    assert (assets / "coreenrich.ico").is_file()
+    assert (assets / "coreenrich.icns").is_file()
+
+
+def test_release_builders_ship_third_party_notices_bundle():
+    windows = (BUILD_SCRIPTS / "build_release_windows.ps1").read_text(encoding="utf-8")
+    macos = (BUILD_SCRIPTS / "build_release_macos.sh").read_text(encoding="utf-8")
+    assert "write-notices" in windows
+    assert "write-notices" in macos
+    assert "third_party_notices" in windows
+    assert "third_party_notices" in macos
+    third_party = (BUILD_SCRIPTS.parents[1] / "THIRD-PARTY.md").read_text(
+        encoding="utf-8"
+    )
+    release = (BUILD_SCRIPTS.parents[1] / "RELEASE.md").read_text(encoding="utf-8")
+    assert "inventory.json" in third_party
+    assert "write-notices" in release
+    assert "write_third_party_notices" in (
+        BUILD_SCRIPTS / "release_integrity.py"
+    ).read_text(encoding="utf-8")
 
 
 def test_signing_scripts_fail_closed_and_verify_signatures():
@@ -766,3 +921,152 @@ def test_native_wheels_merge_and_portable_wheels_copy(
     builder._emit_fat_wheels()
     assert merged == [(x86_wheel, arm_wheel)]
     assert (builder.config.w_fat / portable.name).read_bytes() == b"any"
+
+
+def test_release_version_sources_agree_and_match_tag():
+    version = release_integrity.verify_release_versions(REPOSITORY_ROOT)
+    assert version == "0.1"
+    assert release_integrity.tag_for_version(version) == "v0.1"
+    assert (
+        release_integrity.verify_release_versions(
+            REPOSITORY_ROOT, expected_tag="v0.1"
+        )
+        == "0.1"
+    )
+    with pytest.raises(ValueError, match="does not match project version"):
+        release_integrity.verify_release_versions(
+            REPOSITORY_ROOT, expected_tag="v9.9"
+        )
+
+
+def test_committed_vulkan_pin_rejects_mutable_overrides():
+    pinned = release_integrity.pinned_vulkan_windows()
+    url, digest = release_integrity.require_vulkan_download_pin(
+        "", "", committed_only=True
+    )
+    assert url == pinned["url"]
+    assert digest == pinned["sha256"]
+    with pytest.raises(ValueError, match="committed vulkan_windows URL"):
+        release_integrity.require_vulkan_download_pin(
+            "https://example.invalid/vulkan.exe",
+            pinned["sha256"],
+            committed_only=True,
+        )
+    with pytest.raises(ValueError, match="committed vulkan_windows SHA-256"):
+        release_integrity.require_vulkan_download_pin(
+            pinned["url"],
+            "0" * 64,
+            committed_only=True,
+        )
+
+
+def test_release_source_metadata_roundtrip(tmp_path: Path):
+    metadata = release_integrity.write_release_source_metadata(
+        tmp_path / "release-source.json",
+        commit_sha="a" * 40,
+        tag="v0.1",
+        version="0.1",
+    )
+    payload = release_integrity.verify_release_source_metadata(
+        metadata,
+        expected_commit_sha="a" * 40,
+        expected_tag="v0.1",
+        expected_version="0.1",
+    )
+    assert payload["commit_sha"] == "a" * 40
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        release_integrity.verify_release_source_metadata(
+            metadata, expected_commit_sha="b" * 40
+        )
+
+
+def _populate_minimal_release_tree(root: Path, *, platform_name: str) -> None:
+    (root / "RELEASE.md").write_text("release notes\n", encoding="utf-8")
+    (root / "THIRD-PARTY.md").write_text("notices\n", encoding="utf-8")
+    (root / "sbom.cdx.json").write_text("{}\n", encoding="utf-8")
+    notices = root / "third_party_notices"
+    notices.mkdir(parents=True)
+    (notices / "NOTICES.txt").write_text("notices\n", encoding="utf-8")
+    (notices / "inventory.json").write_text("{}\n", encoding="utf-8")
+    release_integrity.write_release_source_metadata(
+        root / "release-source.json",
+        commit_sha="c" * 40,
+        tag="v0.1",
+        version="0.1",
+    )
+    if platform_name == "windows":
+        exe_dir = root / "CoreEnrich"
+        exe_dir.mkdir(parents=True)
+        (exe_dir / "CoreEnrich.exe").write_bytes(b"MZ-windows")
+    else:
+        mac_bin = root / "CoreEnrich.app" / "Contents" / "MacOS"
+        mac_bin.mkdir(parents=True)
+        (mac_bin / "CoreEnrich").write_bytes(b"mach-o")
+        info = root / "CoreEnrich.app" / "Contents" / "Info.plist"
+        import plistlib
+
+        with info.open("wb") as handle:
+            plistlib.dump(
+                {
+                    "CFBundleShortVersionString": "0.1",
+                    "CFBundleVersion": "0.1",
+                    "CFBundleIdentifier": "org.gsea-msigdb.coreenrich",
+                },
+                handle,
+            )
+    release_integrity.write_release_manifest(root)
+
+
+def test_verify_windows_release_archive_checks_contents_and_digest(tmp_path: Path):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    _populate_minimal_release_tree(stage, platform_name="windows")
+    archive = tmp_path / "CoreEnrich-windows-signed.zip"
+    import zipfile
+
+    with zipfile.ZipFile(archive, "w") as handle:
+        for path in stage.rglob("*"):
+            if path.is_file():
+                handle.write(path, path.relative_to(stage).as_posix())
+    digest = release_integrity.sha256_file(archive)
+    (tmp_path / "CoreEnrich-windows-signed.zip.sha256").write_text(
+        f"{digest}  CoreEnrich-windows-signed.zip\n", encoding="utf-8"
+    )
+    extracted = release_integrity.verify_release_archive(
+        archive,
+        platform_name="windows",
+        destination=tmp_path / "extracted",
+        expected_commit_sha="c" * 40,
+        expected_tag="v0.1",
+        expected_version="0.1",
+    )
+    assert (extracted / "CoreEnrich" / "CoreEnrich.exe").is_file()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        release_integrity.verify_release_archive(
+            archive,
+            platform_name="windows",
+            destination=tmp_path / "bad-digest",
+            expected_digest="0" * 64,
+        )
+
+
+def test_verify_macos_release_archive_checks_bundle_metadata(tmp_path: Path):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    _populate_minimal_release_tree(stage, platform_name="macos")
+    archive = tmp_path / "CoreEnrich-macos-signed.tar.gz"
+    import tarfile
+
+    with tarfile.open(archive, "w:gz") as handle:
+        for path in stage.rglob("*"):
+            handle.add(path, arcname=path.relative_to(stage).as_posix())
+    extracted = release_integrity.verify_release_archive(
+        archive,
+        platform_name="macos",
+        destination=tmp_path / "extracted",
+        expected_commit_sha="c" * 40,
+        expected_tag="v0.1",
+        expected_version="0.1",
+    )
+    assert (extracted / "CoreEnrich.app" / "Contents" / "MacOS" / "CoreEnrich").is_file()
+    assert (extracted / "third_party_notices" / "inventory.json").is_file()

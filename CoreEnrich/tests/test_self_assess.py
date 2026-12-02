@@ -138,6 +138,10 @@ def test_apply_self_assessments_does_not_mutate_source(tmp_path: Path):
     source = tmp_path / "LEA_Cluster_Analysis.json"
     payload = {
         "themes": "t",
+        "provenance": {
+            "method": "lea",
+            "model_identity": {"exact_model": "source-model"},
+        },
         "analysis": {
             "0": {"response": "analysis"},
             "1": {"response": "other", "self_assessment": {"response": "prior"}},
@@ -150,12 +154,26 @@ def test_apply_self_assessments_does_not_mutate_source(tmp_path: Path):
         {"0": {"prompt": "p", "response": "assessed"}},
         source_report=source,
         source_method="lea",
+        assessment_provenance={
+            "method": "self_assess",
+            "model_identity": {"exact_model": "assessment-model"},
+        },
     )
     assert payload == original
     assert updated["analysis"]["0"]["self_assessment"]["response"] == "assessed"
     assert updated["analysis"]["1"]["self_assessment"]["response"] == "prior"
     assert updated["provenance"]["self_assess_source"]["method"] == "lea"
     assert updated["provenance"]["self_assess_source"]["tool"] == "self_assess"
+    assert updated["provenance"]["method"] == "self_assess"
+    assert (
+        updated["provenance"]["model_identity"]["exact_model"]
+        == "assessment-model"
+    )
+    assert updated["source_provenance"]["method"] == "lea"
+    assert (
+        updated["source_provenance"]["model_identity"]["exact_model"]
+        == "source-model"
+    )
     reloaded = json.loads(source.read_text(encoding="utf-8"))
     assert "self_assessment" not in reloaded["analysis"]["0"]
 
@@ -174,4 +192,5 @@ def test_rebuilt_gmt_context_marks_missing_descriptions(tmp_path: Path):
         json.dumps({"zip": str(gmt)}), encoding="utf-8"
     )
     rebuilt = rebuild_annotate_cluster_data_from_gmt(source)
+    assert rebuilt["SET"]["description"] == "na"
     assert rebuilt["SET"]["core_genes"]["TP53"] == ANNOTATION_UNAVAILABLE

@@ -11,7 +11,7 @@ import pytest
 
 from coreenrich import lea_paths, model_catalog
 from coreenrich.gguf_utils import model_has_cache_artifacts, remove_cached_model_artifacts
-from coreenrich.llama_fit import set_cached_fit_for_model
+from coreenrich.llama_fit import fit_cache_key_for_artifact, set_cached_fit_for_model
 
 
 @pytest.fixture()
@@ -38,8 +38,24 @@ def test_remove_cached_model_clears_gguf_hf_dir_and_metadata(
     (repo_cache / "refs").mkdir(parents=True)
     (repo_cache / "refs" / "main").write_text("abc123", encoding="utf-8")
 
-    model_catalog.save_downloaded_model_path(repo_id, str(snapshot))
-    set_cached_fit_for_model(repo_id, {"n_ctx": 4096})
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    stat_result = snapshot.stat()
+    monkeypatch.setattr(
+        model_catalog,
+        "expected_sha256_for_repo",
+        lambda _repo, _filename=None: digest,
+    )
+    model_catalog.save_downloaded_model_path(
+        repo_id,
+        str(snapshot),
+        filename=filename,
+        revision=pin,
+        sha256=digest,
+        size=stat_result.st_size,
+        mtime_ns=stat_result.st_mtime_ns,
+    )
+    fit_key = fit_cache_key_for_artifact(repo_id, filename, pin, digest)
+    set_cached_fit_for_model(fit_key, {"n_ctx": 4096})
 
     assert model_has_cache_artifacts("gemma4-e2b")
     removed, errors = remove_cached_model_artifacts("gemma4-e2b")
@@ -51,7 +67,7 @@ def test_remove_cached_model_clears_gguf_hf_dir_and_metadata(
 
     fit_path = lea_paths.get_model_fit_cache_path()
     payload = json.loads(fit_path.read_text(encoding="utf-8"))
-    assert repo_id not in payload
+    assert fit_key not in payload
 
 
 def test_remove_one_quant_leaves_another_file_in_the_same_repo(
@@ -148,10 +164,21 @@ def test_find_cached_gguf_is_repo_scoped(writable_root: Path) -> None:
     from coreenrich.gguf_utils import find_cached_gguf_for_repo
 
     cache_root = lea_paths.get_model_cache_dir()
-    owner_a = cache_root / "models--owner--A" / "snapshots" / "rev"
+    revision = "a" * 40
+    owner_a = cache_root / "models--owner--A" / "snapshots" / revision
     owner_a.mkdir(parents=True)
     shared = owner_a / "shared.gguf"
     shared.write_bytes(b"aaa")
+    stat_result = shared.stat()
+    model_catalog.save_downloaded_model_path(
+        "owner/A",
+        str(shared),
+        filename="shared.gguf",
+        revision=revision,
+        sha256=hashlib.sha256(b"aaa").hexdigest(),
+        size=stat_result.st_size,
+        mtime_ns=stat_result.st_mtime_ns,
+    )
 
     found = find_cached_gguf_for_repo(
         "owner/A", "shared.gguf", cache_dir=str(cache_root)
@@ -248,6 +275,11 @@ def test_new_download_clears_leftover_hub_dir_before_retry(
     monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
     monkeypatch.setattr("huggingface_hub.get_hf_file_metadata", fake_metadata)
     monkeypatch.setattr(
+        model_catalog,
+        "expected_sha256_for_repo",
+        lambda _repo, _filename=None: hashlib.sha256(payload).hexdigest(),
+    )
+    monkeypatch.setattr(
         "huggingface_hub.utils.disable_progress_bars", lambda: None
     )
 
@@ -302,7 +334,7 @@ def test_failed_download_discards_incomplete_hub_cache(
     assert model_catalog.get_downloaded_model_path(repo_id) is None
 
 
-def test_failed_download_keeps_a_complete_cached_gguf(
+def test_authoritative_metadata_adopts_a_complete_cached_gguf(
     writable_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from coreenrich.gguf_utils import ensure_model_available, find_cached_gguf_for_repo
@@ -321,7 +353,22 @@ def test_failed_download_keeps_a_complete_cached_gguf(
     def fail_if_called(**kwargs):
         raise AssertionError("complete cache should not re-download")
 
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+
+    def fake_metadata(*_args, **_kwargs):
+        return type(
+            "Meta",
+            (),
+            {"size": snapshot.stat().st_size, "etag": digest, "commit_hash": pin},
+        )()
+
     monkeypatch.setattr("huggingface_hub.hf_hub_download", fail_if_called)
+    monkeypatch.setattr("huggingface_hub.get_hf_file_metadata", fake_metadata)
+    monkeypatch.setattr(
+        model_catalog,
+        "expected_sha256_for_repo",
+        lambda _repo, _filename=None: digest,
+    )
 
     found = ensure_model_available(repo_id, filename, cache_dir=str(cache_root))
     assert Path(found).resolve() == snapshot.resolve()

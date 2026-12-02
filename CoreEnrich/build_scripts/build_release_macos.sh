@@ -210,6 +210,20 @@ cp "${RUNTIME_REQUIREMENTS}" "${DIST}/runtime-requirements.lock"
   --requirements "${RUNTIME_REQUIREMENTS}" \
   --architecture arm64 \
   --architecture x86_64
+NOTICES_DIR="${DIST}/third_party_notices"
+"${PY}" "${INTEGRITY}" write-notices \
+  --out "${NOTICES_DIR}" \
+  --requirements "${RUNTIME_REQUIREMENTS}"
+if [[ -n "${COREENRICH_RELEASE_SHA:-}" ]]; then
+  [[ -n "${COREENRICH_RELEASE_TAG:-}" ]] || {
+    echo "ERROR: COREENRICH_RELEASE_TAG is required when COREENRICH_RELEASE_SHA is set." >&2
+    exit 1
+  }
+  "${PY}" "${INTEGRITY}" write-source-metadata \
+    --out "${DIST}/release-source.json" \
+    --commit-sha "${COREENRICH_RELEASE_SHA}" \
+    --tag "${COREENRICH_RELEASE_TAG}"
+fi
 "${PY}" "${INTEGRITY}" write-manifest --root "${DIST}" --out "${DIST}/release-manifest.json"
 "${PY}" "${INTEGRITY}" verify-manifest --root "${DIST}" --manifest "${DIST}/release-manifest.json"
 echo "  Output: ${DIST}"

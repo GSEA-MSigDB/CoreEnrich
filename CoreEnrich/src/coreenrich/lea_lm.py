@@ -22,6 +22,7 @@ from coreenrich.lea_io import diag
 from coreenrich.run_progress import open_phase, progress_tick
 from coreenrich.lea_paths import get_output_dir
 from coreenrich.option_specs import ensure_organism, geneinfo_fetches_annotations
+from coreenrich.resource_limits import checked_product
 from coreenrich.workflow import WorkflowError
 from coreenrich.utils import (
     ANNOTATION_UNAVAILABLE,
@@ -229,6 +230,11 @@ def main(params):
                 [int(i) for i in raw_hits if i], rnk_length, str(geneset)
             )
 
+        checked_product(
+            len(data_rnk),
+            len(passing_sets),
+            label="LEA rank-by-set matrix",
+        )
         leading_edge_df = pd.DataFrame(
             np.full((len(data_rnk), len(passing_sets)), np.nan),
             index=data_rnk["Gene"],

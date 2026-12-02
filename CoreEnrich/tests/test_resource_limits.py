@@ -14,7 +14,9 @@ from coreenrich.option_specs import CLUSTER_MAX_SPEC
 from coreenrich.resource_limits import (
     CLUSTER_MAX_HARD,
     ResourceLimitError,
+    RunBudget,
     attach_run_budget,
+    checked_product,
     clamp_cluster_max,
     clear_run_budget,
     consume_llm_call,
@@ -26,6 +28,15 @@ from coreenrich.resource_limits import (
 )
 from coreenrich.run_provenance import build_run_provenance
 from coreenrich.utils import _is_unsafe_zip_member, safe_extract_zip
+
+
+def test_checked_product_reports_shape_and_actionable_limit():
+    assert checked_product(2, 5, limit=10, label="Test matrix") == 10
+    with pytest.raises(
+        ResourceLimitError,
+        match=r"Test matrix would materialize 12 cells \(3 x 4\); maximum is 10",
+    ):
+        checked_product(3, 4, limit=10, label="Test matrix")
 
 
 def test_cluster_max_hard_cap_is_enforced():
@@ -132,7 +143,13 @@ def test_bounded_download_removes_partial_file(
         def read(self, _size):
             return self.chunks.pop(0)
 
-    monkeypatch.setattr(utils.urllib.request, "urlopen", lambda *_a, **_k: Response())
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(
+        utils.urllib.request, "build_opener", lambda *_args, **_kwargs: Opener()
+    )
     destination = tmp_path / "download.gz"
     with pytest.raises(ResourceLimitError, match="Download exceeds"):
         utils._download_file_with_ssl_fallback(
@@ -165,6 +182,22 @@ def test_gct_rejects_oversize_dimensions(tmp_path: Path, monkeypatch: pytest.Mon
         parse_gct(str(gct))
 
 
+def test_gct_rejects_oversize_product_before_table_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gct = tmp_path / "wide.gct"
+    gct.write_text(
+        "#1.2\n50000\t1000\nName\tDescription\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "coreenrich.lera_lm.pd.read_csv",
+        lambda *_args, **_kwargs: pytest.fail("pandas must not materialize the table"),
+    )
+    with pytest.raises(ResourceLimitError, match="GCT expression matrix"):
+        parse_gct(str(gct))
+
+
 def test_run_budget_caps_calls():
     attach_run_budget(max_calls=1, max_runtime_sec=60)
     try:
@@ -173,6 +206,20 @@ def test_run_budget_caps_calls():
             consume_llm_call()
     finally:
         clear_run_budget()
+
+
+def test_run_budget_checks_only_materialized_stage_without_reserving_calls():
+    budget = RunBudget(max_calls=5, max_runtime_sec=60, calls=3)
+    budget.check_stage_capacity("summary", 2)
+    assert budget.calls == 3
+    assert budget.remaining_calls == 2
+
+    with pytest.raises(
+        ResourceLimitError,
+        match=r"Stage 'themes' requires 3 model calls, but only 2 calls remain",
+    ):
+        budget.check_stage_capacity("themes", 3)
+    assert budget.calls == 3
 
 
 def test_run_budget_caps_cumulative_tokens_and_honors_cancellation(tmp_path: Path):
