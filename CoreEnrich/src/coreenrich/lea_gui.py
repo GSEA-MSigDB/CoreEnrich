@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import coreenrich.lea_paths as lea_paths
@@ -79,6 +80,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFont,
     QFontMetrics,
+    QIcon,
     QPainter,
     QPalette,
     QTextCursor,
@@ -129,6 +131,53 @@ from coreenrich.gui_style import (
 from coreenrich.version import __version__ as COREENRICH_VERSION
 
 _WORKER_START_TIMEOUT_MS = 5000
+
+_ICON_SEARCH_LIMIT = 7
+
+
+def _preferred_icon_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("coreenrich.ico", "coreenrich.png", "coreenrich.icns")
+    if sys.platform == "darwin":
+        return ("coreenrich.icns", "coreenrich.png", "coreenrich.ico")
+    return ("coreenrich.png", "coreenrich.ico", "coreenrich.icns")
+
+
+def _icon_roots() -> list[Path]:
+    roots: list[Path] = []
+    if lea_paths.is_pyinstaller_bundle():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            roots.append(Path(meipass).resolve())
+        exe_parent = Path(sys.executable).resolve().parent
+        roots.append(exe_parent)
+        roots.append(exe_parent / "_internal")
+    else:
+        start = Path(__file__).resolve().parent
+        roots.extend((start, *list(start.parents)[:_ICON_SEARCH_LIMIT]))
+        roots.append(Path.cwd().resolve())
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(root)
+    return unique
+
+
+@lru_cache(maxsize=1)
+def _load_app_icon() -> QIcon:
+    for root in _icon_roots():
+        for name in _preferred_icon_names():
+            for candidate in (root / "assets" / name, root / name):
+                if not candidate.is_file():
+                    continue
+                icon = QIcon(str(candidate))
+                if not icon.isNull():
+                    return icon
+    return QIcon()
 
 
 def maybe_reexec_under_project_venv():
@@ -2430,6 +2479,9 @@ class MainWindow(ModelManagerMixin, QMainWindow):
 
     def _init_window_shell(self) -> None:
         self.setWindowTitle(f"MSigDB CoreEnrich v{COREENRICH_VERSION}")
+        self._app_icon = _load_app_icon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
         self.central = QWidget(self)
         self.setCentralWidget(self.central)
         self.setDockNestingEnabled(True)
@@ -2510,9 +2562,12 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         self._tray_icon = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray_icon = QSystemTrayIcon(self)
-            self._tray_icon.setIcon(
-                self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
-            )
+            if not self._app_icon.isNull():
+                self._tray_icon.setIcon(self._app_icon)
+            else:
+                self._tray_icon.setIcon(
+                    self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+                )
             self._tray_icon.setToolTip("MSigDB CoreEnrich")
             self._tray_icon.show()
 
@@ -4681,6 +4736,9 @@ def main():
     except Exception:
         pass
     app = QApplication(sys.argv)
+    app_icon = _load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     install_app_theme(app)
     win = MainWindow()
     win.show()

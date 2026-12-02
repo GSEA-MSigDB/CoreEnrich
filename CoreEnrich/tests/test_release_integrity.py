@@ -674,6 +674,7 @@ def test_pyinstaller_spec_builds_a_single_noconsole_gui():
         encoding="utf-8"
     )
     assets = BUILD_SCRIPTS.parent / "assets"
+    assert (assets / "coreenrich.png").is_file()
     assert (assets / "coreenrich.ico").is_file()
     assert (assets / "coreenrich.icns").is_file()
 

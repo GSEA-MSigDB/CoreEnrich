@@ -502,6 +502,11 @@ def _bundle_tokenizer_vocab(project_root: Path) -> List[Tuple[str, str]]:
 
 def get_pyinstaller_assets(spec_dir: Path, project_root: Path, internals_dir: Path) -> Tuple[List, List, List]:
     datas: List = _bundle_tokenizer_vocab(project_root)
+    assets_dir = project_root / "assets"
+    for icon_name in ("coreenrich.png", "coreenrich.ico", "coreenrich.icns"):
+        icon_path = assets_dir / icon_name
+        if icon_path.is_file():
+            datas.append((str(icon_path), "assets"))
     binaries: List = []
 
     _vulkan_rt = _bundle_vulkan_loader_and_runtime()
