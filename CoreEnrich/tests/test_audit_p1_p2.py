@@ -78,7 +78,7 @@ def test_pinned_python_assets_have_sha256():
     assert x86["filename"].endswith("x86_64-apple-darwin-install_only.tar.gz")
     assert arm["filename"].endswith("aarch64-apple-darwin-install_only.tar.gz")
     llama = release_integrity.pinned_llama_sdist()
-    assert llama["version"] == "0.3.34"
+    assert llama["version"] == "0.3.38"
     assert len(llama["sha256"]) == 64
     assert llama["url"].endswith(llama["filename"])
 

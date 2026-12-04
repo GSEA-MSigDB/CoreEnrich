@@ -292,8 +292,8 @@ leidenalg==0.12.0 \
     --hash=sha256:f5d9529b44d5f6add0847d68fa6ced99f581357f6ca02b54c049eb3a2f45ff04 \
     --hash=sha256:fcbd89655243cc739d28ba23fe894587d8d7235124a9248ba375819585e70090
     # via coreenrich
-llama-cpp-python==0.3.34 \
-    --hash=sha256:d849d286d808284f1d3ec1bd6875572430d29d1f9574a010232caa4e9cef0e35
+llama-cpp-python==0.3.38 \
+    --hash=sha256:0570c9736b5e2a239b651da18687238eeba7fc2369dcdfd8cbb009dc1321e23f
     # via coreenrich
 macholib==1.16.4 ; sys_platform == 'darwin' \
     --hash=sha256:da1a3fa8266e30f0ce7e97c6a54eefaae8edd1e5f86f3eb8b95457cae90265ea \

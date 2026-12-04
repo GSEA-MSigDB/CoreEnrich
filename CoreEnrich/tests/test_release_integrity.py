@@ -82,8 +82,8 @@ def test_cyclonedx_sbom_is_bound_to_runtime_lock(tmp_path: Path, monkeypatch):
         release_integrity.importlib.metadata,
         "distributions",
         lambda: [
-            FakeDist("CoreEnrich", "0.1"),
-            FakeDist("llama-cpp-python", "0.3.34"),
+            FakeDist("CoreEnrich", "0.9"),
+            FakeDist("llama-cpp-python", "0.3.38"),
             FakeDist("PySide6", "6.11.1"),
         ],
     )
@@ -807,7 +807,7 @@ def _universal2_builder(tmp_path: Path) -> universal2_wheels.Universal2WheelBuil
         x86_python=tmp_path / "x86-python",
         downloads=tmp_path / "downloads",
         requirements_lock=tmp_path / "runtime.lock",
-        llama_version="0.3.34",
+        llama_version="0.3.38",
         llama_filename="llama.tar.gz",
         llama_url="https://example.invalid/llama.tar.gz",
         llama_sha256="a" * 64,
@@ -836,7 +836,7 @@ def test_universal2_llama_builds_use_architecture_native_pythons(
         dest.mkdir(parents=True, exist_ok=True)
         arch = "arm64" if python == config.arm_python else "x86_64"
         (
-            dest / f"llama_cpp_python-0.3.34-py3-none-macosx_13_0_{arch}.whl"
+            dest / f"llama_cpp_python-0.3.38-py3-none-macosx_13_0_{arch}.whl"
         ).write_bytes(b"whl")
 
     monkeypatch.setattr(universal2_wheels, "run_pip", fake_run_pip)
@@ -862,11 +862,11 @@ def test_find_wheel_matches_pip_platform_filenames(tmp_path: Path):
     builder = _universal2_builder(tmp_path)
     arm_wheel = (
         builder.config.w_arm
-        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_arm64.whl"
+        / "llama_cpp_python-0.3.38-py3-none-macosx_13_0_arm64.whl"
     )
     x86_wheel = (
         builder.config.w_x86
-        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_x86_64.whl"
+        / "llama_cpp_python-0.3.38-py3-none-macosx_13_0_x86_64.whl"
     )
     arm_wheel.parent.mkdir(parents=True)
     x86_wheel.parent.mkdir(parents=True)
@@ -879,13 +879,13 @@ def test_find_wheel_matches_pip_platform_filenames(tmp_path: Path):
 
     assert (
         universal2_wheels.find_wheel(
-            builder.config.w_arm, "llama-cpp-python", "0.3.34"
+            builder.config.w_arm, "llama-cpp-python", "0.3.38"
         )
         == arm_wheel
     )
     assert (
         universal2_wheels.find_wheel(
-            builder.config.w_x86, "llama-cpp-python", "0.3.34"
+            builder.config.w_x86, "llama-cpp-python", "0.3.38"
         )
         == x86_wheel
     )
@@ -903,11 +903,11 @@ def test_native_wheels_merge_and_portable_wheels_copy(
         directory.mkdir(parents=True)
     arm_wheel = (
         builder.config.w_arm
-        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_arm64.whl"
+        / "llama_cpp_python-0.3.38-py3-none-macosx_13_0_arm64.whl"
     )
     x86_wheel = (
         builder.config.w_x86
-        / "llama_cpp_python-0.3.34-py3-none-macosx_13_0_x86_64.whl"
+        / "llama_cpp_python-0.3.38-py3-none-macosx_13_0_x86_64.whl"
     )
     portable = builder.config.w_arm / "requests-2.34.2-py3-none-any.whl"
     arm_wheel.write_bytes(b"arm")
@@ -926,13 +926,13 @@ def test_native_wheels_merge_and_portable_wheels_copy(
 
 def test_release_version_sources_agree_and_match_tag():
     version = release_integrity.verify_release_versions(REPOSITORY_ROOT)
-    assert version == "0.1"
-    assert release_integrity.tag_for_version(version) == "v0.1"
+    assert version == "0.9"
+    assert release_integrity.tag_for_version(version) == "v0.9"
     assert (
         release_integrity.verify_release_versions(
-            REPOSITORY_ROOT, expected_tag="v0.1"
+            REPOSITORY_ROOT, expected_tag="v0.9"
         )
-        == "0.1"
+        == "0.9"
     )
     with pytest.raises(ValueError, match="does not match project version"):
         release_integrity.verify_release_versions(
@@ -965,14 +965,14 @@ def test_release_source_metadata_roundtrip(tmp_path: Path):
     metadata = release_integrity.write_release_source_metadata(
         tmp_path / "release-source.json",
         commit_sha="a" * 40,
-        tag="v0.1",
-        version="0.1",
+        tag="v0.9",
+        version="0.9",
     )
     payload = release_integrity.verify_release_source_metadata(
         metadata,
         expected_commit_sha="a" * 40,
-        expected_tag="v0.1",
-        expected_version="0.1",
+        expected_tag="v0.9",
+        expected_version="0.9",
     )
     assert payload["commit_sha"] == "a" * 40
     with pytest.raises(ValueError, match="SHA mismatch"):
@@ -992,8 +992,8 @@ def _populate_minimal_release_tree(root: Path, *, platform_name: str) -> None:
     release_integrity.write_release_source_metadata(
         root / "release-source.json",
         commit_sha="c" * 40,
-        tag="v0.1",
-        version="0.1",
+        tag="v0.9",
+        version="0.9",
     )
     if platform_name == "windows":
         exe_dir = root / "CoreEnrich"
@@ -1009,8 +1009,8 @@ def _populate_minimal_release_tree(root: Path, *, platform_name: str) -> None:
         with info.open("wb") as handle:
             plistlib.dump(
                 {
-                    "CFBundleShortVersionString": "0.1",
-                    "CFBundleVersion": "0.1",
+                    "CFBundleShortVersionString": "0.9",
+                    "CFBundleVersion": "0.9",
                     "CFBundleIdentifier": "org.gsea-msigdb.coreenrich",
                 },
                 handle,
@@ -1038,8 +1038,8 @@ def test_verify_windows_release_archive_checks_contents_and_digest(tmp_path: Pat
         platform_name="windows",
         destination=tmp_path / "extracted",
         expected_commit_sha="c" * 40,
-        expected_tag="v0.1",
-        expected_version="0.1",
+        expected_tag="v0.9",
+        expected_version="0.9",
     )
     assert (extracted / "CoreEnrich" / "CoreEnrich.exe").is_file()
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
@@ -1066,8 +1066,8 @@ def test_verify_macos_release_archive_checks_bundle_metadata(tmp_path: Path):
         platform_name="macos",
         destination=tmp_path / "extracted",
         expected_commit_sha="c" * 40,
-        expected_tag="v0.1",
-        expected_version="0.1",
+        expected_tag="v0.9",
+        expected_version="0.9",
     )
     assert (extracted / "CoreEnrich.app" / "Contents" / "MacOS" / "CoreEnrich").is_file()
     assert (extracted / "third_party_notices" / "inventory.json").is_file()

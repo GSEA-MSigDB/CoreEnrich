@@ -24,7 +24,7 @@ def test_project_metadata_is_institutional():
     with (PKG / "pyproject.toml").open("rb") as handle:
         project = tomllib.load(handle)["project"]
     assert project["name"] == "coreenrich"
-    assert project["version"] == "0.1"
+    assert project["version"] == "0.9"
     assert project["requires-python"] == ">=3.11,<3.12"
     assert "CoreEnrich Project" not in project["description"]
     assert any(author.get("name") == "GSEA-MSigDB" for author in project["authors"])
