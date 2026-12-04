@@ -5,12 +5,12 @@ license: LICENSE
 compatibility: First prepare installs hash-locked scientific packages into ~/.coreenrich/skill-venv when Python 3.11 or 3.12 can reach PyPI. The full CoreEnrich package requires CPython 3.11 only; this skill bootstrap allows 3.12. The Claude API container has no network and cannot install packages; there the run uses preinstalled pandas, numpy, and scikit-learn, with gene symbols only.
 metadata:
   author: Sanford Burnham Prebys Medical Discovery Institute
-  version: "0.1"
+  version: "0.9"
 ---
 
 # CoreEnrich
 
-CoreEnrich 0.1 is the GSEA-MSigDB skill/release line. The prepare command parses, filters, clusters, looks up gene descriptions, and writes one task at a time. Claude writes the interpretation for that task. Submit stores the answer and publishes the next task. Summaries and the final themes exist only after the earlier answers are submitted. Pass `--session` so each prepare/submit loop owns one working directory; do not point concurrent prepares at the same session path.
+CoreEnrich 0.9 is the GSEA-MSigDB skill/release line. The prepare command parses, filters, clusters, looks up gene descriptions, and writes one task at a time. Claude writes the interpretation for that task. Submit stores the answer and publishes the next task. Summaries and the final themes exist only after the earlier answers are submitted. Pass `--session` so each prepare/submit loop owns one working directory; do not point concurrent prepares at the same session path.
 
 Run `scripts/coreenrich_skill.py` from this skill directory. Claude Code sets `CLAUDE_SKILL_DIR` to that directory for a project, personal, or plugin install.
 

@@ -98,7 +98,7 @@ _ICO = _ASSETS_DIR / "coreenrich.ico"
 _ICNS = _ASSETS_DIR / "coreenrich.icns"
 _VERSION_INFO = _SPEC_DIR / "file_version_info.txt"
 _BUNDLE_ID = "org.gsea-msigdb.coreenrich"
-_APP_VERSION = "0.1"
+_APP_VERSION = "0.9"
 if not _DARWIN and not _ICO.is_file():
     raise RuntimeError(f"Missing Windows icon asset: {_ICO}")
 if _DARWIN and not _ICNS.is_file():

@@ -20,12 +20,12 @@ VSVersionInfo(
           [
             StringStruct("CompanyName", "GSEA-MSigDB"),
             StringStruct("FileDescription", "CoreEnrich"),
-            StringStruct("FileVersion", "0.1.0.0"),
+            StringStruct("FileVersion", "0.9.0.0"),
             StringStruct("InternalName", "CoreEnrich"),
             StringStruct("LegalCopyright", "Copyright (c) 2026 Sanford Burnham Prebys / GSEA-MSigDB"),
             StringStruct("OriginalFilename", "CoreEnrich.exe"),
             StringStruct("ProductName", "CoreEnrich"),
-            StringStruct("ProductVersion", "0.1.0.0"),
+            StringStruct("ProductVersion", "0.9.0.0"),
           ],
         )
       ]

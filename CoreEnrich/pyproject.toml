@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coreenrich"
-version = "0.1"
+version = "0.9"
 description = "GSEA-MSigDB CoreEnrich: LLM-assisted interpretation of GSEA leading-edge gene sets"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = {file = "LICENSE"}
