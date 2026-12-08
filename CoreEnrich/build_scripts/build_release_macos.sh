@@ -30,6 +30,13 @@ UV_LOCK="${ROOT}/uv.lock"
 REPOSITORY_ROOT="$(dirname "${ROOT}")"
 PY_X86="${DOWNLOADS}/py_x86/python/bin/python3"
 PY_ARM="${DOWNLOADS}/py_arm/python/bin/python3"
+PACKAGE_DIST="${COREENRICH_PACKAGE_DIST:-0}"
+PRUNE_DIST_AFTER_PACKAGING="${COREENRICH_PRUNE_DIST_AFTER_PACKAGING:-0}"
+
+if [[ "${PRUNE_DIST_AFTER_PACKAGING}" == "1" && "${PACKAGE_DIST}" != "1" ]]; then
+  echo "ERROR: COREENRICH_PRUNE_DIST_AFTER_PACKAGING=1 requires COREENRICH_PACKAGE_DIST=1." >&2
+  exit 1
+fi
 
 cleanup_build_artifacts() {
   echo "Cleaning build artifacts..."
@@ -164,6 +171,7 @@ export SDKROOT="$(xcrun --show-sdk-path)"
 "${PY}" -m pip check
 
 DIST="${ROOT}/dist"
+META_DIR="${DIST}/release_meta"
 WORK="${ROOT}/build"
 rm -rf "${DIST}"
 
@@ -198,24 +206,25 @@ for doc in LICENSE readme.md INSTALL.md PRIVACY.md RELEASE.md THIRD-PARTY.md; do
   }
   cp "${REPOSITORY_ROOT}/${doc}" "${DIST}/${doc}"
 done
+mkdir -p "${META_DIR}"
 cp "${INTEGRITY}" "${DIST}/verify_release.py"
-cp "${PINS}" "${DIST}/release_pins.json"
-cp "${UV_LOCK}" "${DIST}/uv.lock"
-cp "${RUNTIME_REQUIREMENTS}" "${DIST}/runtime-requirements.lock"
-"${PY}" "${INTEGRITY}" write-freeze --python "${PY}" --out "${DIST}/pip-freeze.txt"
+cp "${PINS}" "${META_DIR}/release_pins.json"
+cp "${UV_LOCK}" "${META_DIR}/uv.lock"
+cp "${RUNTIME_REQUIREMENTS}" "${META_DIR}/runtime-requirements.lock"
+"${PY}" "${INTEGRITY}" write-freeze --python "${PY}" --out "${META_DIR}/pip-freeze.txt"
 "${PY}" "${INTEGRITY}" write-sbom \
-  --out "${DIST}/sbom.cdx.json" \
+  --out "${META_DIR}/sbom.cdx.json" \
   --requirements "${RUNTIME_REQUIREMENTS}" \
   --lock "${UV_LOCK}" \
   --architecture arm64 \
   --architecture x86_64
 "${PY}" "${INTEGRITY}" verify-sbom \
-  --sbom "${DIST}/sbom.cdx.json" \
+  --sbom "${META_DIR}/sbom.cdx.json" \
   --lock "${UV_LOCK}" \
   --requirements "${RUNTIME_REQUIREMENTS}" \
   --architecture arm64 \
   --architecture x86_64
-NOTICES_DIR="${DIST}/third_party_notices"
+NOTICES_DIR="${META_DIR}/third_party_notices"
 "${PY}" "${INTEGRITY}" write-notices \
   --out "${NOTICES_DIR}" \
   --requirements "${RUNTIME_REQUIREMENTS}"
@@ -225,10 +234,25 @@ if [[ -n "${COREENRICH_RELEASE_SHA:-}" ]]; then
     exit 1
   }
   "${PY}" "${INTEGRITY}" write-source-metadata \
-    --out "${DIST}/release-source.json" \
+    --out "${META_DIR}/release-source.json" \
     --commit-sha "${COREENRICH_RELEASE_SHA}" \
     --tag "${COREENRICH_RELEASE_TAG}"
 fi
-"${PY}" "${INTEGRITY}" write-manifest --root "${DIST}" --out "${DIST}/release-manifest.json"
-"${PY}" "${INTEGRITY}" verify-manifest --root "${DIST}" --manifest "${DIST}/release-manifest.json"
+"${PY}" "${INTEGRITY}" write-manifest --root "${DIST}" --out "${META_DIR}/release-manifest.json"
+"${PY}" "${INTEGRITY}" verify-manifest --root "${DIST}" --manifest "${META_DIR}/release-manifest.json"
+
+if [[ "${PACKAGE_DIST}" == "1" ]]; then
+  ARTIFACTS_DIR="${ROOT}/artifacts"
+  mkdir -p "${ARTIFACTS_DIR}"
+  ARCHIVE="${ARTIFACTS_DIR}/CoreEnrich-macos-unsigned.tar.gz"
+  rm -f "${ARCHIVE}" "${ARCHIVE}.sha256"
+  tar -C "${DIST}" -czf "${ARCHIVE}" .
+  shasum -a 256 "${ARCHIVE}" | awk '{print $1 "  CoreEnrich-macos-unsigned.tar.gz"}' > "${ARCHIVE}.sha256"
+  echo "Packaged archive: ${ARCHIVE}"
+  if [[ "${PRUNE_DIST_AFTER_PACKAGING}" == "1" ]]; then
+    rm -rf "${DIST}"
+    echo "Pruned dist after packaging: ${DIST}"
+  fi
+fi
+
 echo "  Output: ${DIST}"

@@ -23,6 +23,7 @@ MANIFEST_NAME = "release-manifest.json"
 LOCK_METADATA_NAME = "release-lock-metadata.json"
 SBOM_NAME = "sbom.cdx.json"
 SOURCE_METADATA_NAME = "release-source.json"
+RELEASE_METADATA_DIR = "release_meta"
 CHUNK_SIZE = 1024 * 1024
 _REQUIREMENT_LINE_RE = re.compile(r"^([A-Za-z0-9_.-]+)==")
 _VERSION_ASSIGN_RE = re.compile(
@@ -1199,13 +1200,39 @@ def _require_relative_dir(root: Path, relative: str) -> Path:
     return path
 
 
+def _find_release_metadata_file(root: Path, filename: str) -> Path:
+    preferred = root / RELEASE_METADATA_DIR / filename
+    if preferred.is_file():
+        return preferred
+    legacy = root / filename
+    if legacy.is_file():
+        return legacy
+    raise ValueError(
+        "Release archive is missing required file: "
+        f"{RELEASE_METADATA_DIR}/{filename} (or legacy {filename})"
+    )
+
+
+def _find_release_metadata_dir(root: Path, dirname: str) -> Path:
+    preferred = root / RELEASE_METADATA_DIR / dirname
+    if preferred.is_dir():
+        return preferred
+    legacy = root / dirname
+    if legacy.is_dir():
+        return legacy
+    raise ValueError(
+        "Release archive is missing required directory: "
+        f"{RELEASE_METADATA_DIR}/{dirname} (or legacy {dirname})"
+    )
+
+
 def _verify_archive_common(root: Path) -> None:
-    manifest = _require_relative_file(root, MANIFEST_NAME)
+    manifest = _find_release_metadata_file(root, MANIFEST_NAME)
     verify_release_manifest(root, manifest)
-    _require_relative_file(root, SBOM_NAME)
+    _find_release_metadata_file(root, SBOM_NAME)
     _require_relative_file(root, "RELEASE.md")
     _require_relative_file(root, "THIRD-PARTY.md")
-    notices = _require_relative_dir(root, "third_party_notices")
+    notices = _find_release_metadata_dir(root, "third_party_notices")
     for relative in (
         "NOTICES.txt",
         "inventory.json",
@@ -1242,7 +1269,9 @@ def _verify_macos_archive_tree(root: Path) -> None:
         )
     if bundle_id != "org.gsea-msigdb.coreenrich":
         raise ValueError(f"macOS bundle identifier is incorrect: {bundle_id!r}")
-    source = root / SOURCE_METADATA_NAME
+    source = root / RELEASE_METADATA_DIR / SOURCE_METADATA_NAME
+    if not source.is_file():
+        source = root / SOURCE_METADATA_NAME
     if source.is_file():
         metadata = verify_release_source_metadata(source)
         if metadata["version"] != short_version:
@@ -1314,7 +1343,9 @@ def verify_release_archive(
             _verify_windows_archive_tree(extract_root)
         else:
             _verify_macos_archive_tree(extract_root)
-        source_path = extract_root / SOURCE_METADATA_NAME
+        source_path = extract_root / RELEASE_METADATA_DIR / SOURCE_METADATA_NAME
+        if not source_path.is_file():
+            source_path = extract_root / SOURCE_METADATA_NAME
         if (
             expected_commit_sha is not None
             or expected_tag is not None

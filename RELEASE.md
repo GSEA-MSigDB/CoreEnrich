@@ -43,6 +43,25 @@ bash build_scripts/build_release_macos.sh
 Each script creates a venv, installs dependencies, builds `llama-cpp-python`
 with Vulkan (Windows) or Metal (macOS), and runs PyInstaller.
 
+Release provenance files are written under `dist/release_meta/` (SBOM,
+manifest, notices, pins, lockfiles, freeze, optional source metadata).
+
+Optional packaging + prune workflow:
+
+```console
+COREENRICH_PACKAGE_DIST=1 COREENRICH_PRUNE_DIST_AFTER_PACKAGING=1 \
+bash build_scripts/build_release_macos.sh
+```
+
+```powershell
+$env:COREENRICH_PACKAGE_DIST = "1"
+$env:COREENRICH_PRUNE_DIST_AFTER_PACKAGING = "1"
+./build_scripts/build_release_windows.ps1
+```
+
+This writes unsigned archives under `CoreEnrich/artifacts/` and removes
+`CoreEnrich/dist/` afterward.
+
 Local checks without signing secrets:
 `verify-versions`, `verify-lock-metadata`, `write-notices`, and packaging tests in `CoreEnrich/tests/`.
 

@@ -977,16 +977,24 @@ def test_release_source_metadata_roundtrip(tmp_path: Path):
         )
 
 
-def _populate_minimal_release_tree(root: Path, *, platform_name: str) -> None:
+def _populate_minimal_release_tree(
+    root: Path, *, platform_name: str, use_metadata_subdir: bool = False
+) -> None:
+    metadata_root = (
+        root / release_integrity.RELEASE_METADATA_DIR
+        if use_metadata_subdir
+        else root
+    )
+    metadata_root.mkdir(parents=True, exist_ok=True)
     (root / "RELEASE.md").write_text("release notes\n", encoding="utf-8")
     (root / "THIRD-PARTY.md").write_text("notices\n", encoding="utf-8")
-    (root / "sbom.cdx.json").write_text("{}\n", encoding="utf-8")
-    notices = root / "third_party_notices"
+    (metadata_root / "sbom.cdx.json").write_text("{}\n", encoding="utf-8")
+    notices = metadata_root / "third_party_notices"
     notices.mkdir(parents=True)
     (notices / "NOTICES.txt").write_text("notices\n", encoding="utf-8")
     (notices / "inventory.json").write_text("{}\n", encoding="utf-8")
     release_integrity.write_release_source_metadata(
-        root / "release-source.json",
+        metadata_root / "release-source.json",
         commit_sha="c" * 40,
         tag="v0.9",
         version="0.9",
@@ -1011,7 +1019,10 @@ def _populate_minimal_release_tree(root: Path, *, platform_name: str) -> None:
                 },
                 handle,
             )
-    release_integrity.write_release_manifest(root)
+    release_integrity.write_release_manifest(
+        root,
+        metadata_root / release_integrity.MANIFEST_NAME,
+    )
 
 
 def test_verify_windows_release_archive_checks_contents_and_digest(tmp_path: Path):
@@ -1067,6 +1078,38 @@ def test_verify_macos_release_archive_checks_bundle_metadata(tmp_path: Path):
     )
     assert (extracted / "CoreEnrich.app" / "Contents" / "MacOS" / "CoreEnrich").is_file()
     assert (extracted / "third_party_notices" / "inventory.json").is_file()
+
+
+def test_verify_windows_release_archive_accepts_metadata_subdir(tmp_path: Path):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    _populate_minimal_release_tree(
+        stage,
+        platform_name="windows",
+        use_metadata_subdir=True,
+    )
+    archive = tmp_path / "CoreEnrich-windows-modern.zip"
+    import zipfile
+
+    with zipfile.ZipFile(archive, "w") as handle:
+        for path in stage.rglob("*"):
+            if path.is_file():
+                handle.write(path, path.relative_to(stage).as_posix())
+    extracted = release_integrity.verify_release_archive(
+        archive,
+        platform_name="windows",
+        destination=tmp_path / "extracted-modern",
+        expected_commit_sha="c" * 40,
+        expected_tag="v0.9",
+        expected_version="0.9",
+    )
+    assert (extracted / "CoreEnrich" / "CoreEnrich.exe").is_file()
+    assert (
+        extracted
+        / release_integrity.RELEASE_METADATA_DIR
+        / "third_party_notices"
+        / "inventory.json"
+    ).is_file()
 
 
 def test_refresh_release_locks_updates_exports_and_metadata(tmp_path: Path, monkeypatch):

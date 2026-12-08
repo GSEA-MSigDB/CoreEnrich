@@ -235,6 +235,12 @@ function Get-IsolatedWindowsPath {
 Set-Location -Path $RootDir
 Write-Host "Project root: $RootDir"
 
+$PackageDist = ($env:COREENRICH_PACKAGE_DIST -eq "1")
+$PruneDistAfterPackaging = ($env:COREENRICH_PRUNE_DIST_AFTER_PACKAGING -eq "1")
+if ($PruneDistAfterPackaging -and -not $PackageDist) {
+    Write-Error "COREENRICH_PRUNE_DIST_AFTER_PACKAGING=1 requires COREENRICH_PACKAGE_DIST=1."
+}
+
 $ReleasePins = Get-Content -Raw $PinsPath | ConvertFrom-Json
 $ExpectedPythonVersion = $ReleasePins.python_standalone.version
 $LlamaPin = $ReleasePins.llama_cpp_python
@@ -412,6 +418,7 @@ try {
     }
 
     $DistDir = Join-Path $RootDir "dist"
+    $ReleaseMetaDir = Join-Path $DistDir "release_meta"
     if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
 
     $OriginalPath = $env:PATH
@@ -445,16 +452,17 @@ try {
         }
         Copy-Item -Force $DocPath (Join-Path $DistDir $DocName)
     }
+    New-Item -ItemType Directory -Force -Path $ReleaseMetaDir | Out-Null
     Copy-Item -Force $IntegrityScript (Join-Path $DistDir "verify_release.py")
-    Copy-Item -Force $PinsPath (Join-Path $DistDir "release_pins.json")
-    Copy-Item -Force $UvLock (Join-Path $DistDir "uv.lock")
-    Copy-Item -Force $RuntimeRequirements (Join-Path $DistDir "runtime-requirements.lock")
+    Copy-Item -Force $PinsPath (Join-Path $ReleaseMetaDir "release_pins.json")
+    Copy-Item -Force $UvLock (Join-Path $ReleaseMetaDir "uv.lock")
+    Copy-Item -Force $RuntimeRequirements (Join-Path $ReleaseMetaDir "runtime-requirements.lock")
 
-    $FreezePath = Join-Path $DistDir "pip-freeze.txt"
+    $FreezePath = Join-Path $ReleaseMetaDir "pip-freeze.txt"
     Invoke-Native "write pip freeze provenance" {
         & $PythonBin $IntegrityScript write-freeze --python $PythonBin --out $FreezePath
     }
-    $SbomPath = Join-Path $DistDir "sbom.cdx.json"
+    $SbomPath = Join-Path $ReleaseMetaDir "sbom.cdx.json"
     Invoke-Native "write CycloneDX SBOM" {
         & $PythonBin $IntegrityScript write-sbom --out $SbomPath `
             --requirements $RuntimeRequirements --lock $UvLock
@@ -463,7 +471,7 @@ try {
         & $PythonBin $IntegrityScript verify-sbom --sbom $SbomPath `
             --lock $UvLock --requirements $RuntimeRequirements
     }
-    $NoticesDir = Join-Path $DistDir "third_party_notices"
+    $NoticesDir = Join-Path $ReleaseMetaDir "third_party_notices"
     Invoke-Native "write third-party notices bundle" {
         & $PythonBin $IntegrityScript write-notices --out $NoticesDir `
             --requirements $RuntimeRequirements
@@ -472,7 +480,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($env:COREENRICH_RELEASE_TAG)) {
             Write-Error "COREENRICH_RELEASE_TAG is required when COREENRICH_RELEASE_SHA is set."
         }
-        $SourceMeta = Join-Path $DistDir "release-source.json"
+        $SourceMeta = Join-Path $ReleaseMetaDir "release-source.json"
         Invoke-Native "write immutable release source metadata" {
             & $PythonBin $IntegrityScript write-source-metadata `
                 --out $SourceMeta `
@@ -480,12 +488,29 @@ try {
                 --tag $env:COREENRICH_RELEASE_TAG
         }
     }
-    $ManifestPath = Join-Path $DistDir "release-manifest.json"
+    $ManifestPath = Join-Path $ReleaseMetaDir "release-manifest.json"
     Invoke-Native "write release manifest" {
         & $PythonBin $IntegrityScript write-manifest --root $DistDir --out $ManifestPath
     }
     Invoke-Native "verify release manifest" {
         & $PythonBin $IntegrityScript verify-manifest --root $DistDir --manifest $ManifestPath
+    }
+
+    if ($PackageDist) {
+        $ArtifactsDir = Join-Path $RootDir "artifacts"
+        New-Item -ItemType Directory -Force -Path $ArtifactsDir | Out-Null
+        $ArchivePath = Join-Path $ArtifactsDir "CoreEnrich-windows-unsigned.zip"
+        if (Test-Path $ArchivePath) { Remove-Item -Force $ArchivePath }
+        Invoke-Native "package Windows release archive" {
+            Compress-Archive -Path (Join-Path $DistDir "*") -DestinationPath $ArchivePath -Force
+        }
+        $ArchiveHash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Set-Content -Path "$ArchivePath.sha256" -Value "$ArchiveHash  CoreEnrich-windows-unsigned.zip" -NoNewline
+        Write-Host "Packaged archive: $ArchivePath"
+        if ($PruneDistAfterPackaging) {
+            Remove-Item -Recurse -Force $DistDir
+            Write-Host "Pruned dist after packaging: $DistDir"
+        }
     }
 
     Write-Host "Windows release build complete. Output: $DistDir"
