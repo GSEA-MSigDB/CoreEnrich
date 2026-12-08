@@ -733,15 +733,11 @@ def test_release_dependencies_and_native_source_are_hash_locked():
     assert "--no-build-isolation" in windows
     assert "verify-lock-metadata" in windows
     assert "uv python install" in windows
-    assert "windows_python.sha256" in windows
-    assert "Get-FileHash" in windows
-    assert "MAX_PATH" in windows
-    assert "Initialize-ShortNativeBuildTemp" in windows
-    assert "Get-IsolatedWindowsPath" in windows
-    assert "Require-VisualStudio2026" in windows
-    assert "Visual Studio 18 2026" in windows
-    assert "Microsoft.VisualStudio.BuildTools" in windows
-    assert "--confirm-command" in windows
+    assert "uv python dir" in windows
+    assert "cpython-$ExpectedVersion-windows-*" in windows
+    resolver = windows.split("function Resolve-PinnedPython", 1)[1].split("function Get-PinnedPythonSha256", 1)[0]
+    assert "ManagedPythonDir" in resolver
+    assert "python find" not in resolver
     assert '"install"' in windows
     assert "copy_only=1" in windows
     assert "--require-hashes" in macos
@@ -1071,3 +1067,31 @@ def test_verify_macos_release_archive_checks_bundle_metadata(tmp_path: Path):
     )
     assert (extracted / "CoreEnrich.app" / "Contents" / "MacOS" / "CoreEnrich").is_file()
     assert (extracted / "third_party_notices" / "inventory.json").is_file()
+
+
+def test_refresh_release_locks_updates_exports_and_metadata(tmp_path: Path, monkeypatch):
+    for relative in release_integrity._LOCK_INPUTS:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"old {relative}\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def fake_run(command, *, cwd, check):
+        calls.append(command)
+        if command[:3] == ["fake-uv", "export", "--locked"]:
+            output = next(
+                arg for arg in command
+                if arg.startswith("build_scripts/")
+            )
+            (tmp_path / output).write_text("exported\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(release_integrity.subprocess, "run", fake_run)
+    metadata = tmp_path / "build_scripts" / "release-lock-metadata.json"
+
+    release_integrity.refresh_release_locks(tmp_path, "fake-uv", metadata)
+
+    assert calls[0] == ["fake-uv", "lock"]
+    assert len(calls) == 4
+    release_integrity.verify_release_lock_metadata(tmp_path, metadata)

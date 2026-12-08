@@ -286,6 +286,35 @@ def verify_release_lock_metadata(project_root: Path, metadata_path: Path) -> Non
         )
 
 
+def refresh_release_locks(project_root: Path, uv_executable: str, metadata_path: Path) -> None:
+    """Regenerate uv.lock, all release exports, and their integrity metadata."""
+    root = Path(project_root).resolve()
+    uv = str(uv_executable)
+    subprocess.run([uv, "lock"], cwd=root, check=True)
+
+    exports = (
+        (
+            uv, "export", "--locked", "--extra", "build",
+            "--no-dev", "--no-emit-project", "--output-file",
+            "build_scripts/requirements-release.lock",
+        ),
+        (
+            uv, "export", "--locked", "--extra", "build",
+            "--no-dev", "--no-emit-project", "--no-emit-package", "llama-cpp-python",
+            "--output-file", "build_scripts/requirements-release-no-llama.lock",
+        ),
+        (
+            uv, "export", "--locked", "--no-dev",
+            "--no-emit-project", "--no-emit-package", "llama-cpp-python",
+            "--output-file", "build_scripts/requirements-runtime-no-llama.lock",
+        ),
+    )
+    for command in exports:
+        subprocess.run(command, cwd=root, check=True)
+
+    write_release_lock_metadata(root, Path(metadata_path))
+
+
 def _normalise_package_name(value: str) -> str:
     return re.sub(r"[-_.]+", "-", str(value or "").strip()).lower()
 
@@ -1643,6 +1672,13 @@ def _cli(argv: list[str] | None = None) -> int:
     verify_manifest.add_argument("--root", required=True)
     verify_manifest.add_argument("--manifest", required=True)
 
+    lock_refresh = sub.add_parser(
+        "refresh-lock-metadata", help="Regenerate uv.lock and all release lock exports"
+    )
+    lock_refresh.add_argument("--project-root", required=True)
+    lock_refresh.add_argument("--metadata", required=True)
+    lock_refresh.add_argument("--uv", required=True)
+
     args = parser.parse_args(argv)
     if args.command == "verify-file":
         verify_file_digest(Path(args.path), args.sha256)
@@ -1740,6 +1776,13 @@ def _cli(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "verify-manifest":
         verify_release_manifest(Path(args.root), Path(args.manifest))
+        return 0
+    if args.command == "refresh-lock-metadata":
+        refresh_release_locks(
+            Path(args.project_root),
+            args.uv,
+            Path(args.metadata),
+        )
         return 0
     parser.error(f"Unknown command {args.command}")
     return 2

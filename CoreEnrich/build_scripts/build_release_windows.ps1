@@ -58,9 +58,19 @@ function Resolve-PinnedPython {
     Invoke-Native "uv python install $ExpectedVersion" {
         & $Uv.Source python install $ExpectedVersion
     }
-    $HostPython = "$(& $Uv.Source python find $ExpectedVersion)".Trim()
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($HostPython) -or -not (Test-Path $HostPython)) {
-        Write-Error "uv python find $ExpectedVersion failed."
+
+    $ManagedPythonDir = "$(& $Uv.Source python dir)".Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ManagedPythonDir) -or -not (Test-Path $ManagedPythonDir)) {
+        Write-Error "uv python dir failed."
+    }
+
+    $ManagedCandidates = Get-ChildItem -Path $ManagedPythonDir -Directory -Filter "cpython-$ExpectedVersion-windows-*" -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName "python.exe" } |
+        Where-Object { Test-Path $_ }
+    $HostPython = @($ManagedCandidates | Select-Object -First 1)[0]
+
+    if ([string]::IsNullOrWhiteSpace($HostPython) -or -not (Test-Path $HostPython)) {
+        Write-Error "uv managed Python $ExpectedVersion was not found under $ManagedPythonDir."
     }
     $Found = Get-PythonVersion $HostPython
     if ($Found -ne $ExpectedVersion) {
@@ -237,6 +247,11 @@ if ($HostPythonHash -ne $ExpectedPythonHash) {
 }
 Write-Host "Using pinned host Python $HostPythonVersion ($HostPythonHash) : $HostPython"
 Require-VisualStudio2026
+
+$Uv = Get-Command uv -ErrorAction Stop
+Invoke-Native "refresh release lock metadata" {
+    & $HostPython $IntegrityScript refresh-lock-metadata --project-root $RootDir --metadata $LockMetadata --uv $Uv.Source
+}
 
 Invoke-Native "verify release lock metadata" {
     & $HostPython $IntegrityScript verify-lock-metadata --project-root $RootDir --metadata $LockMetadata

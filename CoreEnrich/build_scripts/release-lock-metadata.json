@@ -4,8 +4,8 @@
     "build_scripts/requirements-release-no-llama.lock": "b865975b18584c6eb1f9a9b8906f128b92895a415b1797cafc820a0edb3bb017",
     "build_scripts/requirements-release.lock": "699278b571b68d58f62ab9fec71028f95cc91ef1870a20c0a8e781e06d960e9e",
     "build_scripts/requirements-runtime-no-llama.lock": "cd45450b207b8ab8e98df5b93565743209ffc4e023b3560e09534065bbba6725",
-    "pyproject.toml": "3cb8002d56ba096f9d307de68ed79e4a1f4ba1ef77925458736a803497796d42",
-    "uv.lock": "1f2b73e93e32715e7a05e779df37b4d7f2679960d808bf3bf2444d150ede454b"
+    "pyproject.toml": "6f7a239022a340659c29ff22551bb7b66ad59409cb20b9d4da3807d61b3e2fb6",
+    "uv.lock": "26d467d48ed5e8d8b52efb8f1f1fd836ba6c09db7ed35364aa4c4fc06cd2390c"
   },
   "schema_version": 1
 }

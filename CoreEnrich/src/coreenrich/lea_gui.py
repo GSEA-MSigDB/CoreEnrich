@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -340,6 +341,19 @@ class ModelDownloadProcess(QObject):
         self._program: str | None = None
         self._arguments: list[str] | None = None
         self._process = QProcess(self)
+        if sys.platform == "win32":
+            set_modifier = getattr(
+                self._process, "setCreateProcessArgumentsModifier", None
+            )
+            if callable(set_modifier):
+                create_no_window = int(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+                set_modifier(
+                    lambda args, _flag=create_no_window: setattr(
+                        args, "flags", args.flags | _flag
+                    )
+                )
         self._process.setProcessChannelMode(QProcess.SeparateChannels)
         self._process.readyReadStandardOutput.connect(self._read_stdout)
         self._process.readyReadStandardError.connect(self._read_stderr)
@@ -2501,6 +2515,19 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         main_layout.addWidget(self.tabs, 1)
 
         self.analysis_process = QProcess(self)
+        if sys.platform == "win32":
+            set_modifier = getattr(
+                self.analysis_process, "setCreateProcessArgumentsModifier", None
+            )
+            if callable(set_modifier):
+                create_no_window = int(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+                set_modifier(
+                    lambda args, _flag=create_no_window: setattr(
+                        args, "flags", args.flags | _flag
+                    )
+                )
         self.analysis_process.readyReadStandardOutput.connect(
             self._on_analysis_stdout)
         self.analysis_process.readyReadStandardError.connect(
@@ -2510,6 +2537,19 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self._on_analysis_process_error)
 
         self.annotate_process = QProcess(self)
+        if sys.platform == "win32":
+            set_modifier = getattr(
+                self.annotate_process, "setCreateProcessArgumentsModifier", None
+            )
+            if callable(set_modifier):
+                create_no_window = int(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+                set_modifier(
+                    lambda args, _flag=create_no_window: setattr(
+                        args, "flags", args.flags | _flag
+                    )
+                )
         self.annotate_process.readyReadStandardOutput.connect(
             self._on_annotate_stdout)
         self.annotate_process.readyReadStandardError.connect(
@@ -2519,6 +2559,19 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self.on_annotate_process_error)
 
         self.self_assess_process = QProcess(self)
+        if sys.platform == "win32":
+            set_modifier = getattr(
+                self.self_assess_process, "setCreateProcessArgumentsModifier", None
+            )
+            if callable(set_modifier):
+                create_no_window = int(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                )
+                set_modifier(
+                    lambda args, _flag=create_no_window: setattr(
+                        args, "flags", args.flags | _flag
+                    )
+                )
         self.self_assess_process.readyReadStandardOutput.connect(
             self._on_self_assess_stdout)
         self.self_assess_process.readyReadStandardError.connect(

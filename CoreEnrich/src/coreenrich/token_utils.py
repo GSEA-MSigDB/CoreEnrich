@@ -8,6 +8,7 @@ another encoding.
 """
 import hashlib
 import os
+import shutil
 from math import ceil
 from pathlib import Path
 from typing import Any, Optional, Dict
@@ -15,32 +16,40 @@ from typing import Any, Optional, Dict
 _cached_encodings: Dict[str, object] = {}
 _TIKTOKEN_CACHE = Path(__file__).resolve().parent / "data" / "tiktoken"
 _fallback_logged = False
-_tiktoken_reader_installed = False
+_tiktoken_cache_prepared = False
 
 
 def _configure_tiktoken() -> None:
-    """Point tiktoken at the bundled vocabulary and refuse network fetches."""
-    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(_TIKTOKEN_CACHE))
-    global _tiktoken_reader_installed
-    if _tiktoken_reader_installed:
+    """Stage bundled vocab into a writable cache and point tiktoken to it."""
+    global _tiktoken_cache_prepared
+    if _tiktoken_cache_prepared:
         return
+
+    source_dir = _TIKTOKEN_CACHE
+    if not source_dir.is_dir():
+        os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(source_dir))
+        _tiktoken_cache_prepared = True
+        return
+
+    target_dir = source_dir
     try:
-        import tiktoken.load as load
+        from coreenrich.lea_paths import app_writable_root
+
+        target_dir = app_writable_root() / "tiktoken_cache"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for src in source_dir.iterdir():
+            if not src.is_file():
+                continue
+            dst = target_dir / src.name
+            if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+                continue
+            shutil.copy2(src, dst)
     except Exception:
-        return
+        # If writable staging fails, use package data path directly.
+        target_dir = source_dir
 
-    def read_file(blobpath: str) -> bytes:
-        if "://" not in blobpath:
-            with open(blobpath, "rb") as handle:
-                return handle.read()
-        cache_key = hashlib.sha1(blobpath.encode()).hexdigest()
-        bundled = _TIKTOKEN_CACHE / cache_key
-        if bundled.is_file():
-            return bundled.read_bytes()
-        raise FileNotFoundError(blobpath)
-
-    load.read_file = read_file
-    _tiktoken_reader_installed = True
+    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(target_dir))
+    _tiktoken_cache_prepared = True
 
 
 def _log_token_estimate_fallback() -> None:

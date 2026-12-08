@@ -123,6 +123,11 @@ PYEOF
 # --- main ---
 
 echo "Project root: ${ROOT}"
+command -v uv >/dev/null 2>&1 || { echo "uv is required for release builds. Install uv, then re-run." >&2; exit 1; }
+python3 "${INTEGRITY}" refresh-lock-metadata \
+  --project-root "${ROOT}" \
+  --metadata "${LOCK_METADATA}" \
+  --uv "$(command -v uv)"
 python3 "${INTEGRITY}" verify-lock-metadata \
   --project-root "${ROOT}" \
   --metadata "${LOCK_METADATA}"
