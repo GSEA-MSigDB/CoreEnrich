@@ -686,6 +686,14 @@ class ResultsViewer(QWidget):
 
         zoom_row = QHBoxLayout()
         zoom_row.setContentsMargins(4, 4, 8, 4)
+        self._open_in_browser_btn = QPushButton("Open in Browser", self)
+        self._open_in_browser_btn.setToolTip(
+            "Open the current report in your default web browser."
+        )
+        self._open_in_browser_btn.clicked.connect(
+            self._open_current_result_in_browser
+        )
+        zoom_row.addWidget(self._open_in_browser_btn)
         zoom_row.addStretch()
         zoom_row.addWidget(QLabel("Font size:", self))
         self._zoom_down_btn = QPushButton("−", self)
@@ -706,6 +714,7 @@ class ResultsViewer(QWidget):
         self._refresh_zoom_controls()
 
         self._add_placeholder_tab(mak_current=True)
+        self._refresh_open_in_browser_button()
 
     def refresh_theme(self) -> None:
         """Reload open reports so in-app HTML follows the current palette."""
@@ -719,6 +728,7 @@ class ResultsViewer(QWidget):
                 self._sync_browser_zoom(widget)
             elif self._result_view_shows_empty_placeholder(widget):
                 self._reset_result_tab_to_placeholder(widget)
+        self._refresh_open_in_browser_button()
 
     def _refresh_zoom_controls(self) -> None:
         self._zoom_pct_label.setText(f"{self._zoom_pct}%")
@@ -767,6 +777,43 @@ class ResultsViewer(QWidget):
 
     def _on_tab_changed(self, _index: int) -> None:
         self._sync_browser_zoom(self._tab_widget.currentWidget())
+        self._refresh_open_in_browser_button()
+
+    def _active_result_path(self) -> Path | None:
+        widget = self._tab_widget.currentWidget()
+        if widget is None:
+            return None
+        path = widget.property(_RESULT_VIEW_PATH_PROP)
+        if not path:
+            return None
+        return Path(str(path))
+
+    def _active_result_html_path(self) -> Path | None:
+        path = self._active_result_path()
+        if path is None:
+            return None
+        return _saved_html_report_path(path)
+
+    def _refresh_open_in_browser_button(self) -> None:
+        self._open_in_browser_btn.setEnabled(self._active_result_html_path() is not None)
+
+    def _open_current_result_in_browser(self) -> None:
+        html_path = self._active_result_html_path()
+        if html_path is None:
+            QMessageBox.warning(
+                self,
+                "No HTML report",
+                "No HTML report file is available for the selected tab.",
+            )
+            self._refresh_open_in_browser_button()
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(html_path))):
+            QMessageBox.warning(
+                self,
+                "Open failed",
+                "CoreEnrich could not open this report in a web browser.",
+            )
+        self._refresh_open_in_browser_button()
 
     @staticmethod
     def _result_view_shows_empty_placeholder(w) -> bool:
@@ -829,6 +876,7 @@ class ResultsViewer(QWidget):
                 self._tab_widget.setTabText(
                     0, self._resync_sole_empty_tab_title())
                 self._placeholder_tab_index = 0
+                self._refresh_open_in_browser_button()
                 return
         if self._placeholder_tab_index is not None:
             if index < self._placeholder_tab_index:
@@ -840,6 +888,7 @@ class ResultsViewer(QWidget):
             with QSignalBlocker(self._tab_widget):
                 self._add_placeholder_tab(
                     mak_current=True, resync_first_result_id=True)
+        self._refresh_open_in_browser_button()
 
     def _add_placeholder_tab(
         self, mak_current: bool, *, resync_first_result_id: bool = False
@@ -881,6 +930,7 @@ class ResultsViewer(QWidget):
         """
         if file_path is None:
             idx = self._add_placeholder_tab(mak_current=make_current)
+            self._refresh_open_in_browser_button()
             return idx
 
         path = str(Path(file_path).expanduser().absolute())
@@ -897,6 +947,7 @@ class ResultsViewer(QWidget):
                 self._placeholder_tab_index = None
                 if make_current:
                     self._tab_widget.setCurrentIndex(idx)
+                self._refresh_open_in_browser_button()
                 return idx
 
         browser = self._make_result_browser()
@@ -906,6 +957,7 @@ class ResultsViewer(QWidget):
         self._sync_browser_zoom(browser)
         if make_current:
             self._tab_widget.setCurrentIndex(idx)
+        self._refresh_open_in_browser_button()
         return idx
 
 

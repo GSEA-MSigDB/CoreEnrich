@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock
+from pathlib import Path
 
 import coreenrich.option_specs as option_specs
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt
@@ -188,6 +189,32 @@ def test_get_models_buttons_call_the_shared_fetch():
     assert results.assess_model.isEnabled() is False
     results.set_run_configuration_enabled(True)
     assert results.get_models_btn.isEnabled() is True
+
+
+def test_results_viewer_open_in_browser_opens_active_html_report(tmp_path, monkeypatch):
+    app = _qt_app()
+    controller = MagicMock()
+    results = ResultsTab(controller)
+    viewer = results.results_viewer
+    assert viewer._open_in_browser_btn.isEnabled() is False
+
+    html_report = tmp_path / "sample_report.html"
+    html_report.write_text("<html><body>ok</body></html>", encoding="utf-8")
+    viewer.add_result_tab(str(html_report), replace_if_placeholder=True)
+    app.processEvents()
+    assert viewer._open_in_browser_btn.isEnabled() is True
+
+    opened: list[str] = []
+
+    def _fake_open_url(url):
+        opened.append(url.toLocalFile())
+        return True
+
+    monkeypatch.setattr("coreenrich.lea_gui.QDesktopServices.openUrl", _fake_open_url)
+    viewer._open_in_browser_btn.click()
+    app.processEvents()
+
+    assert [Path(p) for p in opened] == [html_report.resolve()]
 
 
 def test_run_action_stays_outside_the_scroll_area():
