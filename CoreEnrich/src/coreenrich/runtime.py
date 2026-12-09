@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 import traceback
 import uuid
@@ -141,6 +143,40 @@ LENGTH_TRUNCATION_MAX_RETRIES = 2
 # quickly when the connection itself cannot be opened.
 OPENAI_CLIENT_TIMEOUT_SECONDS = 600.0
 OPENAI_CONNECT_TIMEOUT_SECONDS = 5.0
+
+_WINDOWS_SUBPROCESS_PATCHED = False
+
+
+def _ensure_windows_subprocess_headless() -> None:
+    """Force hidden Windows child-process startup for runtime-only workers.
+
+    Some dependency probes spawn subprocesses during first-time model
+    initialization (fit computation, backend warm-up). Ensure those child
+    processes do not create visible console windows.
+    """
+    global _WINDOWS_SUBPROCESS_PATCHED
+    if _WINDOWS_SUBPROCESS_PATCHED or sys.platform != "win32":
+        return
+
+    original_popen = subprocess.Popen
+    create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    startf_use_show_window = int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x1))
+    sw_hide = 0
+
+    class _HeadlessPopen(original_popen):
+        def __init__(self, *args, **kwargs):
+            flags = int(kwargs.get("creationflags", 0))
+            kwargs["creationflags"] = flags | create_no_window
+            startup_info = kwargs.get("startupinfo")
+            if startup_info is None:
+                startup_info = subprocess.STARTUPINFO()
+            startup_info.dwFlags = int(getattr(startup_info, "dwFlags", 0)) | startf_use_show_window
+            startup_info.wShowWindow = sw_hide
+            kwargs["startupinfo"] = startup_info
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _HeadlessPopen
+    _WINDOWS_SUBPROCESS_PATCHED = True
 
 
 class WorkflowArgumentParser(argparse.ArgumentParser):
@@ -322,6 +358,7 @@ def initialize_client(
     Returns:
         tuple: A tuple containing (client, is_llamacpp, model_name).
     """
+    _ensure_windows_subprocess_headless()
     model = resolve_model_name_from_catalog(model)
     if not is_local_catalog_model(model) and not is_openai_model_name(model):
         raise ValueError(

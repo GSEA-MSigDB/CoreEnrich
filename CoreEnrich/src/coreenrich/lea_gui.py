@@ -136,6 +136,37 @@ _WORKER_START_TIMEOUT_MS = 5000
 _ICON_SEARCH_LIMIT = 7
 
 
+def _apply_windows_hidden_process_flags(process: QProcess) -> None:
+    """Hide child worker console windows on Windows.
+
+    We set both CREATE_NO_WINDOW and STARTF_USESHOWWINDOW/SW_HIDE to cover
+    Python and frozen executable child processes consistently.
+    """
+    if sys.platform != "win32":
+        return
+    set_modifier = getattr(process, "setCreateProcessArgumentsModifier", None)
+    if not callable(set_modifier):
+        return
+
+    create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    startf_use_show_window = 0x00000001
+    sw_hide = 0
+
+    def _hide_windows_args(
+        args,
+        _create_no_window=create_no_window,
+        _startf_use_show_window=startf_use_show_window,
+        _sw_hide=sw_hide,
+    ):
+        args.flags = args.flags | _create_no_window
+        startup_info = getattr(args, "startupInfo", None)
+        if startup_info is not None:
+            startup_info.dwFlags = int(getattr(startup_info, "dwFlags", 0)) | _startf_use_show_window
+            startup_info.wShowWindow = _sw_hide
+
+    set_modifier(_hide_windows_args)
+
+
 def _preferred_icon_names() -> tuple[str, ...]:
     if sys.platform == "win32":
         return ("coreenrich.ico", "coreenrich.png", "coreenrich.icns")
@@ -341,19 +372,7 @@ class ModelDownloadProcess(QObject):
         self._program: str | None = None
         self._arguments: list[str] | None = None
         self._process = QProcess(self)
-        if sys.platform == "win32":
-            set_modifier = getattr(
-                self._process, "setCreateProcessArgumentsModifier", None
-            )
-            if callable(set_modifier):
-                create_no_window = int(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                )
-                set_modifier(
-                    lambda args, _flag=create_no_window: setattr(
-                        args, "flags", args.flags | _flag
-                    )
-                )
+        _apply_windows_hidden_process_flags(self._process)
         self._process.setProcessChannelMode(QProcess.SeparateChannels)
         self._process.readyReadStandardOutput.connect(self._read_stdout)
         self._process.readyReadStandardError.connect(self._read_stderr)
@@ -2567,19 +2586,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
         main_layout.addWidget(self.tabs, 1)
 
         self.analysis_process = QProcess(self)
-        if sys.platform == "win32":
-            set_modifier = getattr(
-                self.analysis_process, "setCreateProcessArgumentsModifier", None
-            )
-            if callable(set_modifier):
-                create_no_window = int(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                )
-                set_modifier(
-                    lambda args, _flag=create_no_window: setattr(
-                        args, "flags", args.flags | _flag
-                    )
-                )
+        _apply_windows_hidden_process_flags(self.analysis_process)
         self.analysis_process.readyReadStandardOutput.connect(
             self._on_analysis_stdout)
         self.analysis_process.readyReadStandardError.connect(
@@ -2589,19 +2596,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self._on_analysis_process_error)
 
         self.annotate_process = QProcess(self)
-        if sys.platform == "win32":
-            set_modifier = getattr(
-                self.annotate_process, "setCreateProcessArgumentsModifier", None
-            )
-            if callable(set_modifier):
-                create_no_window = int(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                )
-                set_modifier(
-                    lambda args, _flag=create_no_window: setattr(
-                        args, "flags", args.flags | _flag
-                    )
-                )
+        _apply_windows_hidden_process_flags(self.annotate_process)
         self.annotate_process.readyReadStandardOutput.connect(
             self._on_annotate_stdout)
         self.annotate_process.readyReadStandardError.connect(
@@ -2611,19 +2606,7 @@ class MainWindow(ModelManagerMixin, QMainWindow):
             self.on_annotate_process_error)
 
         self.self_assess_process = QProcess(self)
-        if sys.platform == "win32":
-            set_modifier = getattr(
-                self.self_assess_process, "setCreateProcessArgumentsModifier", None
-            )
-            if callable(set_modifier):
-                create_no_window = int(
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                )
-                set_modifier(
-                    lambda args, _flag=create_no_window: setattr(
-                        args, "flags", args.flags | _flag
-                    )
-                )
+        _apply_windows_hidden_process_flags(self.self_assess_process)
         self.self_assess_process.readyReadStandardOutput.connect(
             self._on_self_assess_stdout)
         self.self_assess_process.readyReadStandardError.connect(
