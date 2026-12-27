@@ -657,6 +657,14 @@ def test_release_workflows_build_both_platforms_and_publish_signed_only():
     assert "verify-lock-metadata" in test_workflow
 
 
+def test_release_build_verifies_packaged_metadata_manifest():
+    workflow = (
+        REPOSITORY_ROOT / ".github" / "workflows" / "release-build.yml"
+    ).read_text(encoding="utf-8")
+    assert '--manifest (Join-Path $verify "release_meta/release-manifest.json")' in workflow
+    assert '--manifest "${verify}/release_meta/release-manifest.json"' in workflow
+
+
 def test_pyinstaller_spec_builds_a_single_noconsole_gui():
     spec = (BUILD_SCRIPTS / "CoreEnrich.spec").read_text(encoding="utf-8")
     assert 'name="CoreEnrich"' in spec or '"name": "CoreEnrich"' in spec

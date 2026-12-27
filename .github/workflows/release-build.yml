@@ -78,7 +78,7 @@ jobs:
           Expand-Archive -Path $archive -DestinationPath $verify -Force
           python build_scripts/release_integrity.py verify-manifest `
             --root $verify `
-            --manifest (Join-Path $verify "release-manifest.json")
+            --manifest (Join-Path $verify "release_meta/release-manifest.json")
           python build_scripts/release_integrity.py verify-archive `
             --archive $archive `
             --platform windows `
@@ -132,7 +132,7 @@ jobs:
           tar -xzf "${archive}" -C "${verify}"
           python3 build_scripts/release_integrity.py verify-manifest \
             --root "${verify}" \
-            --manifest "${verify}/release-manifest.json"
+            --manifest "${verify}/release_meta/release-manifest.json"
           python3 build_scripts/release_integrity.py verify-archive \
             --archive "${archive}" \
             --platform macos \
