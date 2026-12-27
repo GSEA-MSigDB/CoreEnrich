@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from email.parser import Parser
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,9 @@ def test_ci_package_smoke_uses_project_version():
     assert 'f"Version: {project_version}"' in workflow
     assert "coreenrich.__version__ == dist.version == project_version" in workflow
     assert workflow.count('tomllib.loads(Path("pyproject.toml").read_text())') == 2
+    assert 'Parser().parsestr(meta_text)["Requires-Python"]' in workflow
+    assert 'uv run --no-sync coreenrich --help' in workflow
+    assert '--python "$(uv run --no-sync python -c' in workflow
 
 
 def test_package_data_declares_tiktoken_vocab():
@@ -120,7 +124,10 @@ def test_wheel_and_sdist_include_license_readme_tiktoken_and_entrypoints(tmp_pat
         entry_points = archive.read(entry_name).decode("utf-8")
     assert any("coreenrich/data/tiktoken/" in name for name in names)
     assert "GSEA-MSigDB" in metadata
-    assert "Requires-Python: >=3.11,<3.12" in metadata
+    assert {
+        part.strip()
+        for part in Parser().parsestr(metadata)["Requires-Python"].split(",")
+    } == {">=3.11", "<3.12"}
     for needle in (
         "coreenrich =",
         "coreenrich-runtime =",
