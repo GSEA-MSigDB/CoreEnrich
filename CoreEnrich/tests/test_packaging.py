@@ -46,6 +46,15 @@ def test_project_metadata_is_institutional():
     assert (PKG / "README.md").is_file()
 
 
+def test_ci_package_smoke_uses_project_version():
+    workflow = (REPO / ".github" / "workflows" / "pytest.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'f"Version: {project_version}"' in workflow
+    assert "coreenrich.__version__ == dist.version == project_version" in workflow
+    assert workflow.count('tomllib.loads(Path("pyproject.toml").read_text())') == 2
+
+
 def test_package_data_declares_tiktoken_vocab():
     import tomllib
 

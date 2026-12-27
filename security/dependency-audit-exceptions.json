@@ -7,6 +7,13 @@
       "affected": "<=5.6.3",
       "expires": "2027-02-09",
       "reason": "Reassessed 2026-11-10. PYSEC-2026-2447 / CVE-2025-69872 (pickle load of files inside a diskcache directory) still has no patched PyPI release through diskcache 5.6.3. diskcache is not a direct CoreEnrich dependency and no CoreEnrich module imports it. llama-cpp-python still installs it. CoreEnrich does not open a diskcache directory. Reassess when diskcache or llama-cpp-python publishes a fix, or before the expiry date."
+    },
+    {
+      "id": "CVE-2026-137940",
+      "package": "pillow",
+      "affected": "==13.0.0",
+      "expires": "2027-01-26",
+      "reason": "Pillow has no patched release as of 2026-12-27. The issue requires ImageMath integer division or modulo on crafted image data; CoreEnrich does not directly use ImageMath. Reassess when Pillow publishes a fix or before expiry."
     }
   ]
 }

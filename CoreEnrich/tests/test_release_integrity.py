@@ -391,7 +391,7 @@ def test_pyinstaller_spec_keeps_pillow_for_matplotlib():
 def test_project_requires_pillow_on_every_platform():
     with (BUILD_SCRIPTS.parent / "pyproject.toml").open("rb") as handle:
         dependencies = tomllib.load(handle)["project"]["dependencies"]
-    assert "pillow>=10" in dependencies
+    assert "pillow>=13.0.0" in dependencies
     names = [
         dep.split(">", 1)[0].split("<", 1)[0].split("=", 1)[0].split(";", 1)[0].strip().lower()
         for dep in dependencies
@@ -412,7 +412,7 @@ def test_project_requires_pillow_on_every_platform():
     ):
         lines = (BUILD_SCRIPTS / lock_name).read_text(encoding="utf-8").splitlines()
         pin = next(line for line in lines if line.startswith("pillow=="))
-        assert pin.startswith("pillow==12.3.0")
+        assert pin.startswith("pillow==13.0.0")
         assert "sys_platform" not in pin
 
 

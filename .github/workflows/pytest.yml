@@ -149,9 +149,11 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           import tarfile
+          import tomllib
           import zipfile
 
           dist = Path("dist")
+          project_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
           wheels = sorted(dist.glob("*.whl"))
           sdists = sorted(dist.glob("*.tar.gz"))
           assert len(wheels) == 1, wheels
@@ -166,7 +168,7 @@ jobs:
           meta_text = zipfile.ZipFile(wheels[0]).read(metadata).decode("utf-8")
           for needle in (
               "Name: coreenrich",
-              "Version: 0.1",
+              f"Version: {project_version}",
               "Requires-Python: >=3.11,<3.12",
               "Project-URL:",
               "Classifier:",
@@ -188,9 +190,12 @@ jobs:
           import importlib.metadata
           import coreenrich
           from importlib.resources import files
+          from pathlib import Path
+          import tomllib
 
-          assert coreenrich.__version__ == "0.1"
+          project_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
           dist = importlib.metadata.distribution("coreenrich")
+          assert coreenrich.__version__ == dist.version == project_version
           eps = {ep.name: ep.value for ep in dist.entry_points}
           for name in (
               "coreenrich",
