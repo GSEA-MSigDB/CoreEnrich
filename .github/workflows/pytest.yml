@@ -147,11 +147,15 @@ jobs:
           rm -rf dist
           uv build --no-build-isolation
           python - <<'PY'
+          from email.parser import Parser
           from pathlib import Path
           import tarfile
+          import tomllib
           import zipfile
 
           dist = Path("dist")
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          project_version = project["version"]
           wheels = sorted(dist.glob("*.whl"))
           sdists = sorted(dist.glob("*.tar.gz"))
           assert len(wheels) == 1, wheels
@@ -166,12 +170,15 @@ jobs:
           meta_text = zipfile.ZipFile(wheels[0]).read(metadata).decode("utf-8")
           for needle in (
               "Name: coreenrich",
-              "Version: 0.1",
-              "Requires-Python: >=3.11,<3.12",
+              f"Version: {project_version}",
               "Project-URL:",
               "Classifier:",
           ):
               assert needle in meta_text, needle
+          requires_python = Parser().parsestr(meta_text)["Requires-Python"]
+          assert {part.strip() for part in requires_python.split(",")} == {
+              part.strip() for part in project["requires-python"].split(",")
+          }
           assert "GSEA-MSigDB" in meta_text
           assert "Summary:" in meta_text and "CoreEnrich Project" not in meta_text
 
@@ -188,9 +195,12 @@ jobs:
           import importlib.metadata
           import coreenrich
           from importlib.resources import files
+          from pathlib import Path
+          import tomllib
 
-          assert coreenrich.__version__ == "0.1"
+          project_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
           dist = importlib.metadata.distribution("coreenrich")
+          assert coreenrich.__version__ == dist.version == project_version
           eps = {ep.name: ep.value for ep in dist.entry_points}
           for name in (
               "coreenrich",
@@ -205,4 +215,6 @@ jobs:
           print("INSTALLED_PACKAGE_SMOKE_OK=1")
           PY
           "${RUNNER_TEMP}/wheel-smoke/bin/coreenrich-skill" --help
-          "${RUNNER_TEMP}/wheel-smoke/bin/coreenrich" --help
+          uv pip install --no-deps \
+            --python "$(uv run --no-sync python -c 'import sys; print(sys.executable)')" dist/*.whl
+          uv run --no-sync coreenrich --help
